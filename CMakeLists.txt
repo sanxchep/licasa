@@ -190,8 +190,8 @@ if(LICASA_ENABLE_JP2)
 endif()
 
 if(LICASA_ENABLE_HEIF)
-    find_package(libheif 1.23.4 CONFIG REQUIRED)
-    find_package(libde265 1.1.2 CONFIG REQUIRED)
+    find_package(libheif 1.23.7 CONFIG REQUIRED)
+    find_package(libde265 1.1.3 CONFIG REQUIRED)
     add_library(licasa_heif MODULE src/plugins/heif_handler.cpp)
     target_include_directories(licasa_heif PRIVATE src)
     target_link_libraries(licasa_heif PRIVATE Qt6::Gui heif de265)
@@ -392,6 +392,8 @@ add_library(licasa_image_services STATIC
         src/app/language_manager.h
         src/app/application_settings.cpp
         src/app/application_settings.h
+        src/imaging/early_decode.cpp
+        src/imaging/early_decode.h
         src/imaging/image_edit_pipeline.cpp
         src/imaging/image_edit_pipeline.h
         src/imaging/compute/edit_compute.cpp
@@ -435,6 +437,11 @@ if(LICASA_DEFLATE_FOUND AND LICASA_ENABLE_FAST_SVGZ_INPUT)
             src/imaging/fast_svgz_input.h)
     target_link_libraries(licasa_image_services PUBLIC PkgConfig::LICASA_DEFLATE)
     target_compile_definitions(licasa_image_services PRIVATE LICASA_HAVE_FAST_SVGZ_INPUT=1)
+    set(LICASA_HAVE_FAST_PNG_DECODE TRUE)
+    target_sources(licasa_image_services PRIVATE
+            src/imaging/fast_png_decode.cpp
+            src/imaging/fast_png_decode.h)
+    target_compile_definitions(licasa_image_services PRIVATE LICASA_HAVE_FAST_PNG_DECODE=1)
 endif()
 if(PkgConfig_FOUND)
     pkg_check_modules(LICASA_WEBP QUIET IMPORTED_TARGET libwebp)

@@ -3,17 +3,19 @@
 
 #include <QColorSpace>
 #include <QFile>
+#include <QImageReader>
 #include <QtEndian>
 
 #include <webp/decode.h>
 
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <utility>
 
 namespace Licasa {
 namespace {
-bool staticWebpEnvelope(QFile& file)
+bool staticWebpEnvelope(QFile& file, bool* lossless = nullptr)
 {
     if (file.size() < 20 || file.size() > 512LL * 1024 * 1024 || !file.seek(0)) {
         return false;
@@ -49,6 +51,9 @@ bool staticWebpEnvelope(QFile& file)
                 return false;
             }
             image = true;
+            if (lossless) {
+                *lossless = type == "VP8L";
+            }
         } else if (type != "ALPH" && type != "EXIF" && type != "XMP ") {
             return false;
         }
@@ -61,6 +66,28 @@ bool staticWebpEnvelope(QFile& file)
     }
     return false;
 }
+
+bool stopped(const std::atomic_bool* cancelled)
+{
+    return cancelled && cancelled->load(std::memory_order_relaxed);
+}
+
+// Decode in slices, so that a newer request can stop between them.
+VP8StatusCode decodeInSlices(const uchar* bytes, quint64 size, WebPDecoderConfig& config,
+                             const std::atomic_bool* cancelled)
+{
+    std::unique_ptr<WebPIDecoder, decltype(&WebPIDelete)> decoder(WebPIDecode(nullptr, 0, &config),
+                                                                  &WebPIDelete);
+    VP8StatusCode status = decoder ? VP8_STATUS_SUSPENDED : VP8_STATUS_OUT_OF_MEMORY;
+    constexpr quint64 slices = 16;
+    for (quint64 slice = 1; slice <= slices && status == VP8_STATUS_SUSPENDED; ++slice) {
+        if (stopped(cancelled)) {
+            return VP8_STATUS_USER_ABORT;
+        }
+        status = WebPIUpdate(decoder.get(), bytes, size_t(size * slice / slices));
+    }
+    return status;
+}
 } // namespace
 
 bool fastWebpBaseEligible(const QString& path)
@@ -68,6 +95,19 @@ bool fastWebpBaseEligible(const QString& path)
     QFile file(path);
     return file.open(QIODevice::ReadOnly) && file.size() >= 16 * 1024 * 1024 &&
            staticWebpEnvelope(file);
+}
+
+bool fastWebpStaticFile(const QString& path)
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) && staticWebpEnvelope(file);
+}
+
+bool fastWebpLosslessFile(const QString& path)
+{
+    QFile file(path);
+    bool lossless = false;
+    return file.open(QIODevice::ReadOnly) && staticWebpEnvelope(file, &lossless) && lossless;
 }
 
 QImage readFastWebpPreview(const QString& path, const QSize& target, quint64 maximumPixels,
@@ -78,7 +118,8 @@ QImage readFastWebpPreview(const QString& path, const QSize& target, quint64 max
         *retainedFullBase = {};
     }
     if (!target.isValid() || target.isEmpty() || target.width() > 8192 || target.height() > 8192 ||
-        quint64(target.width()) * target.height() > 2'000'000 || maximumPreviewBytes <= 0 ||
+        maximumPreviewBytes <= 0 ||
+        quint64(target.width()) * target.height() > quint64(maximumPreviewBytes) / 4 ||
         (cancelled && cancelled->load(std::memory_order_relaxed))) {
         return {};
     }
@@ -104,7 +145,6 @@ QImage readFastWebpPreview(const QString& path, const QSize& target, quint64 max
     }
     const quint64 sourceBytes = quint64(config.input.width) * config.input.height * 4;
     const bool retainBase = retainedFullBase && maximumRetainedBytes > 0 &&
-                            file.size() >= 16 * 1024 * 1024 && sourceBytes >= 100'000'000 &&
                             sourceBytes <= quint64(maximumRetainedBytes);
     // Opaque native-endian output can be consumed directly by the software
     // renderer. Alpha/big-endian paths retain the existing RGBA contract.
@@ -126,9 +166,14 @@ QImage readFastWebpPreview(const QString& path, const QSize& target, quint64 max
     config.output.u.RGBA.rgba = image.bits();
     config.output.u.RGBA.stride = int(image.bytesPerLine());
     config.output.u.RGBA.size = size_t(image.sizeInBytes());
-    const VP8StatusCode status = WebPDecode(bytes, size_t(file.size()), &config);
+    VP8StatusCode status = VP8_STATUS_SUSPENDED;
+    if (retainBase) {
+        status = decodeInSlices(bytes, quint64(file.size()), config, cancelled);
+    } else {
+        status = WebPDecode(bytes, size_t(file.size()), &config);
+    }
     WebPFreeDecBuffer(&config.output);
-    if (status != VP8_STATUS_OK || (cancelled && cancelled->load(std::memory_order_relaxed))) {
+    if (status != VP8_STATUS_OK || stopped(cancelled)) {
         return {};
     }
     image.setColorSpace(QColorSpace::SRgb);
@@ -142,5 +187,39 @@ QImage readFastWebpPreview(const QString& path, const QSize& target, quint64 max
         return preview;
     }
     return image;
+}
+
+QImage readFastWebpFull(const QString& path, quint64 maximumPixels,
+                        const std::atomic_bool* cancelled)
+{
+    QFile file(path);
+    if (Q_BYTE_ORDER != Q_LITTLE_ENDIAN || stopped(cancelled) || !file.open(QIODevice::ReadOnly) ||
+        !staticWebpEnvelope(file)) {
+        return {};
+    }
+    const uchar* const bytes = file.map(0, file.size());
+    WebPDecoderConfig config;
+    if (!bytes || !WebPInitDecoderConfig(&config) ||
+        WebPGetFeatures(bytes, size_t(file.size()), &config.input) != VP8_STATUS_OK ||
+        config.input.has_animation || config.input.has_alpha || config.input.width <= 0 ||
+        config.input.height <= 0 ||
+        quint64(config.input.width) * config.input.height > maximumPixels) {
+        return {};
+    }
+    QImage image(config.input.width, config.input.height, QImage::Format_RGB32);
+    const int allocationMiB = QImageReader::allocationLimit();
+    if (image.isNull() || (allocationMiB > 0 &&
+                           quint64(image.sizeInBytes()) > quint64(allocationMiB) * 1024 * 1024)) {
+        return {};
+    }
+    config.options.use_threads = 1;
+    config.output.colorspace = MODE_BGRA;
+    config.output.is_external_memory = 1;
+    config.output.u.RGBA.rgba = image.bits();
+    config.output.u.RGBA.stride = int(image.bytesPerLine());
+    config.output.u.RGBA.size = size_t(image.sizeInBytes());
+    const VP8StatusCode status = decodeInSlices(bytes, quint64(file.size()), config, cancelled);
+    WebPFreeDecBuffer(&config.output);
+    return status == VP8_STATUS_OK && !stopped(cancelled) ? image : QImage();
 }
 } // namespace Licasa

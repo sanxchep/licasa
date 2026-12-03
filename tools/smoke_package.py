@@ -276,7 +276,7 @@ def main():
                 raise AssertionError(heif_sequence_probe)
             if not ("image/heif-sequence" in heif_sequence_probe["read_mime_types"]):
                 raise AssertionError(heif_sequence_probe)
-            if not ("libheif 1.23.4" in heif_sequence_probe["decoder_backend"]):
+            if not ("libheif 1.23.7" in heif_sequence_probe["decoder_backend"]):
                 raise AssertionError(heif_sequence_probe)
             if not ("libde265" in heif_sequence_probe["decoder_backend"]):
                 raise AssertionError(heif_sequence_probe)
@@ -305,7 +305,7 @@ def main():
             mapped = [Path(item) for item in heif_sequence_probe["mapped_codec_libraries"]]
             if not (any(item.name == "liblicasa_heif.so" for item in mapped)):
                 raise AssertionError(mapped)
-            if not (any(item.name == "libheif.so.1.23.4" for item in mapped)):
+            if not (any(item.name == "libheif.so.1.23.7" for item in mapped)):
                 raise AssertionError(mapped)
             if not (any(item.name.startswith("libde265.so.") for item in mapped)):
                 raise AssertionError(mapped)
@@ -808,8 +808,8 @@ def main():
             "backend_ldd": backend_ldd,
             "adapter_ldd": adapter_ldd,
             "desktop_mime_advertised": True,
-            "libheif_version": "1.23.4",
-            "libde265_version": "1.1.2",
+            "libheif_version": "1.23.7",
+            "libde265_version": "1.1.3",
         }
 
     if args.apng:

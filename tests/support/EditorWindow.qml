@@ -30,6 +30,7 @@ Main {
         function canOpen(source) { return true }
         function prepareDirectoryIndex(source) {}
         function hasDirectoryIndex(source) { return true }
+        function directoryIndexPending(source) { return false }
         function nearbyImages(source, radius, direction) {
             return realFiles ? [] : ["file:///prepared-neighbor.png"]
         }

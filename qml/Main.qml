@@ -118,6 +118,9 @@ Window {
     property int browsePendingDirection: 0
     property int browseScheduledDirection: 0
     property int browseInputGeneration: 0
+    // Next was pressed while the folder was still being scanned. The scan's own
+    // result answers it; scanning here as well would stall this thread.
+    property int browseIndexDirection: 0
     property bool nearbyPreviewsAwaitingFrame: false
     property bool nearbyPreviewsReadyForFrame: false
     property bool nearbyPreviewsRefreshPending: false
@@ -263,15 +266,21 @@ Window {
     property bool reusablePngBase: false
     property bool reusableWebpBase: false
     property bool decodedFullBaseReady: false
+    // Decided when a photo is selected, so that its requests keep one identity.
+    // Photos passed while an arrow is held do not hold a full raster each.
+    property bool keepsDecodedRaster: true
     readonly property real previewOverscanFactor: 1.20
     readonly property real previewTriggerRatio: 1.15
     readonly property int maxPreviewDecodeExtent: 8192
     // Give rapid arrow browsing time to cancel a costly full JPEG decode.
     // A full preload can finish just after the preview's cache snapshot. Treat
     // that matching ready slot like a retained base without waiting another 80 ms.
-    readonly property int fullResUpgradeDelayMs: isLargeTiff() ? 120
+    readonly property int fullResUpgradeDelayMs: decodedFullBaseReady ? 32
+        : isLargeTiff() ? 120
         : isLargeJpeg() ? 220
-        : (decodedFullBaseReady || imageViewport.speculativeFullReady) ? 32 : 80
+        : imageViewport.speculativeFullReady || !(editPanelOpen || editorHasAdjustments) ? 32
+        // A slider moves faster than a full-resolution edit. Let it settle first.
+        : 80
 
     readonly property real maxWheelDeltaPerEvent: 120
 
@@ -1599,7 +1608,9 @@ Window {
             prepareForImageOpen()
 
         residentImageUrl = u
+        browseIndexDirection = 0
         decodedFullBaseReady = false
+        keepsDecodedRaster = !browseBurstActive
         if (looksLikeRaw(u)) {
             // Do not synchronously probe LibRaw before the asynchronous preview
             // provider starts. Prime a conservative preview-first state and
@@ -1694,6 +1705,10 @@ Window {
             browseIdleTimer.restart()
             return
         }
+        if (formatSupport.directoryIndexPending(root.residentImageUrl)) {
+            browseIndexDirection = direction > 0 ? 1 : -1
+            return
+        }
         const adjacent = formatSupport.adjacentImage(root.residentImageUrl, direction)
         if (FileUrls.isLocal(adjacent)) {
             const now = Date.now()
@@ -1709,6 +1724,16 @@ Window {
             browseImageReadyForFrame = false
             loadImageUrl(adjacent, true)
         }
+    }
+
+    function resumeEarlyBrowse() {
+        if (browseIndexDirection === 0)
+            return
+        const direction = browseIndexDirection
+        browseIndexDirection = 0
+        // One scanner serves every window: another one's folder may have replaced ours.
+        formatSupport.prepareDirectoryIndex(root.residentImageUrl)
+        browseImage(direction)
     }
 
     function refreshNearbyPreviews() {
@@ -2191,6 +2216,7 @@ Window {
 
     function stopOptionalWorkForLifecycle() {
         nearbyPreviewTimer.stop()
+        imageViewport.previewRefreshDeferred = false
         fullResTimer.stop()
         browseIdleTimer.stop()
         rawMetadataProbeTimer.stop()
@@ -2412,6 +2438,7 @@ Window {
     Connections {
         target: root.formatSupport
         function onDirectoryIndexReady() {
+            root.resumeEarlyBrowse()
             if (FileUrls.isLocal(root.residentImageUrl)
                     && root.formatSupport.hasDirectoryIndex(root.residentImageUrl))
                 nearbyPreviewTimer.restart()
@@ -2984,6 +3011,9 @@ Window {
             fullBaseHandoffEnabled: root.fullResolutionRenderingEnabled
                 && !root.imageLimitedToPreview && !root.currentImageAnimated
                 && !root.browseBurstActive && !root.browseAwaitingFrame
+            fullDetailFollows: root.keepsDecodedRaster && root.fullResolutionRenderingEnabled
+                && !root.imageLimitedToPreview && !root.currentImageAnimated
+            promotionScheduled: fullResTimer.running
             rawFastPhase: root.rawFastPhase
             rawPreviewFirst: root.rawPreviewFirst
             parallelFullResolutionEnabled: root.previewPhase && !root.browseBurstActive
@@ -3002,6 +3032,8 @@ Window {
             previewSourceHeight: root.browseAwaitingFrame || root.browseBurstActive
                 ? root.burstPreviewSize().height : root.previewSourceHeight()
             rapidBrowseMode: root.browseAwaitingFrame || root.browseBurstActive
+            previewStays: (!root.fullResolutionRenderingEnabled || root.imageLimitedToPreview)
+                && !root.currentImageAnimated
             animatedSource: root.residentImageUrl
             animationController: root.animationController
             motionPhotoSession: root.motionPhotoSession
@@ -3993,6 +4025,9 @@ Window {
         onTriggered: {
             const usePreview = root.imageLimitedToPreview || (root.rawPreviewFirst
                 ? !root.rawFullDetailRequested : root.shouldUsePreview())
+            const alreadyShown = usePreview && root.previewPhase
+                && imageViewport.imageStatus === Image.Ready && !imageViewport.decodePending
+            const previousSource = root.renderedProviderSource
             root.previewPhase = usePreview
             root.refreshEditedPreviewSource()
             // Promote only after ImageViewport reports that the edited preview
@@ -4000,6 +4035,12 @@ Window {
             // preview with a second full-resolution request, retaining two
             // large image buffers and defeating the preview stage.
             fullResTimer.stop()
+            // A refresh that changed nothing reports no new image. Resume here,
+            // or the photo would stay at its preview.
+            if (alreadyShown && root.renderedProviderSource === previousSource
+                    && root.fullResolutionRenderingEnabled
+                    && !root.browseBurstActive && !root.browseAwaitingFrame)
+                fullResTimer.restart()
         }
     }
 }

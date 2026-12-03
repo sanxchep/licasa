@@ -157,8 +157,8 @@ ImageSaveResult writeExportImage(QImage image, const ImageDestination& destinati
                     "Output dimensions must be between 1% and 200% of the edited image."))};
     }
     if (size != image.size() && !ImageExport::isIcon(destination.format)) {
-        image = image.scaled(size, Qt::IgnoreAspectRatio,
-                             options.nearest ? Qt::FastTransformation : Qt::SmoothTransformation);
+        image = options.nearest ? image.scaled(size, Qt::IgnoreAspectRatio, Qt::FastTransformation)
+                                : ImageDecodeContract::smoothScaled(image, size);
         if (image.isNull()) {
             return {{},
                     userMessage(QT_TRANSLATE_NOOP("ImageSaveOperations",
@@ -254,7 +254,7 @@ ImageSaveResult writeEditedImage(const QString& sourcePath, QString destinationP
     if (!reader.canRead()) {
         return {{}, ImageProcessing::readerErrorOrFallback(reader)};
     }
-    const QSize sourceSize = reader.size();
+    const QSize sourceSize = ImageDecodeContract::rasterSize(reader);
     if (!sourceSize.isValid()) {
         return {{},
                 userMessage(QT_TRANSLATE_NOOP(
@@ -265,7 +265,7 @@ ImageSaveResult writeEditedImage(const QString& sourcePath, QString destinationP
         return {{}, ImageProcessing::imageLimitError(maximumMegapixels)};
     }
 
-    QImage image = reader.read();
+    QImage image = ImageDecodeContract::readRaster(reader);
     if (image.isNull()) {
         return {{}, ImageProcessing::readerErrorOrFallback(reader)};
     }

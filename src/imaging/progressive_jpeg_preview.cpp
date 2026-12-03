@@ -4,9 +4,12 @@
 #include <QFile>
 #include <QImageReader>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <jerror.h>
 #include <jpeglib.h>
+#include <new>
 #include <setjmp.h>
 #include <utility>
 
@@ -15,10 +18,22 @@ namespace {
 constexpr int earlyScan = 4;
 constexpr quint64 maximumFastPathPixels = 120ull * 1000 * 1000;
 constexpr quint64 maximumPreviewBytes = 64ull * 1024 * 1024;
+constexpr qsizetype maximumProfileBytes = 4 * 1024 * 1024;
 
 struct JpegError {
     jpeg_error_mgr base;
     jmp_buf jump;
+};
+
+// The ICC profile as its APP2 parts arrive. Parts that are missing, repeated, out of order or
+// beyond the allowance leave the file to Qt's reader, which uses the same profile.
+struct ProfileParts {
+    QByteArray profile;
+    int expected = 0;
+    int read = 0;
+    bool invalid = false;
+
+    bool complete() const { return !invalid && read == expected; }
 };
 
 struct State {
@@ -26,6 +41,7 @@ struct State {
     JpegError error{};
     FILE* file = nullptr;
     QImage image;
+    ProfileParts parts;
     bool created = false;
 };
 
@@ -53,16 +69,85 @@ void release(State* state)
     delete state;
 }
 
-bool hasEmbeddedIcc(const jpeg_decompress_struct& jpeg)
+unsigned nextByte(j_decompress_ptr jpeg)
 {
-    constexpr char prefix[] = "ICC_PROFILE";
-    for (jpeg_saved_marker_ptr marker = jpeg.marker_list; marker; marker = marker->next) {
-        if (marker->marker == JPEG_APP0 + 2 && marker->data_length >= sizeof(prefix) &&
-            std::memcmp(marker->data, prefix, sizeof(prefix)) == 0) {
-            return true;
-        }
+    jpeg_source_mgr* source = jpeg->src;
+    if (source->bytes_in_buffer == 0 && !source->fill_input_buffer(jpeg)) {
+        ERREXIT(jpeg, JERR_CANT_SUSPEND);
     }
-    return false;
+    --source->bytes_in_buffer;
+    return *source->next_input_byte++;
+}
+
+void skipBytes(j_decompress_ptr jpeg, long count)
+{
+    if (count > 0) {
+        jpeg->src->skip_input_data(jpeg, count);
+    }
+}
+
+// Reads each APP2 marker while the header is parsed instead of letting libjpeg keep whole
+// markers: only ICC profile parts are copied, into one buffer that never exceeds the profile
+// allowance; any other APP2 data is skipped without being stored. A truncated file reaches the
+// end-of-file warning, which the error handler turns into Qt's path.
+boolean readApp2(j_decompress_ptr jpeg)
+{
+    auto& parts = static_cast<State*>(jpeg->client_data)->parts;
+    long remaining = long(nextByte(jpeg)) << 8;
+    remaining += long(nextByte(jpeg));
+    remaining -= 2;
+    constexpr char prefix[] = "ICC_PROFILE";
+    if (remaining < long(sizeof(prefix))) {
+        skipBytes(jpeg, remaining);
+        return TRUE;
+    }
+    char head[sizeof(prefix)];
+    for (char& byte : head) {
+        byte = char(nextByte(jpeg));
+    }
+    remaining -= long(sizeof(prefix));
+    if (std::memcmp(head, prefix, sizeof(prefix)) != 0) {
+        skipBytes(jpeg, remaining);
+        return TRUE;
+    }
+    if (parts.invalid || remaining <= 2) {
+        parts.invalid = true;
+        skipBytes(jpeg, remaining);
+        return TRUE;
+    }
+    const int sequence = int(nextByte(jpeg));
+    const int count = int(nextByte(jpeg));
+    remaining -= 2;
+    const qsizetype at = parts.profile.size();
+    if (sequence != parts.read + 1 || (parts.read > 0 && count != parts.expected) ||
+        at + remaining > maximumProfileBytes) {
+        parts.invalid = true;
+        skipBytes(jpeg, remaining);
+        return TRUE;
+    }
+    try {
+        parts.profile.resize(at + remaining);
+    } catch (const std::bad_alloc&) {
+        parts.invalid = true;
+        skipBytes(jpeg, remaining);
+        return TRUE;
+    }
+    parts.expected = count;
+    ++parts.read;
+    char* output = parts.profile.data() + at;
+    jpeg_source_mgr* source = jpeg->src;
+    while (remaining > 0) {
+        if (source->bytes_in_buffer == 0 && !source->fill_input_buffer(jpeg)) {
+            ERREXIT(jpeg, JERR_CANT_SUSPEND);
+        }
+        const size_t copied = std::min(size_t(remaining), source->bytes_in_buffer);
+        std::memcpy(output, source->next_input_byte, copied);
+        output += copied;
+        source->next_input_byte += copied;
+        source->bytes_in_buffer -= copied;
+        remaining -= long(copied);
+    }
+    return TRUE;
 }
 
 int scaleDenominator(const jpeg_decompress_struct& jpeg, const QSize& requestedSize)
@@ -96,14 +181,16 @@ State* decodeFirstScans(const QByteArray& fileName, const QSize& requestedSize,
     jpeg_create_decompress(&state->jpeg);
     state->created = true;
     jpeg_stdio_src(&state->jpeg, state->file);
-    jpeg_save_markers(&state->jpeg, JPEG_APP0 + 2, 12);
+    state->jpeg.client_data = state;
+    jpeg_set_marker_processor(&state->jpeg, JPEG_APP0 + 2, readApp2);
     jpeg_read_header(&state->jpeg, TRUE);
     const quint64 sourcePixels = quint64(state->jpeg.image_width) * state->jpeg.image_height;
     if (!state->jpeg.progressive_mode || sourcePixels == 0 || sourcePixels > maximumPixels ||
         sourcePixels > maximumFastPathPixels ||
         (state->jpeg.jpeg_color_space != JCS_YCbCr &&
          state->jpeg.jpeg_color_space != JCS_GRAYSCALE) ||
-        hasEmbeddedIcc(state->jpeg)) {
+        !state->parts.complete() ||
+        (!state->parts.profile.isEmpty() && state->jpeg.jpeg_color_space != JCS_YCbCr)) {
         release(state);
         return nullptr;
     }
@@ -160,11 +247,14 @@ QImage readEarlyProgressiveJpegPreview(const QString& path, const QSize& request
         return {};
     }
     QImage owned = std::move(state->image);
+    const QByteArray profile = std::move(state->parts.profile);
     release(state);
-    if (owned.isNull()) {
+    const QColorSpace space =
+        profile.isEmpty() ? QColorSpace(QColorSpace::SRgb) : QColorSpace::fromIccProfile(profile);
+    if (owned.isNull() || !space.isValid()) {
         return {};
     }
-    owned.setColorSpace(QColorSpace(QColorSpace::SRgb));
+    owned.setColorSpace(space);
     return owned.size() == requestedSize
                ? owned
                : owned.scaled(requestedSize, Qt::IgnoreAspectRatio, Qt::FastTransformation);

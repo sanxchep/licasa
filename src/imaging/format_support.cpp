@@ -281,6 +281,17 @@ bool FormatSupport::hasDirectoryIndex(const QUrl& current) const
            indexedDirectoryModified_ == QFileInfo(directory).lastModified();
 }
 
+bool FormatSupport::directoryIndexPending(const QUrl& current) const
+{
+    if (preparingDirectory_.isEmpty()) {
+        return false;
+    }
+    const QString directory = QFileInfo(current.toLocalFile()).absolutePath();
+    return directory == preparingDirectory_ &&
+           QFileInfo(directory).lastModified() == preparingDirectoryModified_ &&
+           !hasDirectoryIndex(current);
+}
+
 const QStringList& FormatSupport::imagesInDirectory(const QString& directory) const
 {
     const QDateTime modified = QFileInfo(directory).lastModified();

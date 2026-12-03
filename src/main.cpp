@@ -13,6 +13,7 @@
 #include "export/image_save_service.h"
 #include "imaging/async_image_provider.h"
 #include "imaging/codec_plugins.h"
+#include "imaging/early_decode.h"
 #include "imaging/format_support.h"
 #include "imaging/image_animation.h"
 #include "imaging/image_probe.h"
@@ -34,6 +35,7 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QQmlApplicationEngine>
+#include <QScreen>
 #include <QThreadPool>
 #include <QTimer>
 #include <QVariantMap>
@@ -171,11 +173,23 @@ int main(int argc, char* argv[])
     Licasa::LanguageManager languageManager;
     languageManager.setReleaseDate(releaseDate);
     Licasa::ImageResourcePolicy imageResourcePolicy(viewerPreferences);
+    // A cold start decodes the photo it opens while the interface below is built (N7).
+    std::shared_ptr<Licasa::EarlyDecode> earlyDecode;
+    if (Licasa::EarlyDecode::worthwhile(options.initialUrl, options.background) &&
+        QGuiApplication::primaryScreen()) {
+        imageResourcePolicy.prepareForProcessing();
+        const QScreen* screen = QGuiApplication::primaryScreen();
+        earlyDecode = Licasa::EarlyDecode::start(
+            options.initialUrl.toLocalFile(),
+            Licasa::EarlyDecode::previewSizeForScreen(screen->size(), screen->devicePixelRatio()),
+            imageResourcePolicy.maximumImagePixels());
+    }
     Licasa::ImageProbe imageProbe(imageResourcePolicy);
     Licasa::FormatSupport formatSupport;
     Licasa::ImageSaveService imageSaveService(imageResourcePolicy);
     NativeWindowOps nativeWindowOps;
     auto* decodeProvider = new Licasa::AsyncImageProvider(imageResourcePolicy);
+    decodeProvider->setEarlyDecode(std::move(earlyDecode));
     Licasa::ImageAnimationService imageAnimationService(imageResourcePolicy, *decodeProvider);
     QQmlApplicationEngine engine;
     QObject::connect(&languageManager, &Licasa::LanguageManager::languageChanged, &engine, [&] {

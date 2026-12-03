@@ -532,6 +532,47 @@ class AsyncImageProviderTest final : public QObject {
         QVERIFY(Licasa::readFastWebpPreview(path, QSize(600, 400), 4'000'000, 1'000'000, &cancelled)
                     .isNull());
     }
+
+    void fullWebpMatchesQtAndCanStop()
+    {
+        QTemporaryDir images;
+        const QString path = images.filePath(QStringLiteral("photo.webp"));
+        QImage source(1801, 1203, QImage::Format_RGB32);
+        for (int y = 0; y < source.height(); ++y) {
+            for (int x = 0; x < source.width(); ++x) {
+                source.setPixel(x, y, qRgb((x * 7 + y) & 255, (x ^ y) & 255, (x * y / 64) & 255));
+            }
+        }
+        for (const int quality : {60, 95, 100}) {
+            QImageWriter writer(path, "webp");
+            writer.setQuality(quality);
+            QVERIFY2(writer.write(source), qPrintable(writer.errorString()));
+            const QImage expected = QImageReader(path).read();
+            std::atomic_bool cancelled{false};
+            const QImage actual = Licasa::readFastWebpFull(path, 4'000'000, &cancelled);
+            QCOMPARE(actual.format(), expected.format());
+            QCOMPARE(actual, expected);
+            QVERIFY(Licasa::readFastWebpFull(path, 2'000'000, &cancelled).isNull());
+            cancelled.store(true);
+            QVERIFY(Licasa::readFastWebpFull(path, 4'000'000, &cancelled).isNull());
+        }
+        std::atomic_bool running{false};
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadWrite));
+        const QByteArray whole = file.readAll();
+        // Every truncation is refused; the caller then keeps Qt's reader and error.
+        for (const int kept : {0, 11, 12, 20, 400, int(whole.size()) / 2, int(whole.size()) - 1}) {
+            QVERIFY(file.resize(0) && file.seek(0) && file.write(whole.left(kept)) == kept &&
+                    file.flush());
+            QVERIFY2(Licasa::readFastWebpFull(path, 4'000'000, &running).isNull(),
+                     qPrintable(QString::number(kept)));
+        }
+        source = source.convertToFormat(QImage::Format_ARGB32);
+        source.setPixel(5, 5, qRgba(10, 20, 30, 40));
+        file.close();
+        QVERIFY(source.save(path, "webp", 90));
+        QVERIFY(Licasa::readFastWebpFull(path, 4'000'000, &running).isNull());
+    }
 #endif
 #ifdef LICASA_HAVE_FAST_TIFF_PREVIEW
     void largeGrayTiffPreviewStaysBoundedAndCancelable()
@@ -832,6 +873,257 @@ class AsyncImageProviderTest final : public QObject {
         QCOMPARE(fullTexture->image(),
                  fullReference.convertToFormat(fullTexture->image().format()));
         QCOMPARE(fullTexture->image().size(), sourceSize);
+    }
+
+    // A paired preview whose full reader is already requested must not take the processing
+    // gate first: full detail would wait for all of it (N13). The full reader is held at the
+    // gate while the preview starts; released, full detail must get the gate at once, every
+    // time, instead of after the whole preview.
+    void pairedPreviewDoesNotMakeFullDetailWait()
+    {
+        // The phase trace flag is cached on first decode: run in a fresh child, as above.
+        if (!qEnvironmentVariableIsSet("LICASA_PAIR_RACE_TEST_CHILD")) {
+            QProcess child;
+            QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+            environment.insert(QStringLiteral("LICASA_PAIR_RACE_TEST_CHILD"), QStringLiteral("1"));
+            environment.insert(QStringLiteral("LICASA_TRACE_DECODE_PHASES"), QStringLiteral("1"));
+            child.setProcessEnvironment(environment);
+            child.setProcessChannelMode(QProcess::MergedChannels);
+            child.start(QCoreApplication::applicationFilePath(),
+                        {QStringLiteral("pairedPreviewDoesNotMakeFullDetailWait"),
+                         QStringLiteral("-platform"), QStringLiteral("offscreen")});
+            const bool finished = child.waitForFinished(15000);
+            if (!finished) {
+                child.kill();
+                child.waitForFinished(5000);
+            }
+            const QByteArray output = child.readAll();
+            QVERIFY2(finished, output.constData());
+            QVERIFY2(child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0,
+                     output.constData());
+            return;
+        }
+        QTemporaryDir settings;
+        QTemporaryDir images;
+        QVERIFY(settings.isValid());
+        QVERIFY(images.isValid());
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
+        Licasa::ViewerPreferences preferences;
+        Licasa::ImageResourcePolicy policy(preferences);
+        // The preview reads the whole file: long enough to tell waiting from not waiting.
+        const QString path = images.filePath(QStringLiteral("race.png"));
+        QImage image(4000, 3000, QImage::Format_RGB32);
+        for (int y = 0; y < image.height(); ++y) {
+            auto* line = reinterpret_cast<QRgb*>(image.scanLine(y));
+            for (int x = 0; x < image.width(); ++x) {
+                line[x] = qRgb((x * 7 + y) & 255, (y * 3) & 255, (x ^ y) & 255);
+            }
+        }
+        QImageWriter writer(path, "png");
+        writer.setCompression(1);
+        QVERIFY(writer.write(image));
+        const QString base =
+            QStringLiteral("1/") + QString::fromLatin1(QUrl::toPercentEncoding(path));
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            Licasa::AsyncImageProvider provider(policy);
+            const QString pair = QStringLiteral("&licasa_pair=race-%1").arg(attempt);
+            // Held 5 ms; a full reader that waited for the preview shows its decode on top.
+            QTest::ignoreMessage(QtInfoMsg,
+                                 QRegularExpression(QStringLiteral(
+                                     "^\\[Licasa\\] Decode phases: speculative-full queue_ms= \\S+ "
+                                     "gate_ms= ([0-9]|[12][0-9])(\\.[0-9]+)?(e-[0-9]+)? ")));
+            // The preview waits for its partner, not 30 ms for nothing.
+            QTest::ignoreMessage(QtInfoMsg,
+                                 QRegularExpression(QStringLiteral(
+                                     "^\\[Licasa\\] Decode phases: parallel-preview queue_ms= \\S+ "
+                                     "gate_ms= ([0-9]|1[0-9]|2[0-4])(\\.[0-9]+)?(e-[0-9]+)? ")));
+            QMutexLocker gate(&policy.processingMutex());
+            std::unique_ptr<QQuickImageResponse> full(provider.requestImageResponse(
+                base + QStringLiteral("?licasa_stage=full&licasa_parallel=full") + pair, QSize()));
+            std::unique_ptr<QQuickImageResponse> preview(provider.requestImageResponse(
+                base + QStringLiteral("?licasa_stage=preview&licasa_parallel=preview") + pair,
+                QSize(600, 450)));
+            QThread::msleep(5);
+            gate.unlock();
+            provider.waitForPendingWork();
+            QVERIFY(full->errorString().isEmpty());
+            QVERIFY(preview->errorString().isEmpty());
+            std::unique_ptr<QQuickTextureFactory> fullTexture(full->textureFactory());
+            QVERIFY(fullTexture);
+            QCOMPARE(fullTexture->image().size(), QSize(4000, 3000));
+        }
+    }
+
+    // Next shows a prepared preview for QOI, Netpbm, TGA and a single-frame GIF too. An
+    // animated GIF plays instead and gets none; XBM stays as it was.
+    void moreStillFormatsAreReadyOnNext_data()
+    {
+        QTest::addColumn<QString>("name");
+        QTest::addColumn<bool>("ready");
+        for (const char* name : {"photo.ppm", "photo.pgm", "photo.pbm", "photo.pnm", "photo.qoi",
+                                 "photo.tga", "single.gif"}) {
+            QTest::newRow(name) << QString::fromLatin1(name) << true;
+        }
+        QTest::newRow("animated.gif") << QStringLiteral("animated.gif") << false;
+        QTest::newRow("photo.xbm") << QStringLiteral("photo.xbm") << false;
+    }
+
+    void moreStillFormatsAreReadyOnNext()
+    {
+        QFETCH(QString, name);
+        QFETCH(bool, ready);
+        QTemporaryDir settings;
+        QTemporaryDir images;
+        QVERIFY(settings.isValid());
+        QVERIFY(images.isValid());
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
+        Licasa::ViewerPreferences preferences;
+        Licasa::ImageResourcePolicy policy(preferences);
+        Licasa::AsyncImageProvider provider(policy);
+        const QString path = images.filePath(name);
+        const QSize size(60, 40);
+        QImage source(size, QImage::Format_RGB32);
+        for (int y = 0; y < size.height(); ++y) {
+            for (int x = 0; x < size.width(); ++x) {
+                source.setPixel(x, y, qRgb(x * 4, y * 6, 128));
+            }
+        }
+        QByteArray bytes;
+        const QString suffix = name.section('.', -1);
+        if (suffix == "qoi") {
+            // QOI: header, one RGB chunk per pixel, end marker.
+            bytes = "qoif" + QByteArray(8, '\0') + QByteArray::fromHex("0300");
+            qToBigEndian<quint32>(quint32(size.width()), bytes.data() + 4);
+            qToBigEndian<quint32>(quint32(size.height()), bytes.data() + 8);
+            for (int y = 0; y < size.height(); ++y) {
+                for (int x = 0; x < size.width(); ++x) {
+                    const QRgb pixel = source.pixel(x, y);
+                    bytes += char(0xfe);
+                    bytes += char(qRed(pixel));
+                    bytes += char(qGreen(pixel));
+                    bytes += char(qBlue(pixel));
+                }
+            }
+            bytes += QByteArray::fromHex("0000000000000001");
+        } else if (suffix == "tga") {
+            // Uncompressed 24-bit TGA, first row on top, with the TrueVision 2.0 footer Qt needs.
+            bytes = QByteArray::fromHex("000002000000000000000000") + QByteArray(4, '\0') +
+                    QByteArray::fromHex("1820");
+            qToLittleEndian<quint16>(quint16(size.width()), bytes.data() + 12);
+            qToLittleEndian<quint16>(quint16(size.height()), bytes.data() + 14);
+            for (int y = 0; y < size.height(); ++y) {
+                for (int x = 0; x < size.width(); ++x) {
+                    const QRgb pixel = source.pixel(x, y);
+                    bytes += char(qBlue(pixel));
+                    bytes += char(qGreen(pixel));
+                    bytes += char(qRed(pixel));
+                }
+            }
+            bytes += QByteArray(8, '\0') + QByteArray("TRUEVISION-XFILE.") + '\0';
+        } else if (suffix == "gif") {
+            // One 1x1 frame; the animated file repeats it after the colour table.
+            bytes =
+                QByteArray::fromBase64("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7");
+            if (name == "animated.gif") {
+                bytes = bytes.chopped(1) + bytes.mid(19, bytes.size() - 20) + ';';
+            }
+        }
+        if (bytes.isEmpty()) {
+            QVERIFY(source.save(path, suffix == "pnm" ? "ppm" : suffix.toLatin1().constData()));
+        } else {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write(bytes), bytes.size());
+        }
+        QImageReader check(path);
+        QVERIFY2(check.canRead(), qPrintable(check.errorString()));
+        QCOMPARE(check.imageCount() > 1, name == "animated.gif");
+
+        const QUrl url = QUrl::fromLocalFile(path);
+        const QSize requested(400, 300);
+        provider.prepareNearbyPreviews({url}, requested, 384);
+        provider.waitForPendingWork();
+        QCOMPARE(provider.hasNearbyPreview(url), ready);
+        if (!ready) {
+            return;
+        }
+        const quint64 hitsBefore = provider.nearbyPreviewHitCount();
+        std::unique_ptr<QQuickImageResponse> response(provider.requestImageResponse(
+            QStringLiteral("1/") + QString::fromLatin1(QUrl::toPercentEncoding(path)) +
+                QStringLiteral("?licasa_stage=preview"),
+            requested));
+        provider.waitForPendingWork();
+        QVERIFY2(response->errorString().isEmpty(), qPrintable(response->errorString()));
+        std::unique_ptr<QQuickTextureFactory> texture(response->textureFactory());
+        QVERIFY(texture);
+        QCOMPARE(provider.nearbyPreviewHitCount(), hitsBefore + 1);
+        QImageReader whole(path);
+        const QImage expected = whole.read();
+        QCOMPARE(texture->image().size(), expected.size());
+        QCOMPARE(texture->image().convertToFormat(QImage::Format_RGB32).pixel(0, 0),
+                 expected.convertToFormat(QImage::Format_RGB32).pixel(0, 0));
+    }
+
+    // When full detail follows, Qt's read is two to three times faster than the
+    // streaming filter, and full detail takes its raster: the file is read once.
+    void pnmPreviewBeforeFullDetailReadsTheFileOnce()
+    {
+        QTemporaryDir settings;
+        QTemporaryDir images;
+        QVERIFY(settings.isValid());
+        QVERIFY(images.isValid());
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
+        Licasa::ViewerPreferences preferences;
+        Licasa::ImageResourcePolicy policy(preferences);
+        Licasa::AsyncImageProvider provider(policy);
+        const QString path = images.filePath(QStringLiteral("follows.ppm"));
+        const QSize sourceSize(1200, 800);
+        const QSize target(600, 400);
+        QByteArray bytes("P6\n1200 800\n255\n");
+        for (int y = 0; y < sourceSize.height(); ++y) {
+            for (int x = 0; x < sourceSize.width(); ++x) {
+                bytes.append(char((x * 17 + y * 31) & 255));
+                bytes.append(char((x * 37 + y * 13) & 255));
+                bytes.append(char((x * 7 + y * 43) & 255));
+            }
+        }
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(bytes), bytes.size());
+        file.close();
+        QImageReader reader(path);
+        const QImage whole = reader.read().convertToFormat(QImage::Format_RGB32);
+        QVERIFY(!whole.isNull());
+        const auto same = [](QImage one, QImage two) {
+            one = one.convertToFormat(QImage::Format_RGB32);
+            two = two.convertToFormat(QImage::Format_RGB32);
+            one.setColorSpace(QColorSpace(QColorSpace::SRgb));
+            two.setColorSpace(QColorSpace(QColorSpace::SRgb));
+            return one == two;
+        };
+
+        const QString base =
+            QStringLiteral("1/") + QString::fromLatin1(QUrl::toPercentEncoding(path));
+        std::unique_ptr<QQuickImageResponse> preview(provider.requestImageResponse(
+            base + QStringLiteral("?licasa_stage=preview&cm=0&licasa_full_follows=1"), target));
+        provider.waitForPendingWork();
+        QVERIFY2(preview->errorString().isEmpty(), qPrintable(preview->errorString()));
+        std::unique_ptr<QQuickTextureFactory> previewTexture(preview->textureFactory());
+        QVERIFY(previewTexture);
+        QVERIFY(same(previewTexture->image(),
+                     whole.scaled(target, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)));
+        QVERIFY(provider.hasDecodedFullBase(QUrl::fromLocalFile(path)));
+
+        std::unique_ptr<QQuickImageResponse> full(provider.requestImageResponse(
+            base + QStringLiteral("?licasa_stage=full&cm=0"), QSize()));
+        provider.waitForPendingWork();
+        QVERIFY2(full->errorString().isEmpty(), qPrintable(full->errorString()));
+        std::unique_ptr<QQuickTextureFactory> fullTexture(full->textureFactory());
+        QVERIFY(fullTexture);
+        QVERIFY(same(fullTexture->image(), whole));
     }
 
     void largePngPreviewReusesItsDecodedFullBase()

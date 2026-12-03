@@ -1,6 +1,10 @@
 #include "imaging/nearby_preview_cache.h"
+#include "imaging/display_color.h"
 #include "imaging/image_resource_policy.h"
 #include "imaging/preview_decode_support.h"
+#ifdef LICASA_HAVE_FAST_PNG_DECODE
+#include "imaging/fast_png_decode.h"
+#endif
 #ifdef LICASA_HAVE_FAST_PNG_PREVIEW
 #include "imaging/fast_png_preview.h"
 #endif
@@ -118,12 +122,26 @@ void NearbyPreviewCache::clear()
 
 QImage NearbyPreviewCache::lookup(const QString& path)
 {
+    FileStamp prepared;
+    quint64 generation = 0;
+    {
+        QMutexLocker lock(&mutex);
+        const auto it = entries.constFind(path);
+        if (it == entries.cend()) {
+            return {};
+        }
+        prepared = it->stamp;
+        generation = it->generation;
+    }
+    // Opening and inspecting a file can take long on slow storage. The interface
+    // thread moves and clears this cache, so it must not wait for that.
+    const bool unchanged = sameFileStamp(prepared, inspectFile(path));
     QMutexLocker lock(&mutex);
-    auto it = entries.find(path);
-    if (it == entries.end()) {
+    const auto it = entries.find(path);
+    if (it == entries.end() || it->generation != generation) {
         return {};
     }
-    if (!sameFileStamp(it->stamp, fileStamp(path))) {
+    if (!unchanged) {
         bytes -= it->image.sizeInBytes();
         entries.erase(it);
         attempted.remove(path);
@@ -133,28 +151,58 @@ QImage NearbyPreviewCache::lookup(const QString& path)
     return it->image;
 }
 
+bool NearbyPreviewCache::worthWaiting(const PngWait& wait)
+{
+    constexpr qint64 unknownLimitMs = 700;
+    constexpr qint64 stallLimitMs = 150;
+    if (wait.progress < 0) {
+        return wait.waitedMs < unknownLimitMs;
+    }
+    if (wait.stalledMs >= stallLimitMs) {
+        return false;
+    }
+    return !wait.ownWorkCanStart || 1000 - wait.progress <= wait.ownWork;
+}
+
 void NearbyPreviewCache::waitForActivePng(const QString& path,
-                                          const std::atomic_bool* selectedCancelled)
+                                          const std::atomic_bool* selectedCancelled, int ownWork,
+                                          const std::function<bool()>& ownWorkCanStart)
 {
     QMutexLocker lock(&mutex);
-    if (activePath != path || !activeCancellation ||
-        activeCancellation->load(std::memory_order_relaxed)) {
-        return;
-    }
-    // The preview-only PNG reader may already be halfway through the same
-    // file. Wait on this worker instead of starting a duplicate full read.
-    // The selected request can still fall back if that work stalls.
+    // The preview-only PNG reader may already be well into the same file. Wait
+    // for it while it will be done before a read of our own, and stop it once
+    // it will not: two reads of one file would only slow each other down.
     QElapsedTimer timer;
     timer.start();
+    PngWait wait;
+    wait.ownWork = ownWork;
+    qint64 advancedAt = 0;
     while (activePath == path && activeCancellation &&
            !activeCancellation->load(std::memory_order_relaxed) &&
            !(selectedCancelled && selectedCancelled->load(std::memory_order_relaxed))) {
-        const int remaining = 700 - int(timer.elapsed());
-        if (remaining <= 0) {
-            break;
+        const int progress = activeProgress ? activeProgress->load(std::memory_order_relaxed) : -1;
+        wait.waitedMs = timer.elapsed();
+        if (progress != wait.progress) {
+            wait.progress = progress;
+            advancedAt = wait.waitedMs;
         }
-        activeFinished.wait(&mutex, std::min(remaining, 25));
+        wait.stalledMs = wait.waitedMs - advancedAt;
+        wait.ownWorkCanStart = ownWorkCanStart && ownWorkCanStart();
+        if (!worthWaiting(wait)) {
+            if (wait.progress >= 0) {
+                cancelActive();
+            }
+            return;
+        }
+        activeFinished.wait(&mutex, 2);
     }
+}
+
+int NearbyPreviewCache::activePngProgress() const
+{
+    QMutexLocker lock(&mutex);
+    return activeProgress && !activePath.isEmpty() ? activeProgress->load(std::memory_order_relaxed)
+                                                   : -1;
 }
 
 bool NearbyPreviewCache::setWindow(const QList<QUrl>& urls, const QSize& requested, int memoryMiB)
@@ -223,6 +271,7 @@ void NearbyPreviewCache::run(ImageResourcePolicy& policy, QThreadPool& pool)
     qsizetype cacheBudgetBytes = 0;
     int priority = -1;
     auto cancellation = std::make_shared<std::atomic_bool>(false);
+    auto progress = std::make_shared<std::atomic_int>(-1);
     {
         QMutexLocker lock(&mutex);
         for (int index = 0; index < desired.size(); ++index) {
@@ -246,6 +295,7 @@ void NearbyPreviewCache::run(ImageResourcePolicy& policy, QThreadPool& pool)
         maxBytes = slotLimit;
         cacheBudgetBytes = byteLimit;
         activeCancellation = cancellation;
+        activeProgress = progress;
         activePath = path;
         activeRequestedSize = target;
     }
@@ -260,7 +310,11 @@ void NearbyPreviewCache::run(ImageResourcePolicy& policy, QThreadPool& pool)
     const bool prefetchCandidate =
         isJpegSuffix(suffix) || isJp2Suffix(suffix) || suffix == QStringLiteral("png") ||
         suffix == QStringLiteral("webp") || suffix == QStringLiteral("bmp") ||
-        isTiffSuffix(suffix) || suffix == QStringLiteral("avif") || embeddedCodec || raw;
+        isTiffSuffix(suffix) || suffix == QStringLiteral("avif") || embeddedCodec || raw ||
+        suffix == QStringLiteral("qoi") || suffix == QStringLiteral("tga") ||
+        suffix == QStringLiteral("gif") || suffix == QStringLiteral("ppm") ||
+        suffix == QStringLiteral("pgm") || suffix == QStringLiteral("pbm") ||
+        suffix == QStringLiteral("pnm");
     if (prefetchCandidate && before.isValid() && maxBytes > 0 && target.isValid()) {
 #ifdef LICASA_HAVE_FAST_TIFF_PREVIEW
         if (isTiffSuffix(suffix)) {
@@ -290,7 +344,7 @@ void NearbyPreviewCache::run(ImageResourcePolicy& policy, QThreadPool& pool)
             }
             reader.setAutoTransform(true);
             if (reader.canRead()) {
-                const QSize source = reader.size();
+                const QSize source = ImageDecodeContract::rasterSize(reader);
 #ifdef LICASA_HAVE_FAST_PNG_PREVIEW
                 // Decoding a large PNG still consumes CPU for every source
                 // row. Prepare the closest three, then leave farther files
@@ -303,7 +357,7 @@ void NearbyPreviewCache::run(ImageResourcePolicy& policy, QThreadPool& pool)
                     if (scaled.isValid()) {
                         decoded =
                             readFastPngNearbyPreview(path, scaled, policy.maximumImagePixels(),
-                                                     maxBytes, cancellation.get());
+                                                     maxBytes, cancellation.get(), progress.get());
                     }
                 }
 #endif
@@ -343,7 +397,9 @@ void NearbyPreviewCache::run(ImageResourcePolicy& policy, QThreadPool& pool)
                               .toSize()
                         : QSize();
                 const bool animatedEmbeddedCodec = embeddedCodec && reader.supportsAnimation();
-                const bool animatedNativeStill = nativeStillCodec && reader.supportsAnimation();
+                const bool animatedNativeStill =
+                    (nativeStillCodec && reader.supportsAnimation()) ||
+                    (suffix == QStringLiteral("gif") && reader.imageCount() != 1);
                 const bool boundedNativeStill =
                     nativeStillCodec && priority < 3 && !animatedNativeStill &&
                     ImageDecodeContract::allows(source, nativeStillPixels);
@@ -369,6 +425,19 @@ void NearbyPreviewCache::run(ImageResourcePolicy& policy, QThreadPool& pool)
                     reader.device()
                         ->property(ImageDecodeContract::boundedGridPreviewProperty)
                         .toBool();
+#ifdef LICASA_HAVE_FAST_PNG_DECODE
+                // A small source is read whole either way. The quick reader only
+                // needs its raster, which is no larger than a cached neighbor.
+                if (decoded.isNull() && suffix == QStringLiteral("png") && scaled.isValid() &&
+                    ImageDecodeContract::allows(source, maximumPixels) &&
+                    reader.transformation() == QImageIOHandler::TransformationNone) {
+                    const QImage raster = readFastPng(path, maximumPixels, cancellation.get());
+                    decoded = raster.isNull() || raster.size() == scaled
+                                  ? raster
+                                  : raster.scaled(scaled, Qt::IgnoreAspectRatio,
+                                                  Qt::SmoothTransformation);
+                }
+#endif
 #ifdef LICASA_HAVE_FAST_WEBP_PREVIEW
                 if (decoded.isNull() && suffix == QStringLiteral("webp") && boundedNativeStill &&
                     scaled.isValid() &&
@@ -391,7 +460,7 @@ void NearbyPreviewCache::run(ImageResourcePolicy& policy, QThreadPool& pool)
                         reader.setScaledSize(scaled);
                     }
                     if (!cancellation->load(std::memory_order_relaxed)) {
-                        decoded = reader.read();
+                        decoded = ImageDecodeContract::readRaster(reader);
                         if (!ImageDecodeContract::allows(decoded.size(), maximumPixels)) {
                             decoded = {};
                         }
@@ -399,6 +468,12 @@ void NearbyPreviewCache::run(ImageResourcePolicy& policy, QThreadPool& pool)
                 }
             }
         }
+    }
+    // A slot holds four bytes per pixel. A 16-bit neighbour in display colours needs
+    // no more. In other colours it would lose precision before their conversion.
+    if (decoded.sizeInBytes() > maxBytes && hasDisplayColors(decoded)) {
+        decoded.convertTo(decoded.hasAlphaChannel() ? QImage::Format_ARGB32_Premultiplied
+                                                    : QImage::Format_RGB32);
     }
     const FileStamp after = fileStamp(path);
     bool more = false;
@@ -412,7 +487,7 @@ void NearbyPreviewCache::run(ImageResourcePolicy& policy, QThreadPool& pool)
             !decoded.isNull() && decoded.sizeInBytes() > 0 && decoded.sizeInBytes() <= slotLimit &&
             sameFileStamp(before, after)) {
             bytes += decoded.sizeInBytes();
-            entries.insert(path, {std::move(decoded), after, target});
+            entries.insert(path, {std::move(decoded), after, target, ++entryGeneration});
         }
         for (const QString& candidate : desired) {
             if (!entries.contains(candidate) && !attempted.contains(candidate)) {
@@ -423,6 +498,7 @@ void NearbyPreviewCache::run(ImageResourcePolicy& policy, QThreadPool& pool)
         if (!more) {
             workerRunning = false;
             activeCancellation.reset();
+            activeProgress.reset();
         }
         activeFinished.wakeAll();
     }

@@ -26,6 +26,7 @@
 #include <atomic>
 #include <libheif/heif.h>
 #include <memory>
+#include <optional>
 
 namespace Contract = Licasa::ImageDecodeContract;
 namespace {
@@ -145,11 +146,13 @@ class HeifPluginTest final : public QObject {
     {
         QTest::addColumn<quint32>("nalSize");
         QTest::addColumn<QString>("expectedError");
-        QTest::newRow("empty") << quint32(0) << QStringLiteral("invalid argument");
-        QTest::newRow("signed-input-overflow")
-            << quint32(0x80000000) << QStringLiteral("decoder input size limit");
-        QTest::newRow("maximum-unsigned-length")
-            << quint32(0xffffffff) << QStringLiteral("decoder input size limit");
+        // libheif checks the unit sizes before any decoder sees them.
+        const QString size = QStringLiteral("NAL unit size is invalid");
+        QTest::newRow("empty") << quint32(0) << size;
+        QTest::newRow("signed-input-overflow") << quint32(0x80000000) << size;
+        QTest::newRow("maximum-unsigned-length") << quint32(0xffffffff) << size;
+        QTest::newRow("shorter-than-its-header")
+            << quint32(1) << QStringLiteral("NAL header is truncated");
     }
 
     void rejectedCompressedUnitReportsItsActualError()
@@ -175,6 +178,11 @@ class HeifPluginTest final : public QObject {
         // Keep a valid container but reject its encoded NAL at input. The
         // native input rejection must survive the libheif/plugin boundary.
         qToBigEndian<quint32>(nalSize, bytes.data() + payload);
+        if (nalSize == 1) {
+            // The rest of the original unit follows as one of its own.
+            QVERIFY(originalLength > 5);
+            qToBigEndian<quint32>(originalLength - 5, bytes.data() + payload + 5);
+        }
         QBuffer buffer(&bytes);
         QVERIFY(buffer.open(QIODevice::ReadOnly));
         QImageReader reader(&buffer, "heic");
@@ -212,6 +220,36 @@ class HeifPluginTest final : public QObject {
         preferences_ = std::make_unique<Licasa::ViewerPreferences>();
         preferences_->setMaximumImageMegapixels(25);
         policy_ = std::make_unique<Licasa::ImageResourcePolicy>(*preferences_);
+    }
+
+    // Four threads halve the time of an HD photo (2 MP) at about the same memory; every
+    // worker from 4 MP as before; below 1 MP the threads save a millisecond or two.
+    void codecThreadsFromOneMegapixel_data()
+    {
+        QTest::addColumn<QSize>("size");
+        QTest::addColumn<int>("workers");
+        QTest::addColumn<int>("threads");
+        QTest::newRow("hd") << QSize(1920, 1080) << 20 << 4;
+        QTest::newRow("one-megapixel") << QSize(1000, 1000) << 8 << 4;
+        QTest::newRow("just-below") << QSize(1000, 999) << 8 << 1;
+        QTest::newRow("icon") << QSize(512, 512) << 20 << 1;
+        QTest::newRow("just-below-four") << QSize(2000, 1999) << 20 << 4;
+        QTest::newRow("four-megapixels") << QSize(2000, 2000) << 20 << 20;
+        QTest::newRow("large") << QSize(8000, 6000) << 20 << 20;
+        QTest::newRow("two-workers") << QSize(1920, 1080) << 2 << 2;
+        QTest::newRow("no-worker") << QSize(1920, 1080) << 0 << 1;
+        QTest::newRow("no-worker-large") << QSize(8000, 6000) << 0 << 1;
+        QTest::newRow("empty") << QSize() << 20 << 1;
+        QTest::newRow("negative") << QSize(-2000, -2000) << 20 << 1;
+        QTest::newRow("largest") << QSize(65535, 65535) << 6 << 6;
+    }
+
+    void codecThreadsFromOneMegapixel()
+    {
+        QFETCH(QSize, size);
+        QFETCH(int, workers);
+        QFETCH(int, threads);
+        QCOMPARE(Contract::heifCodecThreads(size, workers), threads);
     }
 
     void gridPreviewMatchesAcrossWorkerCounts()
@@ -265,7 +303,7 @@ class HeifPluginTest final : public QObject {
             const QImage image = reader.read();
             QVERIFY2(!image.isNull(), qPrintable(codecError(reader) + reader.errorString()));
             QCOMPARE(image.size(), target);
-            QVERIFY(reader.text("Backend").contains("1.23.4"));
+            QVERIFY(reader.text("Backend").contains("1.23.7"));
         }
     }
 
@@ -273,7 +311,7 @@ class HeifPluginTest final : public QObject {
     {
         // The sequence preflight deliberately requires the security-maintenance
         // pin, not merely an ABI-compatible older libheif from another prefix.
-        QCOMPARE(QString::fromLatin1(heif_get_version()), QStringLiteral("1.23.4"));
+        QCOMPARE(QString::fromLatin1(heif_get_version()), QStringLiteral("1.23.7"));
     }
 
     void sequenceMetadataAndFrames()
@@ -803,6 +841,176 @@ class HeifPluginTest final : public QObject {
         std::unique_ptr<QQuickTextureFactory> directTexture(direct->textureFactory());
         QVERIFY(directTexture);
         QCOMPARE(fullTexture->image(), directTexture->image());
+    }
+
+    // A tiled preview decodes every tile of the photo. Within the given limit it
+    // assembles them as well, so that full detail does not decode them again.
+    void gridPreviewKeepsItsTiles_data()
+    {
+        QTest::addColumn<QString>("name");
+        QTest::addColumn<QByteArray>("workers");
+        for (const char* workers : {"0", "20"}) {
+            for (const char* name :
+                 {"grid-48mp", "grid-cropped", "grid-rotated", "grid-mirrored"}) {
+                QTest::addRow("%s-%s", name, workers)
+                    << QString::fromLatin1(name) + ".heic" << QByteArray(workers);
+            }
+        }
+    }
+
+    void gridPreviewKeepsItsTiles()
+    {
+        QFETCH(QString, name);
+        QFETCH(QByteArray, workers);
+        const QByteArray previous = qgetenv("LICASA_HEIF_DECODE_WORKERS");
+        const bool wasSet = qEnvironmentVariableIsSet("LICASA_HEIF_DECODE_WORKERS");
+        const auto restore = qScopeGuard([&] {
+            if (wasSet) {
+                qputenv("LICASA_HEIF_DECODE_WORKERS", previous);
+            } else {
+                qunsetenv("LICASA_HEIF_DECODE_WORKERS");
+            }
+        });
+        qputenv("LICASA_HEIF_DECODE_WORKERS", workers);
+        const QString path = fixture(name.toLatin1().constData());
+        struct Result {
+            QImage image;
+            QVariant base;
+        };
+        const auto decode = [&](const QSize& scaled, quint64 budget, std::optional<quint64> limit) {
+            QImageReader reader(path);
+            Contract::configure(reader, budget);
+            if (limit) {
+                reader.device()->setProperty(Contract::tiledBaseByteLimitProperty,
+                                             QVariant::fromValue(*limit));
+            }
+            if (scaled.isValid()) {
+                reader.setScaledSize(scaled);
+            }
+            const QImage image = reader.read();
+            return Result{image, reader.device()->property(Contract::decodedFullBaseProperty)};
+        };
+        const Result full = decode({}, 100'000'000, {});
+        QVERIFY(!full.image.isNull());
+        QVERIFY(!full.base.isValid());
+        const quint64 bytes = quint64(full.image.sizeInBytes());
+        const quint64 pixels = quint64(full.image.width()) * full.image.height();
+        const QSize scaled = full.image.size() / 4;
+        const Result ordinary = decode(scaled, 100'000'000, {});
+        QVERIFY(!ordinary.image.isNull());
+        QVERIFY(!ordinary.base.isValid());
+
+        const Result kept = decode(scaled, 100'000'000, bytes);
+        QCOMPARE(kept.image, ordinary.image);
+        const QImage base = kept.base.value<QImage>();
+        QCOMPARE(base.size(), full.image.size());
+        QCOMPARE(base.format(), full.image.format());
+        QCOMPARE(base.colorSpace(), full.image.colorSpace());
+        QCOMPARE(base, full.image);
+
+        // One byte or one pixel too few, nothing to keep, and a full read.
+        for (const Result& refused :
+             {decode(scaled, 100'000'000, bytes - 1), decode(scaled, pixels - 1, bytes),
+              decode(scaled, 100'000'000, 0)}) {
+            QCOMPARE(refused.image, ordinary.image);
+            QVERIFY(!refused.base.isValid());
+        }
+        QVERIFY(!decode({}, 100'000'000, bytes).base.isValid());
+    }
+
+    // Tiles which are smaller than declared would leave part of it unwritten.
+    void undersizedTilesKeepNothing()
+    {
+        QByteArray data = contents(fixture("grid-rotated.heic"));
+        QByteArray declared(8, '\0');
+        qToBigEndian<quint32>(256, declared.data());
+        qToBigEndian<quint32>(256, declared.data() + 4);
+        QByteArray larger = declared;
+        qToBigEndian<quint32>(260, larger.data());
+        int patched = 0;
+        for (qsizetype at = data.indexOf("ispe"); at >= 0; at = data.indexOf("ispe", at + 4)) {
+            if (data.mid(at + 8, 8) == declared) {
+                data.replace(at + 8, 8, larger);
+                ++patched;
+            }
+        }
+        QVERIFY(patched > 0);
+        QBuffer buffer(&data);
+        QVERIFY(buffer.open(QIODevice::ReadOnly));
+        QImageReader reader(&buffer);
+        Contract::configure(reader, 100'000'000);
+        buffer.setProperty(Contract::tiledBaseByteLimitProperty,
+                           QVariant::fromValue(quint64(512) * 1024 * 1024));
+        reader.setScaledSize(reader.size() / 4);
+        const QImage image = reader.read();
+        // libheif refuses them itself. If that ever changes, the reader's own check is next.
+        QVERIFY(image.isNull());
+        QVERIFY(!buffer.property(Contract::decodedFullBaseProperty).isValid());
+    }
+
+    void damagedGridKeepsNothing()
+    {
+        QByteArray data = contents(fixture("grid-48mp.heic"));
+        std::fill(data.end() - 20000, data.end(), char(0xff));
+        QBuffer buffer(&data);
+        QVERIFY(buffer.open(QIODevice::ReadOnly));
+        QImageReader reader(&buffer);
+        Contract::configure(reader, 100'000'000);
+        buffer.setProperty(Contract::tiledBaseByteLimitProperty,
+                           QVariant::fromValue(quint64(512) * 1024 * 1024));
+        reader.setScaledSize(QSize(1200, 900));
+        QVERIFY(reader.read().isNull());
+        QVERIFY(!buffer.property(Contract::decodedFullBaseProperty).isValid());
+    }
+
+    void providerDecodesATiledPhotoOnce_data()
+    {
+        QTest::addColumn<QString>("name");
+        QTest::addColumn<QString>("query");
+        QTest::addColumn<bool>("kept");
+        const QString preview = "?cm=0&licasa_stage=preview", follows = "&licasa_full_follows=1",
+                      handoff = "&licasa_handoff=1";
+        const QString photo = "heif/grid-48mp.heic", large = "heif-limits/grid-69mp.heic";
+        QTest::newRow("opened") << photo << preview + follows + handoff << true;
+        QTest::newRow("after-next") << photo << preview + follows << true;
+        QTest::newRow("edited") << photo << preview + follows + "&b=0.3" << true;
+        QTest::newRow("passed-in-a-burst") << photo << preview << false;
+        QTest::newRow("paired") << photo
+                                << preview + follows + "&licasa_parallel=preview&licasa_pair=p"
+                                << false;
+        QTest::newRow("large-opened") << large << preview + follows + handoff << true;
+        // Beside the previous photo a raster of 264 MiB would raise the peak too far.
+        QTest::newRow("large-after-next") << large << preview + follows << false;
+    }
+
+    void providerDecodesATiledPhotoOnce()
+    {
+        QFETCH(QString, name);
+        QFETCH(QString, query);
+        QFETCH(bool, kept);
+        const QString path = QStringLiteral(LICASA_SOURCE_DIR "/tests/test-assets/modern/") + name;
+        const QString request = "1/" + QString::fromLatin1(QUrl::toPercentEncoding(path));
+        Licasa::ViewerPreferences preferences;
+        preferences.setMaximumImageMegapixels(100);
+        Licasa::ImageResourcePolicy policy(preferences);
+        const auto decode = [&](Licasa::AsyncImageProvider& provider, const QString& suffix,
+                                const QSize& size) {
+            std::unique_ptr<QQuickImageResponse> response(
+                provider.requestImageResponse(request + suffix, size));
+            provider.waitForPendingWork();
+            std::unique_ptr<QQuickTextureFactory> texture(response->textureFactory());
+            return texture ? texture->image() : QImage();
+        };
+        Licasa::AsyncImageProvider provider(policy);
+        QCOMPARE(decode(provider, query, QSize(1200, 1200)).isNull(), false);
+        QCOMPARE(provider.hasDecodedFullBase(QUrl::fromLocalFile(path)), kept);
+        const quint64 hits = provider.decodedBaseCacheHitCount();
+        const QImage full = decode(provider, "?cm=0&licasa_stage=full", QSize());
+        QCOMPARE(provider.decodedBaseCacheHitCount() - hits, quint64(kept ? 1 : 0));
+        Licasa::AsyncImageProvider uncached(policy);
+        const QImage direct = decode(uncached, "?cm=0&licasa_stage=full", QSize());
+        QVERIFY(!direct.isNull());
+        QCOMPARE(full, direct);
     }
 
     void malformedInputs()

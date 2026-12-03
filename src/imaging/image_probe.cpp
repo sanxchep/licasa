@@ -153,7 +153,7 @@ QVariantMap ImageProbe::inspect(const QUrl& url) const
         return lastProbe_;
     }
 
-    QSize size = reader.size();
+    QSize size = ImageDecodeContract::rasterSize(reader);
     if (!size.isValid()) {
         if (trace) {
             qInfo().noquote() << "[Licasa] Image metadata probe (unknown dimensions):"
@@ -186,8 +186,9 @@ QVariantMap ImageProbe::inspect(const QUrl& url) const
     reusableWebpBase =
         fileInfo.suffix().compare(QStringLiteral("webp"), Qt::CaseInsensitive) == 0 &&
         reader.transformation() == QImageIOHandler::TransformationNone &&
-        ImageDecodeContract::boundedRasterFullBase(reader.size(), budget, 400ULL * 1024 * 1024) &&
-        fastWebpBaseEligible(fileInfo.absoluteFilePath());
+        ImageDecodeContract::allows(reader.size(),
+                                    std::min<quint64>(budget, 400ULL * 1024 * 1024 / 4)) &&
+        fastWebpStaticFile(fileInfo.absoluteFilePath());
 #endif
     lastProbe_ = {
         {QStringLiteral("reusableWebpBase"), reusableWebpBase},

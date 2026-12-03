@@ -1,5 +1,6 @@
 #include "imaging/image_edit_pipeline.h"
 #include "imaging/compute/edit_compute.h"
+#include "imaging/image_decode_contract.h"
 
 #include <QColorSpace>
 #include <QRect>
@@ -404,8 +405,8 @@ QImage applySoften(const QImage& source, qreal amount)
         return source;
     }
 
-    const QImage reduced =
-        source.scaled(reducedSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    // Shrink a palette or one-bit picture in its colours, as the same picture in 32 bits.
+    const QImage reduced = ImageDecodeContract::smoothScaled(source, reducedSize);
     return reduced.scaled(source.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
 

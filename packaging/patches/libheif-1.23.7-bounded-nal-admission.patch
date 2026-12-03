@@ -1,0 +1,29 @@
+--- a/libheif/plugins/decoder_libde265.cc
++++ b/libheif/plugins/decoder_libde265.cc
+@@ -196,15 +196,18 @@
+       de265_limits->max_image_size_pixels = static_cast<uint32_t>(limits->max_image_size_pixels);
+     }
+ 
+-    // libde265 rejects NAL units larger than 16 MiB by default. libheif has already
+-    // read the whole item into memory under max_memory_block_size, so use that
+-    // limit for the NAL size too. Otherwise, large images (e.g. lossless) that
+-    // libheif can write could not be decoded, even with the limits disabled.
+-    if (limits->max_memory_block_size > std::numeric_limits<uint32_t>::max()) {
+-      de265_limits->max_NAL_size_bytes = 0;
++    // Compressed input must follow the same finite allocation allowance as
++    // libheif. A fixed 16 MiB NAL cap otherwise rejects valid large stills.
++    // With unlimited caller limits, keep libde265's finite default instead.
++    uint64_t max_nal_bytes = limits->max_memory_block_size;
++    if (limits->max_total_memory != 0 &&
++        (max_nal_bytes == 0 || limits->max_total_memory < max_nal_bytes)) {
++      max_nal_bytes = limits->max_total_memory;
+     }
+-    else {
+-      de265_limits->max_NAL_size_bytes = static_cast<uint32_t>(limits->max_memory_block_size);
++    if (max_nal_bytes != 0) {
++      const uint64_t api_limit = std::numeric_limits<int>::max();
++      de265_limits->max_NAL_size_bytes = static_cast<uint32_t>(
++          max_nal_bytes < api_limit ? max_nal_bytes : api_limit);
+     }
+   }
+ #endif

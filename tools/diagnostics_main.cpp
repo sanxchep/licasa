@@ -7,6 +7,7 @@
 #include "export/image_save_service.h"
 #include "imaging/async_image_provider.h"
 #include "imaging/codec_plugins.h"
+#include "imaging/early_decode.h"
 #include "imaging/format_support.h"
 #include "imaging/image_animation.h"
 #include "imaging/image_decode_contract.h"
@@ -26,6 +27,7 @@
 #include <QPluginLoader>
 #include <QQmlApplicationEngine>
 #include <QQuickWindow>
+#include <QScreen>
 #include <QTimer>
 #include <QUrl>
 
@@ -158,6 +160,8 @@ int main(int argc, char** argv)
                       "Arrow direction: right, left, left-right, or right-left.", "direction",
                       "right"});
     parser.addOption({"sequence-release-last", "Release the final arrow key after its press."});
+    parser.addOption(
+        {"sequence-until-full", "Finish once the last photo is shown in full detail."});
     parser.addOption({"raw-behavior", "Verify progressive RAW preview and automatic full "
                                       "development in the production viewer."});
     parser.addOption(
@@ -232,6 +236,16 @@ int main(int argc, char** argv)
     Licasa::ImageSaveService saves(policy);
     NativeWindowOps nativeOps;
     auto* decodeProvider = new Licasa::AsyncImageProvider(policy);
+    // As the application does on a cold start (N7).
+    if (parser.isSet("viewer") && Licasa::EarlyDecode::worthwhile(imageUrl, false) &&
+        QGuiApplication::primaryScreen()) {
+        policy.prepareForProcessing();
+        const QScreen* screen = QGuiApplication::primaryScreen();
+        decodeProvider->setEarlyDecode(Licasa::EarlyDecode::start(
+            imageUrl.toLocalFile(),
+            Licasa::EarlyDecode::previewSizeForScreen(screen->size(), screen->devicePixelRatio()),
+            policy.maximumImagePixels()));
+    }
     Licasa::ImageAnimationService animations(policy, *decodeProvider);
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("animation"), animations.createFrameProvider());
@@ -272,7 +286,7 @@ int main(int argc, char** argv)
             : sequenceDirection == QStringLiteral("left-right") ? -2
             : sequenceDirection == QStringLiteral("right-left") ? 2
                                                                 : 1,
-            parser.isSet("sequence-release-last"));
+            parser.isSet("sequence-release-last"), parser.isSet("sequence-until-full"));
     } else if (navigation) {
         const QUrl nextUrl =
             QUrl::fromLocalFile(QFileInfo(parser.positionalArguments().at(1)).absoluteFilePath());
