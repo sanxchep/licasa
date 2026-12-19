@@ -33,6 +33,7 @@ std::unique_ptr<DiagnosticCheck> makeNavigationTransitionCheck(const QUrl& nextI
 std::unique_ptr<DiagnosticCheck> makeNavigationSequenceCheck(Licasa::AsyncImageProvider* provider,
                                                              int presses, int intervalMs,
                                                              int warmupMs, int idleMs,
-                                                             int direction, bool releaseLastKey);
+                                                             int direction, bool releaseLastKey,
+                                                             bool untilFull);
 
 } // namespace LicasaDiagnostics

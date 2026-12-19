@@ -218,9 +218,7 @@ class HeifHandler final : public QImageIOHandler {
             return fail("HEIF decoding options could not be allocated.");
         }
         options->strict_decoding = 1;
-        options->num_codec_threads = quint64(size_.width()) * size_.height() >= 4'000'000
-                                         ? std::max(1, decodeWorkerLimit())
-                                         : 1;
+        options->num_codec_threads = Contract::heifCodecThreads(size_, decodeWorkerLimit());
         options->convert_hdr_to_8bit = 1;
         options->progress_user_data = this;
         options->cancel_decoding = [](void* data) {
@@ -1043,6 +1041,17 @@ class HeifHandler final : public QImageIOHandler {
         }
         return drawn ? ParallelGridResult::Ready : ParallelGridResult::Failed;
     }
+    // The part of a tile which lies inside the picture.
+    static void copyTile(const QImage& tile, qint64 left, qint64 top, QImage& picture)
+    {
+        const qint64 first = std::max<qint64>(0, -left);
+        const qint64 last = std::min<qint64>(tile.width(), picture.width() - left);
+        const qint64 end = std::min<qint64>(tile.height(), picture.height() - top);
+        for (qint64 y = std::max<qint64>(0, -top); first < last && y < end; ++y) {
+            std::memcpy(picture.scanLine(int(top + y)) + (left + first) * 4,
+                        tile.constScanLine(int(y)) + first * 4, size_t(last - first) * 4);
+        }
+    }
     bool readGrid(const heif_image_tiling& grid, const QSize& target,
                   const heif_decoding_options* options, QImage* output)
     {
@@ -1065,6 +1074,16 @@ class HeifHandler final : public QImageIOHandler {
         QPainter painter(output);
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
         painter.setCompositionMode(QPainter::CompositionMode_Source);
+        // A preview decodes every tile of the photo. Assemble them beside it when the
+        // provider has room for that raster, so that full detail need not decode them
+        // again. Only tiles of the declared size leave no part of it unwritten.
+        QImage base;
+        const QSize tileSize(int(grid.tile_width), int(grid.tile_height));
+        if (target != size_ && Contract::allows(size_, pixelBudget_) &&
+            quint64(size_.width()) * quint64(size_.height()) * 4 <=
+                Contract::tiledBaseByteLimit(device())) {
+            allocateImage(size_, QImage::Format_RGBA8888, &base);
+        }
         auto* limits = heif_context_get_security_limits(context_.get());
         limits->max_image_size_pixels =
             std::min<uint64_t>(limits->max_image_size_pixels, pixelBudget_);
@@ -1083,12 +1102,24 @@ class HeifHandler final : public QImageIOHandler {
             if (tile.colorSpace().isValid()) {
                 output->setColorSpace(tile.colorSpace());
             }
+            if (tile.size() != tileSize) {
+                base = {};
+            } else if (!base.isNull()) {
+                copyTile(tile, left, top, base);
+            }
             return true;
+        };
+        const auto finish = [&] {
+            if (!base.isNull()) {
+                base.setColorSpace(output->colorSpace());
+                device()->setProperty(Contract::decodedFullBaseProperty, QVariant::fromValue(base));
+            }
+            return !cancelled();
         };
 
         switch (decodeGridTilesParallel(grid, options, limits, drawTile)) {
         case ParallelGridResult::Ready:
-            return !cancelled();
+            return finish();
         case ParallelGridResult::Failed:
             return false;
         case ParallelGridResult::NotUsed:
@@ -1112,7 +1143,7 @@ class HeifHandler final : public QImageIOHandler {
                 }
             }
         }
-        return !cancelled();
+        return finish();
     }
 
     bool initialized_ = false;

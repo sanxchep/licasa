@@ -99,7 +99,7 @@ bool fastPngBaseEligible(const QString& path, quint64 maximumPixels, quint64 max
 static FastPngPreview readFastPng(const QString& path, const QSize& previewSize,
                                   quint64 maximumPixels, qsizetype maximumPreviewBytes,
                                   const std::atomic_bool* cancelled, bool retainFullBase,
-                                  quint64 maximumFullBaseBytes)
+                                  quint64 maximumFullBaseBytes, std::atomic_int* progress = nullptr)
 {
     if (maximumPreviewBytes <= 0 || !previewSize.isValid() || previewSize.isEmpty() ||
         (cancelled && cancelled->load(std::memory_order_relaxed))) {
@@ -187,6 +187,9 @@ static FastPngPreview readFastPng(const QString& path, const QSize& previewSize,
         if (cancelled && cancelled->load(std::memory_order_relaxed)) {
             return {};
         }
+        if (progress && (y & 31) == 0) {
+            progress->store(int(quint64(y) * 1000 / height), std::memory_order_relaxed);
+        }
         uchar* decodedRow =
             retainFullBase ? state->result.fullBase.scanLine(int(y)) : state->row.scanLine(0);
         png_read_row(png, decodedRow, nullptr);
@@ -237,10 +240,10 @@ FastPngPreview readFastPngPreview(const QString& path, const QSize& previewSize,
 
 QImage readFastPngNearbyPreview(const QString& path, const QSize& previewSize,
                                 quint64 maximumPixels, qsizetype maximumPreviewBytes,
-                                const std::atomic_bool* cancelled)
+                                const std::atomic_bool* cancelled, std::atomic_int* progress)
 {
     return readFastPng(path, previewSize, maximumPixels, maximumPreviewBytes, cancelled, false,
-                       ImageDecodeContract::maximumDecodedBaseCacheBytes)
+                       ImageDecodeContract::maximumDecodedBaseCacheBytes, progress)
         .preview;
 }
 

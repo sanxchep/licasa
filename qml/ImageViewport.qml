@@ -52,7 +52,11 @@ Item {
     // ordinary full request must retain the same key for slot-C promotion.
     property bool previewFirstPreloadEnabled: false
     property bool fullBaseHandoffEnabled: false
+    // A full request follows the preview of this photo, browsing or not.
+    property bool fullDetailFollows: false
     property bool rapidBrowseMode: false
+    // No full detail follows, so the shown preview is what stays on screen.
+    property bool previewStays: false
     required property int previewSourceWidth
     required property int previewSourceHeight
 
@@ -98,6 +102,11 @@ Item {
     property rect fadingViewportRect: Qt.rect(0, 0, 0, 0)
     property string pendingRequestKey: ""
     property string speculativeFullKey: ""
+    // The owner's timer is about to replace the shown preview with full detail.
+    property bool promotionScheduled: false
+    // Provider source of the shown raster while that raster is its preview.
+    property string readyPreviewSource: ""
+    property bool previewRefreshDeferred: false
     readonly property string parallelPairOrigin: String(Math.random()).slice(2)
     property int parallelPairGeneration: 0
     readonly property string parallelPairId: parallelPairOrigin + "-" + parallelPairGeneration
@@ -351,6 +360,7 @@ Item {
             + "&licasa_width=" + (boundedStage ? previewWidth : 0)
             + "&licasa_height=" + (boundedStage ? previewHeight : 0)
             + (root.fullBaseHandoffEnabled ? "&licasa_handoff=1" : "")
+            + (root.fullDetailFollows ? "&licasa_full_follows=1" : "")
             + (parallelStage.length > 0 ? "&licasa_parallel=" + parallelStage : "")
             + (parallelStage.length > 0
                 ? "&licasa_pair=" + root.parallelPairId
@@ -399,7 +409,19 @@ Item {
         return true
     }
 
+    // Leaving browse mode changes the preview size and the hand-off flag, but not
+    // the photo. Decoding it again would only delay the scheduled full request,
+    // which shares the serial decoder and cannot interrupt most codecs.
+    function scheduledPromotionCoversPreview() {
+        return root.promotionScheduled && root.previewPhase && !root.rawFastPhase
+            && root.sourceOverride.length === 0 && root.pendingImageSlot < 0
+            && root.activeImage !== null && root.activeImage.status === Image.Ready
+            && root.readyPreviewSource.length > 0
+            && root.readyPreviewSource === root.providerSource
+    }
+
     function requestCurrentImage() {
+        root.previewRefreshDeferred = false
         if (root.animatedFrameReady) {
             releaseStaticImages()
             return
@@ -436,6 +458,11 @@ Item {
                 && activeImage && activeImage.status === Image.Ready
                 && activeRequestKey === key) {
             startPreviewFirstFullPreload(key)
+            return
+        }
+
+        if (scheduledPromotionCoversPreview()) {
+            root.previewRefreshDeferred = true
             return
         }
 
@@ -489,6 +516,8 @@ Item {
         fadingImageSlot = -1
         pendingRequestKey = ""
         speculativeFullKey = ""
+        readyPreviewSource = ""
+        previewRefreshDeferred = false
         imageLoadFailed = false
         photoA.source = ""
         photoB.source = ""
@@ -549,6 +578,8 @@ Item {
         imageLoadFailed = false
         if (slot === 2)
             speculativeFullKey = ""
+        readyPreviewSource = sourceOverride.length === 0 && previewPhase && !rawFastPhase
+            ? providerSource : ""
 
         if (fadingImageSlot >= 0)
             progressiveFadeCleanup.restart()
@@ -587,7 +618,17 @@ Item {
     onSourceOverrideChanged: imageRequestTimer.restart()
     onSourceOverrideSizeChanged: imageRequestTimer.restart()
     onPreviewPhaseChanged: imageRequestTimer.restart()
+    onPromotionScheduledChanged: {
+        // A withdrawn promotion leaves the smaller preview on screen.
+        if (!promotionScheduled && previewRefreshDeferred)
+            imageRequestTimer.restart()
+    }
     onFullBaseHandoffEnabledChanged: imageRequestTimer.restart()
+    onRapidBrowseModeChanged: {
+        // Browsing showed a smaller preview than a photo at rest gets.
+        if (!rapidBrowseMode && previewStays && readyPreviewSource === providerSource)
+            imageRequestTimer.restart()
+    }
     onRawFastPhaseChanged: imageRequestTimer.restart()
     onParallelFullResolutionEnabledChanged: {
         if (!parallelFullResolutionEnabled && !previewFirstPreloadEnabled && previewPhase &&

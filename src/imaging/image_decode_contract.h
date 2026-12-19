@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QIODevice>
 #include <QImage>
 #include <QImageReader>
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <limits>
 
 // A narrow, per-reader bridge to application-owned Qt image plugins. It carries
 // ImageResourcePolicy's existing admission snapshot; it does not own another
@@ -28,6 +30,17 @@ inline bool boundedRasterFullBase(const QSize& size, quint64 maximumPixels,
     const quint64 pixels = quint64(size.width()) * quint64(size.height());
     return pixels >= 25000000 && pixels <= maximumPixels &&
            pixels <= std::min(maximumBytes, maximumFullBaseHandoffBytes) / 4;
+}
+
+// HEVC decoder threads for one coded HEIF picture: every worker from 4 MP, up to four from 1 MP,
+// otherwise one. Four halve the time of an HD photo at about the same memory; all of them save
+// 15-25 ms more for up to 18 MiB; below 1 MP threads save a millisecond or two.
+inline int heifCodecThreads(const QSize& size, int workers) noexcept
+{
+    const quint64 pixels =
+        size.width() > 0 && size.height() > 0 ? quint64(size.width()) * quint64(size.height()) : 0;
+    const int available = std::max(1, workers);
+    return pixels >= 4'000'000 ? available : pixels >= 1'000'000 ? std::min(4, available) : 1;
 }
 
 inline bool reusablePngFullBase(const QSize& size, QImage::Format format,
@@ -67,10 +80,82 @@ inline constexpr char scalableEmbeddedJpegProperty[] = "_licasaScalableEmbeddedJ
 inline constexpr char retainFullBaseProperty[] = "_licasaRetainFullBase";
 inline constexpr char fullBaseByteLimitProperty[] = "_licasaFullBaseByteLimit";
 inline constexpr char decodedFullBaseProperty[] = "_licasaDecodedFullBase";
+// A tiled preview holds no full raster of its own. It assembles one beside the
+// preview only within this many bytes, for a full request that follows.
+inline constexpr char tiledBaseByteLimitProperty[] = "_licasaTiledBaseByteLimit";
 inline constexpr char previewPresentedProperty[] = "_licasaPreviewPresented";
 // Metadata-only HEIF Exif exposure is opt-in. Ordinary HEIC/HEIF probing keeps
 // this false unless a same-basename Apple MOV candidate exists.
 inline constexpr char appleLivePhotoExifProbeProperty[] = "_licasaAppleLivePhotoExifProbe";
+
+inline bool hasPalette(QImage::Format format) noexcept
+{
+    return format == QImage::Format_Indexed8 || format == QImage::Format_Mono ||
+           format == QImage::Format_MonoLSB;
+}
+
+// Qt's painter reads past a palette that has fewer colours than the pixels name.
+// Give every index the colour that Qt's own conversion shows for it.
+inline void completePalette(QImage& image)
+{
+    const bool bits = image.depth() == 1;
+    const int colors = bits ? 2 : 256;
+    if (!hasPalette(image.format()) || image.colorCount() >= colors) {
+        return;
+    }
+    QImage indexes(colors, 1, image.format());
+    if (indexes.isNull()) {
+        image = {};
+        return;
+    }
+    indexes.setColorTable(image.colorTable());
+    for (int index = 0; index < colors; ++index) {
+        if (bits) {
+            indexes.setPixel(index, 0, uint(index));
+        } else {
+            indexes.scanLine(0)[index] = uchar(index);
+        }
+    }
+    const bool alpha = image.hasAlphaChannel();
+    indexes.convertTo(alpha ? QImage::Format_ARGB32 : QImage::Format_RGB32);
+    QList<QRgb> palette = image.colorTable();
+    for (int index = int(palette.size()); index < colors; ++index) {
+        const QRgb color = reinterpret_cast<const QRgb*>(indexes.constScanLine(0))[index];
+        palette.append(alpha ? color : color | 0xff000000);
+    }
+    image.setColorTable(palette);
+}
+
+// Qt 6.4 forces a smoothly scaled palette picture back into a palette of 216 fixed
+// colours, and a one-bit picture into black and white. Scale its colours instead.
+inline QImage smoothScaled(QImage image, const QSize& size,
+                           Qt::AspectRatioMode mode = Qt::IgnoreAspectRatio)
+{
+    if (hasPalette(image.format()) && image.size() != size) {
+        image.convertTo(image.hasAlphaChannel() ? QImage::Format_ARGB32_Premultiplied
+                                                : QImage::Format_RGB32);
+    }
+    return image.isNull() ? image : image.scaled(size, mode, Qt::SmoothTransformation);
+}
+
+// QImageReader::read() without Qt's own scaling of palette pictures.
+inline QImage readRaster(QImageReader& reader)
+{
+    const QSize scaled = reader.scaledSize();
+    const bool turned = reader.transformation().testFlag(QImageIOHandler::TransformationRotate90);
+    const bool scale = scaled.isValid() && hasPalette(reader.imageFormat());
+    if (scale) {
+        reader.setScaledSize(QSize());
+    }
+    QImage image = reader.read();
+    if (scale) {
+        reader.setScaledSize(scaled);
+        // Qt scales before it turns.
+        return smoothScaled(image, turned && reader.autoTransform() ? scaled.transposed() : scaled);
+    }
+    completePalette(image);
+    return image;
+}
 
 inline bool allows(const QSize& size, quint64 maximumPixels) noexcept
 {
@@ -78,11 +163,31 @@ inline bool allows(const QSize& size, quint64 maximumPixels) noexcept
            quint64(size.width()) * quint64(size.height()) <= maximumPixels;
 }
 
+// Qt's BMP reader reports a top-down picture with the negative height of its
+// header, although it reads it correctly. The limits apply to the real height.
+inline QSize rasterSize(const QSize& reported, const QByteArray& format)
+{
+    const bool topDown = format == "bmp" && reported.width() > 0 && reported.height() < 0 &&
+                         reported.height() >= -std::numeric_limits<int>::max();
+    return topDown ? QSize(reported.width(), -reported.height()) : reported;
+}
+
+inline QSize rasterSize(const QImageReader& reader)
+{
+    const QSize reported = reader.size();
+    return reported.height() < 0 ? rasterSize(reported, reader.format()) : reported;
+}
+
 inline quint64 fullBaseByteLimit(QIODevice* device)
 {
     const QVariant value = device ? device->property(fullBaseByteLimitProperty) : QVariant();
     return value.isValid() ? std::min(value.toULongLong(), maximumFullBaseHandoffBytes)
                            : maximumDecodedBaseCacheBytes;
+}
+
+inline quint64 tiledBaseByteLimit(QIODevice* device)
+{
+    return device ? device->property(tiledBaseByteLimitProperty).toULongLong() : 0;
 }
 
 inline void configure(QImageReader& reader, quint64 pixels,

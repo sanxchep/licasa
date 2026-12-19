@@ -11,6 +11,7 @@
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QtEndian>
 
 #include <cstring>
 #include <memory>
@@ -150,6 +151,92 @@ class PreviewHandoffTest final : public QObject {
         provider.releasePictureResources();
         provider.waitForPendingWork();
         QVERIFY(!provider.hasDecodedFullBase(url));
+    }
+
+    // A reader which holds the whole raster for its preview hands it over once,
+    // while browsing as well as after an external open.
+    void browsingHandsOverALargeRasterOnce_data()
+    {
+        QTest::addColumn<QString>("hint");
+        QTest::addColumn<bool>("png");
+        QTest::addColumn<bool>("kept");
+        QTest::addColumn<bool>("leave");
+        QTest::newRow("full-follows") << "&licasa_full_follows=1" << false << true << false;
+        QTest::newRow("left-again") << "&licasa_full_follows=1" << false << true << true;
+        QTest::newRow("passed-in-a-burst") << "" << false << false << false;
+        // Owner's decision N15: after Next a large PNG keeps its raster as well.
+        QTest::newRow("png") << "&licasa_full_follows=1" << true << true << false;
+        QTest::newRow("png-external-open")
+            << "&licasa_full_follows=1&licasa_handoff=1" << true << true << false;
+    }
+
+    void browsingHandsOverALargeRasterOnce()
+    {
+        QFETCH(QString, hint);
+        QFETCH(bool, png);
+        QFETCH(bool, kept);
+        QFETCH(bool, leave);
+        constexpr int extent = 8200; // just beyond the persistent 256 MiB cache
+        QTemporaryDir settings, images;
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
+        Licasa::ViewerPreferences preferences;
+        preferences.setMaximumImageMegapixels(80);
+        Licasa::ImageResourcePolicy policy(preferences);
+        Licasa::AsyncImageProvider provider(policy);
+        const QString path = images.filePath(png ? "large.png" : "large.bmp");
+        if (png) {
+            QVERIFY(LicasaTest::writePlainLargePng(path, true, extent));
+        } else {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QByteArray header(54, '\0');
+            header.replace(0, 2, "BM");
+            const auto put = [&header](int at, quint32 value) {
+                qToLittleEndian(value, header.data() + at);
+            };
+            put(2, 54 + quint32(extent) * extent * 4);
+            put(10, 54);
+            put(14, 40);
+            put(18, extent);
+            put(22, extent);
+            put(26, 1 | (32u << 16));
+            QVERIFY(file.write(header) == header.size());
+            QByteArray row(extent * 4, '\0');
+            for (int x = 0; x < extent; ++x) {
+                qToLittleEndian(qRgb(30, 80, 140), row.data() + x * 4);
+            }
+            for (int y = 0; y < extent; ++y) {
+                QVERIFY(file.write(row) == row.size());
+            }
+        }
+        const QUrl url = QUrl::fromLocalFile(path);
+        const QString base =
+            QStringLiteral("1/") + QString::fromLatin1(QUrl::toPercentEncoding(path)) + "?cm=0";
+        std::unique_ptr<QQuickImageResponse> preview(provider.requestImageResponse(
+            base + QStringLiteral("&licasa_stage=preview") + hint, QSize(128, 128)));
+        provider.waitForPendingWork();
+        QVERIFY2(preview->errorString().isEmpty(), qPrintable(preview->errorString()));
+        QCOMPARE(provider.hasDecodedFullBase(url), kept);
+        if (leave) {
+            provider.releasePictureResources(true,
+                                             QUrl::fromLocalFile(images.filePath("next.bmp")));
+            provider.waitForPendingWork();
+            QVERIFY(!provider.hasDecodedFullBase(url));
+            return;
+        }
+        const quint64 hits = provider.decodedBaseCacheHitCount();
+        std::unique_ptr<QQuickImageResponse> full(
+            provider.requestImageResponse(base + QStringLiteral("&licasa_stage=full"), QSize()));
+        provider.waitForPendingWork();
+        QVERIFY2(full->errorString().isEmpty(), qPrintable(full->errorString()));
+        QCOMPARE(provider.decodedBaseCacheHitCount() - hits, kept ? 1u : 0u);
+        // Too large for the edit cache: nothing may stay behind.
+        QVERIFY(!provider.hasDecodedFullBase(url));
+        std::unique_ptr<QQuickTextureFactory> texture(full->textureFactory());
+        QVERIFY(texture);
+        QCOMPARE(texture->image().size(), QSize(extent, extent));
+        QCOMPARE(texture->image().pixelColor(5000, 6000), QColor(30, 80, 140));
     }
 
     void oversizedPreviewBaseIsConsumedOnce_data()

@@ -214,7 +214,7 @@ def main():
                 "installed HEIF sequence reader discovered the streaming frame "
                 "count at EOS, decoded frame 0/middle/final, sought backward, "
                 "preserved native-raster accounting and used only package-local "
-                "libheif 1.23.4/libde265 1.1.2"
+                "libheif 1.23.7/libde265 1.1.3"
             ),
         }
     if args.apng:

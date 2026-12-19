@@ -4,10 +4,12 @@
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QKeyEvent>
+#include <QMetaProperty>
 #include <QQuickWindow>
 #include <QSizeF>
 #include <QTimer>
 #include <QUrl>
+#include <QUrlQuery>
 #include <QVariant>
 
 #include <cmath>
@@ -249,11 +251,15 @@ class NavigationTransitionCheck final : public QObject, public DiagnosticCheck {
 };
 
 class NavigationSequenceCheck final : public QObject, public DiagnosticCheck {
+    Q_OBJECT
+
   public:
     NavigationSequenceCheck(Licasa::AsyncImageProvider* provider, int presses, int intervalMs,
-                            int warmupMs, int idleMs, int direction, bool releaseLastKey)
+                            int warmupMs, int idleMs, int direction, bool releaseLastKey,
+                            bool untilFull)
         : provider_(provider), presses_(presses), intervalMs_(intervalMs), warmupMs_(warmupMs),
-          idleMs_(idleMs), direction_(direction), releaseLastKey_(releaseLastKey)
+          idleMs_(idleMs), direction_(direction), releaseLastKey_(releaseLastKey),
+          untilFull_(untilFull)
     {}
 
     bool attach(QQuickWindow* window) override
@@ -264,6 +270,15 @@ class NavigationSequenceCheck final : public QObject, public DiagnosticCheck {
             return false;
         }
         window_->setProperty("fullScreenMode", true);
+        for (const char* name : {"pendingRequestKey", "speculativeFullKey", "activeRequestKey"}) {
+            const auto property =
+                viewport_->metaObject()->property(viewport_->metaObject()->indexOfProperty(name));
+            const auto slot = metaObject()->method(metaObject()->indexOfSlot("requestChanged()"));
+            if (!property.hasNotifySignal() ||
+                !connect(viewport_, property.notifySignal(), this, slot)) {
+                return false;
+            }
+        }
         timer_.setInterval(5);
         connect(&timer_, &QTimer::timeout, this, [this] { poll(); });
         connect(
@@ -271,7 +286,8 @@ class NavigationSequenceCheck final : public QObject, public DiagnosticCheck {
             Qt::QueuedConnection);
         timer_.start();
         const int timeoutMs =
-            std::min(120000, 15000 + warmupMs_ + presses_ * intervalMs_ + idleMs_);
+            untilFull_ ? 120000
+                       : std::min(120000, 15000 + warmupMs_ + presses_ * intervalMs_ + idleMs_);
         QTimer::singleShot(timeoutMs, this, [this] {
             if (!finished_) {
                 finish(QStringLiteral("Navigation sequence timed out"));
@@ -280,7 +296,41 @@ class NavigationSequenceCheck final : public QObject, public DiagnosticCheck {
         return true;
     }
 
+  private slots:
+    // Records every request the viewport makes and every raster it activates.
+    void requestChanged()
+    {
+        record("request", viewport_->property("pendingRequestKey").toString(), lastPending_);
+        record("preload", viewport_->property("speculativeFullKey").toString(), lastPreload_);
+        record("shown", viewport_->property("activeRequestKey").toString(), lastShown_);
+    }
+
   private:
+    void record(const char* event, const QString& key, QString& last)
+    {
+        if (key == last) {
+            return;
+        }
+        last = key;
+        if (key.isEmpty()) {
+            return;
+        }
+        const QUrlQuery query(key.mid(key.indexOf(QLatin1Char('?')) + 1));
+        const auto value = [&query](const char* name) {
+            return query.queryItemValue(QString::fromLatin1(name));
+        };
+        requests_.append(QJsonObject{
+            {"event", QString::fromLatin1(event)},
+            {"press", int(steps_.size())},
+            {"ms", steps_.empty() ? 0.0 : (monotonicNs() - steps_.back().pressedNs) / 1e6},
+            {"selected", !steps_.empty() && !steps_.back().queued &&
+                             key.contains(QStringLiteral("/%1/").arg(steps_.back().revision))},
+            {"stage", value("licasa_stage")},
+            {"width", value("licasa_width").toInt()},
+            {"height", value("licasa_height").toInt()},
+            {"handoff", value("licasa_handoff") == QStringLiteral("1")}});
+    }
+
     struct Press {
         QString fileName;
         int revision = -1;
@@ -385,7 +435,17 @@ class NavigationSequenceCheck final : public QObject, public DiagnosticCheck {
             if (!finalPresentedNs_) {
                 finalPresentedNs_ = now;
             }
-            if (now - finalPresentedNs_ >= qint64(idleMs_) * 1000000) {
+            const bool full = !untilFull_ || (viewport_->property("pendingImageSlot").toInt() < 0 &&
+                                              !window_->property("previewPhase").toBool() &&
+                                              !window_->property("rawFastPhase").toBool() &&
+                                              activeMatches(steps_.back()));
+            if (!full) {
+                fullReadyNs_ = 0;
+            } else if (!fullReadyNs_) {
+                fullReadyNs_ = now;
+            }
+            if (full && now - finalPresentedNs_ >= qint64(idleMs_) * 1000000 &&
+                (!untilFull_ || now - fullReadyNs_ >= qint64(idleMs_) * 1000000)) {
                 finish({});
             }
         }
@@ -460,6 +520,8 @@ class NavigationSequenceCheck final : public QObject, public DiagnosticCheck {
             {"steps", presses},
             {"displayed_sequence", QJsonArray::fromStringList(displayedSequence_)},
             {"painted_samples", paintedSamples_},
+            {"requests", requests_},
+            {"decode_pending_final", viewport_->property("decodePending").toBool()},
             {"cache_count_final", int(provider_->nearbyPreviewCount())},
             {"cache_bytes_final", double(provider_->nearbyPreviewBytes())},
             {"cache_hits_final", double(provider_->nearbyPreviewHitCount())},
@@ -491,6 +553,12 @@ class NavigationSequenceCheck final : public QObject, public DiagnosticCheck {
     int idleMs_ = 0;
     int direction_ = 1;
     bool releaseLastKey_ = false;
+    bool untilFull_ = false;
+    QString lastPending_;
+    QString lastPreload_;
+    QString lastShown_;
+    QJsonArray requests_;
+    qint64 fullReadyNs_ = 0;
     bool releasePendingBefore_ = false;
     bool releasePendingAfter_ = false;
     bool releaseForcedQueue_ = false;
@@ -511,10 +579,11 @@ std::unique_ptr<DiagnosticCheck> makeNavigationTransitionCheck(const QUrl& nextI
 std::unique_ptr<DiagnosticCheck> makeNavigationSequenceCheck(Licasa::AsyncImageProvider* provider,
                                                              int presses, int intervalMs,
                                                              int warmupMs, int idleMs,
-                                                             int direction, bool releaseLastKey)
+                                                             int direction, bool releaseLastKey,
+                                                             bool untilFull)
 {
     return std::make_unique<NavigationSequenceCheck>(provider, presses, intervalMs, warmupMs,
-                                                     idleMs, direction, releaseLastKey);
+                                                     idleMs, direction, releaseLastKey, untilFull);
 }
 } // namespace LicasaDiagnostics
 

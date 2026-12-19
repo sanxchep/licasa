@@ -31,6 +31,28 @@ def write_png(path: Path, index: int) -> None:
         + chunk(b"IEND", b""))
 
 
+def check_single_next(executable: Path, images: Path, config: Path, warmup: int) -> None:
+    """One Next asks the decoder for one preview and one full raster, nothing else."""
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
+               QSG_RENDER_LOOP="basic", XDG_CONFIG_HOME=str(config / "config"),
+               XDG_CACHE_HOME=str(config / "cache"))
+    run = subprocess.run(
+        [str(executable), "--viewer", "--navigation-sequence", "--sequence-presses", "1",
+         "--sequence-interval-ms", "10", "--sequence-warmup-ms", str(warmup),
+         "--sequence-idle-ms", "300", "--sequence-until-full", str(images / "photo-00.png")],
+        env=env, capture_output=True, text=True, timeout=30)
+    if run.returncode or "Binding loop detected" in run.stderr:
+        raise RuntimeError(f"Single Next failed: {run.stdout}\n{run.stderr}")
+    report = json.loads(run.stdout)
+    stages = [request["stage"] for request in report["requests"]
+              if request["selected"] and request["event"] != "shown"]
+    if (stages != ["preview", "full"] or report["preview_phase_final"]
+            or report["decode_pending_final"]
+            or "licasa_stage=full" not in report["active_request_key_final"]):
+        raise RuntimeError(f"One Next did not ask for one preview and one full raster: {report}")
+    print(f"Verified one preview and one full request after Next ({warmup} ms warmup)")
+
+
 def main() -> int:
     executable = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="licasa-burst-") as temporary:
@@ -39,6 +61,8 @@ def main() -> int:
         images.mkdir()
         for index in range(12):
             write_png(images / f"photo-{index:02}.png", index)
+        for warmup in (0, 1500):
+            check_single_next(executable, images, root / f"single-{warmup}", warmup)
         cases = (
             ("right", 1, 0, 30, 0, False),
             ("right", 10, 0, 12, 0, False),

@@ -26,6 +26,11 @@ constexpr qsizetype inputChunk = 64 * 1024;
 constexpr qsizetype inputLimit = 1024 * 1024;
 constexpr qsizetype largeStillChunk = 4 * 1024 * 1024;
 constexpr qint64 wholeStillInputLimit = 256 * 1024 * 1024;
+// Below this a still decodes in a few milliseconds on one thread.
+constexpr quint64 parallelPixels = 500'000;
+constexpr quint64 largePixels = 4'000'000;
+// Between the two, more workers save less than a frame for up to 70% more CPU.
+constexpr int smallStillWorkers = 4;
 using Decoder = std::unique_ptr<JxlDecoder, decltype(&JxlDecoderDestroy)>;
 using ParallelRunner = std::unique_ptr<void, decltype(&JxlThreadParallelRunnerDestroy)>;
 
@@ -429,6 +434,12 @@ class JxlHandler final : public QImageIOHandler {
         return call.cancelled.load(std::memory_order_relaxed) ? JXL_PARALLEL_RET_RUNNER_ERROR
                                                               : result;
     }
+    // An embedded preview says nothing about the size of its photo.
+    quint64 decodedPixels(bool preview) const
+    {
+        const QSize size = preview ? previewSize_ : size_;
+        return quint64(std::max(0, size.width())) * quint64(std::max(0, size.height()));
+    }
     bool initialize(bool metadata, bool preview = false)
     {
         decoder_.reset();
@@ -447,20 +458,26 @@ class JxlHandler final : public QImageIOHandler {
         decoder_.reset(JxlDecoderCreate(&memory));
         // Startup and tiny images stay serial. A large still can use every
         // logical CPU inside the single admitted decode operation.
-        if (!metadata && !info_.have_animation &&
-            quint64(size_.width()) * size_.height() >= 4'000'000) {
+        const quint64 pixels = decodedPixels(preview);
+        int activeWorkers = 0;
+        if (!metadata && !info_.have_animation && pixels >= parallelPixels) {
             const int available = std::max(1, QThread::idealThreadCount());
             bool validOverride = false;
             const int override =
                 qEnvironmentVariableIntValue("LICASA_JXL_DECODE_WORKERS", &validOverride);
             // Leave cores for scaling the preview and subsequent full-detail
             // work. Very large images may still use every available worker.
-            const quint64 pixels = quint64(size_.width()) * size_.height();
-            const int defaultWorkers = pixels <= 64'000'000 ? std::min(available, 16) : available;
+            const int defaultWorkers = pixels < largePixels ? std::min(available, smallStillWorkers)
+                                       : pixels <= 64'000'000 ? std::min(available, 16)
+                                                              : available;
             const int workers = validOverride ? std::clamp(override, 1, available) : defaultWorkers;
             if (!validOverride || override != 0) {
                 parallelRunner_.reset(JxlThreadParallelRunnerCreate(nullptr, size_t(workers)));
+                activeWorkers = parallelRunner_ ? workers : 0;
             }
+        }
+        if (!metadata) {
+            device()->setProperty("_licasaDecodeWorkers", activeWorkers);
         }
         const int events =
             JXL_DEC_BASIC_INFO |
@@ -497,8 +514,9 @@ class JxlHandler final : public QImageIOHandler {
             }
             input_.remove(0, input_.size() - qsizetype(remaining));
             qsizetype chunk = inputChunk;
+            // Workers only help a decoder which has the whole still in hand.
             if (!probing_ && !previewDecode_ && !info_.have_animation &&
-                quint64(size_.width()) * size_.height() >= 4'000'000) {
+                decodedPixels(false) >= parallelPixels) {
                 chunk = largeStillChunk;
                 const qint64 sourceBytes = device()->size() - startPosition_;
                 if (sourceBytes > 0 && sourceBytes <= wholeStillInputLimit &&

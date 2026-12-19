@@ -17,6 +17,7 @@
 #include <atomic>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -218,6 +219,203 @@ struct Decoder {
     }
 };
 
+// sYCC samples (Y, Cb, Cr in red, green and blue) to RGB, as OpenJPEG's own colour code does.
+// The whole decode and the tile reader share it: OpenJPEG reports sYCC only after decoding.
+void syccToRgb(int& r, int& g, int& b)
+{
+    const int cb = g - 128;
+    const int cr = b - 128;
+    g = std::clamp(r - ((88 * cb + 183 * cr) >> 8), 0, 255);
+    b = std::clamp(r + ((454 * cb) >> 8), 0, 255);
+    r = std::clamp(r + ((359 * cr) >> 8), 0, 255);
+}
+
+// One row of 8-bit sYCC samples to RGB with the same arithmetic as syccToRgb(). A plain loop
+// without branches, which the compiler vectorises.
+template <bool withAlpha>
+void syccRow(const OPJ_INT32* luma, const OPJ_INT32* blueDifference, const OPJ_INT32* redDifference,
+             const OPJ_INT32* alpha, QRgb* output, int width)
+{
+    for (int x = 0; x < width; ++x) {
+        const int y = std::clamp(luma[x], 0, 255);
+        const int cb = std::clamp(blueDifference[x], 0, 255) - 128;
+        const int cr = std::clamp(redDifference[x], 0, 255) - 128;
+        const int r = std::clamp(y + ((359 * cr) >> 8), 0, 255);
+        const int g = std::clamp(y - ((88 * cb + 183 * cr) >> 8), 0, 255);
+        const int b = std::clamp(y + ((454 * cb) >> 8), 0, 255);
+        const int a = withAlpha ? std::clamp(alpha[x], 0, 255) : 255;
+        output[x] = (QRgb(a) << 24) | (QRgb(r) << 16) | (QRgb(g) << 8) | QRgb(b);
+    }
+}
+
+// OpenJPEG applies a JP2 palette (pclr, cmap) and channel definitions (cdef) only to the first
+// tile that opj_get_decoded_tile returns. True when the header has none, or for a bare codestream.
+bool componentsAsCoded(QFile* file, OPJ_CODEC_FORMAT format)
+{
+    if (format == OPJ_CODEC_J2K) {
+        return true;
+    }
+    const qint64 savedPosition = file->pos();
+    const qint64 fileLength = file->size();
+    // One box in [position, end): its type, where its contents start and where the next begins.
+    const auto box = [file](qint64 position, qint64 end, QByteArray* type, qint64* contents,
+                            qint64* next) {
+        if (position > end - 8 || !file->seek(position)) {
+            return false;
+        }
+        const QByteArray header = file->read(8);
+        if (header.size() != 8) {
+            return false;
+        }
+        quint64 length =
+            qFromBigEndian<quint32>(reinterpret_cast<const uchar*>(header.constData()));
+        qint64 headerLength = 8;
+        if (length == 1) {
+            const QByteArray extended = file->read(8);
+            if (extended.size() != 8) {
+                return false;
+            }
+            length = qFromBigEndian<quint64>(reinterpret_cast<const uchar*>(extended.constData()));
+            headerLength = 16;
+        } else if (length == 0) {
+            length = quint64(end - position);
+        }
+        if (length < quint64(headerLength) || length > quint64(end - position)) {
+            return false;
+        }
+        *type = header.mid(4, 4);
+        *contents = position + headerLength;
+        *next = position + qint64(length);
+        return true;
+    };
+    bool plain = false;
+    QByteArray type;
+    qint64 contents = 0;
+    qint64 next = 0;
+    for (qint64 position = 0, count = 0;
+         count < 256 && type != "jp2c" && box(position, fileLength, &type, &contents, &next);
+         position = next, ++count) {
+        if (type != "jp2h") {
+            continue;
+        }
+        const qint64 headerEnd = next;
+        plain = true;
+        for (qint64 child = contents, children = 0; plain && child < headerEnd; ++children) {
+            QByteArray childType;
+            qint64 childContents = 0;
+            plain = children < 64 && box(child, headerEnd, &childType, &childContents, &child) &&
+                    childType != "pclr" && childType != "cmap" && childType != "cdef";
+        }
+        break;
+    }
+    file->seek(savedPosition);
+    return plain;
+}
+
+// A full-size read of a file with several tiles: decode one tile at a time straight into the
+// picture. OpenJPEG then never holds 32-bit planes of the whole picture (1.2 GB at 100 MP), and a
+// cancelled read stops at the next tile. Nothing when the file needs the whole decode; a null
+// picture when the read failed or was cancelled.
+std::optional<QImage> readTiles(QFile* file, OPJ_CODEC_FORMAT format, quint64 decodedBudget,
+                                int threads)
+{
+    if (!componentsAsCoded(file, format)) {
+        return std::nullopt;
+    }
+    Decoder decoder;
+    if (!decoder.open(file, format, 0, decodedBudget, threads)) {
+        return std::nullopt;
+    }
+    opj_codestream_info_v2_t* info = opj_get_cstr_info(decoder.codec.get());
+    const quint64 tiles = info ? quint64(info->tw) * info->th : 0;
+    opj_destroy_cstr_info(&info);
+    const opj_image_t& header = *decoder.image;
+    const auto plain = [](const opj_image_comp_t& component) {
+        return component.prec == 8 && !component.sgnd && component.dx == 1 && component.dy == 1;
+    };
+    const OPJ_UINT32 components = header.numcomps;
+    // The header may not report the colour space yet: each decoded tile is checked below.
+    const auto supportedSpace = [](OPJ_COLOR_SPACE space) {
+        return space != OPJ_CLRSPC_EYCC && space != OPJ_CLRSPC_CMYK;
+    };
+    if (tiles < 2 || tiles > 65'536 || (components != 1 && components != 3 && components != 4) ||
+        !supportedSpace(header.color_space) ||
+        !std::all_of(header.comps, header.comps + components, plain)) {
+        return std::nullopt;
+    }
+    const OPJ_UINT32 left = header.x0;
+    const OPJ_UINT32 top = header.y0;
+    const quint64 width = header.x1 - header.x0;
+    const quint64 height = header.y1 - header.y0;
+    QImage image(QSize(int(width), int(height)),
+                 components == 4 ? QImage::Format_ARGB32 : QImage::Format_RGB32);
+    if (image.isNull()) {
+        return QImage();
+    }
+    quint64 covered = 0;
+    for (OPJ_UINT32 index = 0; index < tiles; ++index) {
+        if (Licasa::ImageDecodeContract::cancelled(file)) {
+            return QImage();
+        }
+        if (!opj_get_decoded_tile(decoder.codec.get(), decoder.stream.get(), decoder.image.get(),
+                                  index)) {
+            return std::nullopt;
+        }
+        const opj_image_t& tile = *decoder.image;
+        const opj_image_comp_t& first = tile.comps[0];
+        const bool sycc = tile.color_space == OPJ_CLRSPC_SYCC && components >= 3;
+        if (!supportedSpace(tile.color_space) || tile.numcomps != components || first.x0 < left ||
+            first.y0 < top || first.w == 0 || first.h == 0 ||
+            first.x0 - left + quint64(first.w) > width ||
+            first.y0 - top + quint64(first.h) > height ||
+            !std::all_of(tile.comps, tile.comps + components,
+                         [&](const opj_image_comp_t& component) {
+                             return plain(component) && component.data && component.w == first.w &&
+                                    component.h == first.h && component.x0 == first.x0 &&
+                                    component.y0 == first.y0;
+                         })) {
+            return std::nullopt;
+        }
+        for (OPJ_UINT32 y = 0; y < first.h; ++y) {
+            auto* row = reinterpret_cast<QRgb*>(image.scanLine(int(first.y0 - top + y))) +
+                        (first.x0 - left);
+            const size_t at = size_t(y) * first.w;
+            const auto sample = [&](OPJ_UINT32 component, OPJ_UINT32 x) {
+                return std::clamp(tile.comps[component].data[at + x], 0, 255);
+            };
+            if (sycc) {
+                const auto convert = components == 4 ? syccRow<true> : syccRow<false>;
+                convert(tile.comps[0].data + at, tile.comps[1].data + at, tile.comps[2].data + at,
+                        components == 4 ? tile.comps[3].data + at : nullptr, row, int(first.w));
+                continue;
+            }
+            if (components == 3) {
+                Licasa::packRgb8Row(tile.comps[0].data + at, tile.comps[1].data + at,
+                                    tile.comps[2].data + at, row, int(first.w));
+                continue;
+            }
+            for (OPJ_UINT32 x = 0; x < first.w; ++x) {
+                const int value = sample(0, x);
+                row[x] = components == 1 ? qRgb(value, value, value)
+                                         : qRgba(value, sample(1, x), sample(2, x), sample(3, x));
+            }
+        }
+        covered += quint64(first.w) * first.h;
+    }
+    if (covered != width * height) {
+        return std::nullopt;
+    }
+    const opj_image_t& source = *decoder.image;
+    if (source.icc_profile_buf && source.icc_profile_len > 0 &&
+        source.icc_profile_len <= 4 * 1024 * 1024) {
+        image.setColorSpace(QColorSpace::fromIccProfile(QByteArray(
+            reinterpret_cast<const char*>(source.icc_profile_buf), int(source.icc_profile_len))));
+    } else {
+        image.setColorSpace(QColorSpace(QColorSpace::SRgb));
+    }
+    return image;
+}
+
 int toByte(const opj_image_comp_t& component, int x, int y, int width, int height)
 {
     if (!component.data || component.w == 0 || component.h == 0 || component.prec == 0 ||
@@ -337,6 +535,19 @@ class Jp2Handler final : public QImageIOHandler {
                 return false;
             }
         }
+        if (reduce == 0) {
+            if (std::optional<QImage> tiled =
+                    readTiles(file, format, decodedBudget, decodeThreads)) {
+                if (tiled->isNull() || Licasa::ImageDecodeContract::cancelled(device())) {
+                    return false;
+                }
+                *output =
+                    scaledSize_.isValid() && tiled->size() != scaledSize_
+                        ? tiled->scaled(scaledSize_, Qt::IgnoreAspectRatio, Qt::FastTransformation)
+                        : std::move(*tiled);
+                return !output->isNull();
+            }
+        }
         std::unique_ptr<Decoder> decoder;
         for (int attempt = reduce; attempt >= 0; --attempt) {
             auto candidate = std::make_unique<Decoder>();
@@ -436,11 +647,7 @@ class Jp2Handler final : public QImageIOHandler {
                             b = source.numcomps == 1 ? r
                                                      : toByte(source.comps[2], x, y, width, height);
                             if (source.color_space == OPJ_CLRSPC_SYCC && source.numcomps >= 3) {
-                                const int cb = g - 128;
-                                const int cr = b - 128;
-                                g = std::clamp(r - ((88 * cb + 183 * cr) >> 8), 0, 255);
-                                b = std::clamp(r + ((454 * cb) >> 8), 0, 255);
-                                r = std::clamp(r + ((359 * cr) >> 8), 0, 255);
+                                syccToRgb(r, g, b);
                             }
                             a = alpha ? toByte(source.comps[3], x, y, width, height) : 255;
                         }

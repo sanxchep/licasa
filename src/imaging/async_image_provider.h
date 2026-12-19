@@ -14,6 +14,7 @@ namespace Licasa {
 class ImageResourcePolicy;
 struct DecodedImageCache;
 class ParallelDecodePairRegistry;
+class EarlyDecode;
 struct NearbyPreviewCache;
 
 class AsyncImageProvider final : public QQuickAsyncImageProvider {
@@ -35,6 +36,9 @@ class AsyncImageProvider final : public QQuickAsyncImageProvider {
     bool hasDecodedFullBase(const QUrl& url) const;
     bool hasNearbyPreview(const QUrl& url) const;
     void markParallelPreviewPresented(const QString& pairId);
+    // A cold start's decode of the photo it opens: requests for that file wait for it and use
+    // its result until the first navigation (N7).
+    void setEarlyDecode(std::shared_ptr<EarlyDecode> decode);
     // Qt may retain image providers past QQmlEngine teardown. Drain every
     // reader before the referenced ImageResourcePolicy leaves scope.
     void waitForPendingWork();
@@ -53,6 +57,7 @@ class AsyncImageProvider final : public QQuickAsyncImageProvider {
     std::vector<std::weak_ptr<std::atomic_bool>> activeRequests_;
     bool nextNavigationPreview_ = false;
     QString nextNavigationPath_;
+    std::shared_ptr<EarlyDecode> earlyDecode_;
 };
 
 } // namespace Licasa

@@ -15,11 +15,23 @@ namespace Licasa {
 struct ParallelDecodePair {
     QMutex mutex;
     QWaitCondition previewFinishedCondition;
+    // Woken when the full reader takes the processing gate or ends.
+    QWaitCondition fullGateCondition;
     std::atomic_bool previewPresented = false;
     int maximumMegapixels = 0;
+    bool fullClaimed = false;
     bool fullOwnsGate = false;
+    bool fullEnded = false;
     bool previewBypassedGate = false;
     bool previewFinished = false;
+
+    void endFull()
+    {
+        QMutexLocker lock(&mutex);
+        fullOwnsGate = false;
+        fullEnded = true;
+        fullGateCondition.wakeAll();
+    }
 
     void finishPreview(bool noFrameWillBePresented)
     {
@@ -65,6 +77,10 @@ class ParallelDecodePairRegistry final {
             return {};
         }
         claimed = true;
+        if (role == Role::Full) {
+            QMutexLocker pairLock(&found->pair->mutex);
+            found->pair->fullClaimed = true;
+        }
         return found->pair;
     }
 

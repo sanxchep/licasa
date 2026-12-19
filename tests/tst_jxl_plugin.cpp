@@ -18,6 +18,7 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QThread>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -115,6 +116,87 @@ class JxlPluginTest final : public QObject {
         QVERIFY(!defaultDecode.isNull());
         QCOMPARE(defaultDecode, serial);
     }
+    // Workers follow the raster a decode produces, and are only worth starting
+    // when the decoder gets its input at once.
+    void workersFollowTheDecodedRaster_data()
+    {
+        QTest::addColumn<QString>("name");
+        QTest::addColumn<QSize>("scaled");
+        QTest::addColumn<QByteArray>("override");
+        QTest::addColumn<int>("workers");
+        QTest::addColumn<bool>("wholeInput");
+        const int available = std::max(1, QThread::idealThreadCount());
+        QTest::newRow("hd") << "full-hd.jxl" << QSize() << QByteArray() << std::min(available, 4)
+                            << true;
+        QTest::newRow("hd-scaled")
+            << "full-hd.jxl" << QSize(640, 360) << QByteArray() << std::min(available, 4) << true;
+        QTest::newRow("large") << "large-48mp.jxl" << QSize() << QByteArray()
+                               << std::min(available, 16) << true;
+        QTest::newRow("small") << "alpha.jxl" << QSize() << QByteArray() << 0 << false;
+        QTest::newRow("embedded-preview")
+            << "embedded-preview.jxl" << QSize(160, 120) << QByteArray() << 0 << false;
+        QTest::newRow("animation")
+            << "animation-100-4k.jxl" << QSize() << QByteArray() << 0 << false;
+        QTest::newRow("turned-off") << "full-hd.jxl" << QSize() << QByteArray("0") << 0 << true;
+        QTest::newRow("chosen") << "full-hd.jxl" << QSize() << QByteArray("2")
+                                << std::min(available, 2) << true;
+        QTest::newRow("too-many") << "full-hd.jxl" << QSize() << QByteArray("500") << available
+                                  << true;
+    }
+
+    void workersFollowTheDecodedRaster()
+    {
+        QFETCH(QString, name);
+        QFETCH(QSize, scaled);
+        QFETCH(QByteArray, override);
+        QFETCH(int, workers);
+        QFETCH(bool, wholeInput);
+        const QByteArray previous = qgetenv("LICASA_JXL_DECODE_WORKERS");
+        const bool wasSet = qEnvironmentVariableIsSet("LICASA_JXL_DECODE_WORKERS");
+        const auto restore = qScopeGuard([&] {
+            if (wasSet) {
+                qputenv("LICASA_JXL_DECODE_WORKERS", previous);
+            } else {
+                qunsetenv("LICASA_JXL_DECODE_WORKERS");
+            }
+        });
+        const QString path = fixture(name.toLatin1().constData());
+        struct Watched final : QFile {
+            using QFile::QFile;
+            qint64 largest = 0;
+            qint64 readData(char* data, qint64 size) override
+            {
+                largest = std::max(largest, size);
+                return QFile::readData(data, size);
+            }
+        };
+        const auto decode = [&](Watched& file) {
+            QImageReader reader(&file);
+            Contract::configure(reader, 100'000'000);
+            if (scaled.isValid()) {
+                reader.setScaledSize(scaled);
+            }
+            return reader.read();
+        };
+        qputenv("LICASA_JXL_DECODE_WORKERS", "0");
+        Watched serial(path);
+        QVERIFY(serial.open(QIODevice::ReadOnly));
+        const QImage expected = decode(serial);
+        QVERIFY(!expected.isNull());
+
+        if (override.isEmpty()) {
+            qunsetenv("LICASA_JXL_DECODE_WORKERS");
+        } else {
+            qputenv("LICASA_JXL_DECODE_WORKERS", override);
+        }
+        Watched file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(decode(file), expected);
+        QCOMPARE(file.property("_licasaDecodeWorkers").toInt(), workers);
+        // Reads in 64 KiB pieces otherwise; the fixtures concerned are larger.
+        QCOMPARE(file.largest >= file.size() && file.size() > 65536, wholeInput);
+    }
+
     void largePreviewKeepsSmoothScalingQuality()
     {
         QImageReader reader(fixture("large-48mp.jxl"));

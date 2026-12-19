@@ -1,5 +1,6 @@
 #include "export/image_export_encoder.h"
 #include "export/image_export_contract.h"
+#include "imaging/image_decode_contract.h"
 #include "imaging/image_edit_pipeline.h"
 
 #include <QBuffer>
@@ -261,10 +262,11 @@ QString encode(QIODevice* output, QImage image, const QByteArray& format,
                                                    "The icon canvas could not be allocated.");
             }
             canvas.fill(Qt::transparent);
-            const QImage scaled = image.scaled(
-                canvas.size(),
-                options.iconCrop ? Qt::KeepAspectRatioByExpanding : Qt::KeepAspectRatio,
-                options.nearest ? Qt::FastTransformation : Qt::SmoothTransformation);
+            const Qt::AspectRatioMode mode =
+                options.iconCrop ? Qt::KeepAspectRatioByExpanding : Qt::KeepAspectRatio;
+            const QImage scaled =
+                options.nearest ? image.scaled(canvas.size(), mode, Qt::FastTransformation)
+                                : ImageDecodeContract::smoothScaled(image, canvas.size(), mode);
             QPainter painter(&canvas);
             painter.drawImage((canvas.width() - scaled.width()) / 2,
                               (canvas.height() - scaled.height()) / 2, scaled);

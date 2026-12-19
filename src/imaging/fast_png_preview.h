@@ -27,9 +27,11 @@ FastPngPreview readFastPngPreview(
     quint64 maximumFullBaseBytes = ImageDecodeContract::maximumDecodedBaseCacheBytes);
 
 // Background nearby previews keep only the sampled raster, never the large
-// decoded base used for selected-image full-detail promotion.
+// decoded base used for selected-image full-detail promotion. Progress counts
+// decoded rows in thousandths of the file.
 QImage readFastPngNearbyPreview(const QString& path, const QSize& previewSize,
                                 quint64 maximumPixels, qsizetype maximumPreviewBytes,
-                                const std::atomic_bool* cancelled);
+                                const std::atomic_bool* cancelled,
+                                std::atomic_int* progress = nullptr);
 
 } // namespace Licasa

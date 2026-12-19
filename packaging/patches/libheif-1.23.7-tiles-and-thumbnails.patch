@@ -1,6 +1,6 @@
 --- a/libheif/image-items/image_item.cc
 +++ b/libheif/image-items/image_item.cc
-@@ -1433,8 +1433,8 @@
+@@ -1909,8 +1909,8 @@
    // Prevent divide by zero.
  
    if (tiling.tile_width != 0 && tiling.tile_height != 0) {
@@ -11,7 +11,7 @@
    }
    else {
      right_excess = 0;
-@@ -1527,9 +1527,11 @@
+@@ -2003,9 +2003,11 @@
        }
  
        left_excess += left;
@@ -27,7 +27,7 @@
      // --- scaling (not supported yet)
 --- a/libheif/api/libheif/heif_aux_images.cc
 +++ b/libheif/api/libheif/heif_aux_images.cc
-@@ -230,7 +230,7 @@
+@@ -244,7 +244,7 @@
                                           const heif_image_handle* master_image,
                                           const heif_image_handle* thumbnail_image)
  {
