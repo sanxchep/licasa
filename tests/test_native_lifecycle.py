@@ -106,9 +106,14 @@ class NativeLifecycleTests(unittest.TestCase):
                 self.assertFalse(native.is_headless_control(command_line))
 
     def test_root_observes_transient_client_exit_and_refuses_nonexiting_claim(self):
-        transient = start_fixture(self, [sys.executable, "-c", "import time; time.sleep(0.1)"])
+        # The client must still be running when its identity is read, so it exits
+        # only once that has happened.
+        transient = start_fixture(self, [sys.executable, "-c", "import sys; sys.stdin.read()"])
         self.peers.append(transient)
-        native.wait_for_control_exit(transient.pid, native.start_identity(transient.pid), timeout=2.0)
+        started = native.start_identity(transient.pid)
+        self.assertTrue(started)
+        transient.stdin.close()
+        native.wait_for_control_exit(transient.pid, started, timeout=2.0)
         self.assertEqual(transient.wait(timeout=2), 0)
         live = start_fixture(self, [sys.executable, "-c", "import time; time.sleep(5)"])
         self.peers.append(live)

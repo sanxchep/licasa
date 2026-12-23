@@ -289,6 +289,13 @@ PhotoAssetInfo probePhotoAsset(const QUrl& url, const std::atomic_bool* cancelFl
         return info;
     }
 
+    // Identify the photo before reading it: playback and export use an embedded video range
+    // only while the file is still the one the range was found in.
+    std::optional<ExternalFileIdentity> sourceIdentity;
+#if defined(Q_OS_UNIX)
+    sourceIdentity = externalFileIdentityAtPath(fileInfo.absoluteFilePath());
+#endif
+
     const QString suffix = fileInfo.suffix().toLower();
     XmpProbeResult xmp;
     AppleLivePhotoIdentifierDetection appleIdentifier;
@@ -336,6 +343,7 @@ PhotoAssetInfo probePhotoAsset(const QUrl& url, const std::atomic_bool* cancelFl
             motion.embedded = metadata.videoRange;
             motion.mimeType = metadata.videoMimeType;
             motion.presentationTimestampUs = metadata.presentationTimestampUs;
+            motion.embeddedSourceIdentity = sourceIdentity;
             info.motion = std::move(motion);
             return info;
         }
@@ -366,6 +374,7 @@ PhotoAssetInfo probePhotoAsset(const QUrl& url, const std::atomic_bool* cancelFl
             motion.embedded = metadata.videoRange;
             motion.mimeType = metadata.videoMimeType;
             motion.presentationTimestampUs = metadata.presentationTimestampUs;
+            motion.embeddedSourceIdentity = sourceIdentity;
             info.motion = std::move(motion);
             return info;
         }

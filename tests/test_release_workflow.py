@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Guard release publication gates and execute artifact-transfer checks locally."""
 
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 import unittest

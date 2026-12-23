@@ -36,6 +36,15 @@ using Track = std::unique_ptr<heif_track, decltype(&heif_track_release)>;
 using Pixels = std::unique_ptr<heif_image, decltype(&heif_image_release)>;
 using Options = std::unique_ptr<heif_decoding_options, decltype(&heif_decoding_options_free)>;
 
+// libheif charges a raster to the context which decoded it and returns the charge
+// on release. A context freed first leaves its address to the next one, whose
+// account that release then debits until it refuses to decode. A raster wrapped
+// for Qt therefore keeps its context. Members are destroyed in reverse order.
+struct WrappedRaster {
+    std::shared_ptr<heif_context> context;
+    Pixels pixels;
+};
+
 int decodeWorkerLimit()
 {
     const int available = std::max(1, QThread::idealThreadCount());
@@ -404,7 +413,7 @@ class HeifHandler final : public QImageIOHandler {
     bool cancelled() const { return cancelFlag_ && cancelFlag_->load(std::memory_order_relaxed); }
     bool configureContext()
     {
-        context_.reset(heif_context_alloc());
+        context_.reset(heif_context_alloc(), heif_context_free);
         if (!context_) {
             return fail("HEIF context could not be allocated.");
         }
@@ -626,9 +635,10 @@ class HeifHandler final : public QImageIOHandler {
             if (image.size() != size_) {
                 return fail("HEIF sequence frame dimensions differ from the track.");
             }
-            if (image.size() != target) {
-                image = image.scaled(target, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-            }
+            // Hand over a copy: a frame must not keep the track's decoder alive.
+            image = image.size() == target
+                        ? image.copy()
+                        : image.scaled(target, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
             if (image.isNull() || cancelled()) {
                 return false;
             }
@@ -748,13 +758,14 @@ class HeifHandler final : public QImageIOHandler {
         if (!Contract::allows(size, pixelBudget_) || !plane || stride < qint64(size.width()) * 4) {
             return {};
         }
+        auto wrapped = std::make_unique<WrappedRaster>(WrappedRaster{context_, std::move(pixels)});
         QImage image(
             plane, size.width(), size.height(), stride, QImage::Format_RGBA8888,
-            [](void* data) { heif_image_release(static_cast<heif_image*>(data)); }, pixels.get());
+            [](void* data) { delete static_cast<WrappedRaster*>(data); }, wrapped.get());
         if (image.isNull()) {
             return {};
         }
-        pixels.release();
+        wrapped.release();
         peakNativePixels_ = std::max(peakNativePixels_, quint64(size.width()) * size.height());
         if (device()) {
             device()->setProperty("_licasaNativeRasterPixels",
@@ -1066,6 +1077,14 @@ class HeifHandler final : public QImageIOHandler {
             !Contract::allows(QSize(int(grid.tile_width), int(grid.tile_height)), pixelBudget_)) {
             return fail("HEIF grid dimensions exceed the decoder's resource limits.");
         }
+        // libheif checks this when it assembles a grid, but not tile by tile.
+        // Short of the edges, part of the picture would stay unwritten.
+        if (quint64(grid.num_columns) * grid.tile_width <
+                quint64(grid.image_width) + grid.left_offset ||
+            quint64(grid.num_rows) * grid.tile_height <
+                quint64(grid.image_height) + grid.top_offset) {
+            return fail("HEIF grid tiles do not cover the whole image.");
+        }
         if (!allocateImage(target, QImage::Format_RGBA8888, output)) {
             return limitFailure();
         }
@@ -1153,7 +1172,7 @@ class HeifHandler final : public QImageIOHandler {
     quint64 pixelBudget_ = 0;
     quint64 peakNativePixels_ = 0;
     const std::atomic_bool* cancelFlag_ = nullptr;
-    Context context_{nullptr, heif_context_free};
+    std::shared_ptr<heif_context> context_;
     Handle handle_{nullptr, heif_image_handle_release};
     Track track_{nullptr, heif_track_release};
     uint32_t sequenceTrackId_ = 0;

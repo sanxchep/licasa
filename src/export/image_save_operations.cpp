@@ -4,6 +4,7 @@
 #include "imaging/image_decode_contract.h"
 #include "imaging/image_edit_pipeline.h"
 #include "imaging/image_processing.h"
+#include "io/checked_save_file.h"
 #include "io/external_file_identity.h"
 #include "media/motion/motion_photo_frame.h"
 #include <QColorSpace>
@@ -12,7 +13,6 @@
 #include <QFileInfo>
 #include <QImageReader>
 #include <QImageWriter>
-#include <QSaveFile>
 #include <QTemporaryDir>
 #include <algorithm>
 #include <cmath>
@@ -25,6 +25,13 @@ namespace {
 QString userMessage(const char* source)
 {
     return QCoreApplication::translate("ImageSaveOperations", source);
+}
+
+bool isSet(const std::atomic_bool* flag) { return flag && flag->load(std::memory_order_relaxed); }
+
+QString cancelledMessage()
+{
+    return userMessage(QT_TRANSLATE_NOOP("ImageSaveOperations", "The save was cancelled."));
 }
 
 QByteArray normalizedWriterFormat(const QString& suffix)
@@ -59,6 +66,13 @@ ImageDestination resolveImageDestination(QString destinationPath, const ImageExp
 {
     if (!options.validationError.isEmpty()) {
         return {{}, {}, options.validationError};
+    }
+    if (options.copyOnly && QFileInfo(destinationPath).suffix().isEmpty()) {
+        return {{},
+                {},
+                userMessage(QT_TRANSLATE_NOOP(
+                    "ImageSaveOperations",
+                    "Choose a filename with an extension, then confirm the destination again."))};
     }
     QByteArray requestedFormat = normalizedWriterFormat(QString::fromLatin1(options.format));
     if (!options.format.isEmpty() && requestedFormat.isEmpty()) {
@@ -119,10 +133,11 @@ ImageDestination resolveImageDestination(QString destinationPath, const ImageExp
 }
 
 // Own the raster during scaling and writing. Both callers retain the same
-// processing-policy lock until QSaveFile has committed or cancelled the write.
+// processing-policy lock until the atomic output has committed or been discarded.
 ImageSaveResult writeExportImage(QImage image, const ImageDestination& destination,
                                  const ImageExportOptions& options, int maximumMegapixels,
-                                 const std::function<QString()>& validateSource = {},
+                                 const std::atomic_bool* cancelled,
+                                 const std::function<QString()>& validateSource,
                                  const std::function<void()>& beforeCommit = {})
 {
     const quint64 maximumPixels = ImageProcessing::pixelsForMegapixels(maximumMegapixels);
@@ -166,16 +181,24 @@ ImageSaveResult writeExportImage(QImage image, const ImageDestination& destinati
         }
     }
 
-    QSaveFile output(destination.path);
+    if (isSet(cancelled)) {
+        return {{}, cancelledMessage()};
+    }
+    CheckedSaveFile output(destination.path);
+    output.setCancellation(cancelled);
     if (!output.open(QIODevice::WriteOnly)) {
-        return {{}, output.errorString()};
+        return {{}, output.failureReason()};
     }
 
     const QString error =
         ImageExport::encode(&output, std::move(image), destination.format, options);
-    if (!error.isEmpty()) {
+    if (!error.isEmpty() || isSet(cancelled)) {
+        // A failed write says more than the encoder's own message about it.
+        const QString reason = isSet(cancelled)  ? cancelledMessage()
+                               : output.failed() ? output.failureReason()
+                                                 : error;
         output.cancelWriting();
-        return {{}, error};
+        return {{}, reason};
     }
     if (beforeCommit) {
         beforeCommit();
@@ -187,7 +210,11 @@ ImageSaveResult writeExportImage(QImage image, const ImageDestination& destinati
             return {{}, sourceError};
         }
     }
-    if (!output.commit()) {
+    if (isSet(cancelled)) {
+        output.cancelWriting();
+        return {{}, cancelledMessage()};
+    }
+    if (!output.commitChecked()) {
         return {{}, output.errorString()};
     }
 
@@ -200,7 +227,8 @@ ImageSaveResult writeEditedImage(const QString& sourcePath, QString destinationP
                                  const ImageEditParameters& parameters,
                                  const ImageExportOptions& options, int maximumMegapixels,
                                  std::optional<ExternalFileIdentity> expectedSource,
-                                 const std::function<void()>& beforeCommit)
+                                 const std::function<void()>& beforeCommit,
+                                 const std::atomic_bool* cancelled)
 {
     const quint64 maximumPixels = ImageProcessing::pixelsForMegapixels(maximumMegapixels);
     const QFileInfo sourceInfo(sourcePath);
@@ -249,7 +277,7 @@ ImageSaveResult writeEditedImage(const QString& sourcePath, QString destinationP
     QImageReader reader(&source);
     // Saving is an explicit full-pixel operation. RAW viewing's embedded
     // preview is never silently substituted for the requested export.
-    ImageDecodeContract::configure(reader, maximumPixels, nullptr, true);
+    ImageDecodeContract::configure(reader, maximumPixels, cancelled, true);
     reader.setAutoTransform(true);
     if (!reader.canRead()) {
         return {{}, ImageProcessing::readerErrorOrFallback(reader)};
@@ -265,21 +293,29 @@ ImageSaveResult writeEditedImage(const QString& sourcePath, QString destinationP
         return {{}, ImageProcessing::imageLimitError(maximumMegapixels)};
     }
 
+    if (isSet(cancelled)) {
+        return {{}, cancelledMessage()};
+    }
     QImage image = ImageDecodeContract::readRaster(reader);
+    if (isSet(cancelled)) {
+        return {{}, cancelledMessage()};
+    }
     if (image.isNull()) {
         return {{}, ImageProcessing::readerErrorOrFallback(reader)};
     }
     if (!ImageDecodeContract::allows(image.size(), maximumPixels)) {
         return {{}, ImageProcessing::imageLimitError(maximumMegapixels)};
     }
-    if (!applyImageEdits(image, parameters)) {
+    if (!applyImageEdits(image, parameters, cancelled)) {
         return {{},
-                userMessage(QT_TRANSLATE_NOOP("ImageSaveOperations",
-                                              "The image could not be processed safely."))};
+                isSet(cancelled)
+                    ? cancelledMessage()
+                    : userMessage(QT_TRANSLATE_NOOP("ImageSaveOperations",
+                                                    "The image could not be processed safely."))};
     }
 
     return writeExportImage(
-        std::move(image), destination, options, maximumMegapixels,
+        std::move(image), destination, options, maximumMegapixels, cancelled,
         [&]() {
             const auto after = externalFileIdentity(source, &identityError);
             QFile current(sourcePath);
@@ -297,9 +333,19 @@ ImageSaveResult writeEditedImage(const QString& sourcePath, QString destinationP
         beforeCommit);
 }
 
-ImageSaveResult writeFrameImage(const MotionPhotoFrameRaster& frame, QString destinationPath,
-                                const ImageExportOptions& options, int maximumMegapixels)
+ImageSaveResult writeFrameImage(const MotionPhotoFrameRaster& frame, const QString& sourcePath,
+                                QString destinationPath, const ImageExportOptions& options,
+                                int maximumMegapixels, const std::atomic_bool* cancelled)
 {
+    const QString suffix = QFileInfo(destinationPath).suffix();
+    const QByteArray requestedFormat = normalizedWriterFormat(QString::fromLatin1(options.format));
+    if (suffix.isEmpty() || (!options.format.isEmpty() && !requestedFormat.isEmpty() &&
+                             normalizedWriterFormat(suffix) != requestedFormat)) {
+        return {{},
+                userMessage(QT_TRANSLATE_NOOP(
+                    "ImageSaveOperations", "Choose a filename with an extension matching the "
+                                           "export format, then confirm the destination again."))};
+    }
     const quint64 maximumPixels = ImageProcessing::pixelsForMegapixels(maximumMegapixels);
     if (!frame.isValid() || !ImageDecodeContract::allows(frame.size, maximumPixels)) {
         return {{}, ImageProcessing::imageLimitError(maximumMegapixels)};
@@ -309,6 +355,50 @@ ImageSaveResult writeFrameImage(const MotionPhotoFrameRaster& frame, QString des
         resolveImageDestination(std::move(destinationPath), options);
     if (!destination.errorMessage.isEmpty()) {
         return {{}, destination.errorMessage};
+    }
+
+    QFile source(sourcePath);
+    if (!source.open(QIODevice::ReadOnly)) {
+        return {
+            {},
+            userMessage(QT_TRANSLATE_NOOP(
+                "ImageSaveOperations", "The original image no longer exists or cannot be read."))};
+    }
+    const auto identity = externalFileIdentity(source);
+    if (!identity) {
+        return {{},
+                userMessage(QT_TRANSLATE_NOOP("ImageSaveOperations",
+                                              "The original image could not be inspected."))};
+    }
+    const auto validateSource = [&]() -> QString {
+        bool aliasesSource = QDir::cleanPath(QFileInfo(destination.path).absoluteFilePath()) ==
+                             QDir::cleanPath(QFileInfo(sourcePath).absoluteFilePath());
+#if defined(Q_OS_UNIX)
+        struct stat destinationStatus {};
+        if (::stat(QFile::encodeName(destination.path).constData(), &destinationStatus) == 0)
+            aliasesSource =
+                aliasesSource || (quint64(destinationStatus.st_dev) == identity->device &&
+                                  quint64(destinationStatus.st_ino) == identity->inode);
+#endif
+        if (aliasesSource)
+            return userMessage(
+                QT_TRANSLATE_NOOP("ImageSaveOperations",
+                                  "Choose a copy destination different from the original image."));
+        QFile current(sourcePath);
+        if (!current.open(QIODevice::ReadOnly))
+            return userMessage(QT_TRANSLATE_NOOP("ImageSaveOperations",
+                                                 "The source changed during export. Try again."));
+        const auto currentIdentity = externalFileIdentity(current);
+        const auto openIdentity = externalFileIdentity(source);
+        if (!currentIdentity || !openIdentity || *currentIdentity != *identity ||
+            *openIdentity != *identity)
+            return userMessage(QT_TRANSLATE_NOOP("ImageSaveOperations",
+                                                 "The source changed during export. Try again."));
+        return {};
+    };
+    const QString sourceError = validateSource();
+    if (!sourceError.isEmpty()) {
+        return {{}, sourceError};
     }
 
     QImage image(reinterpret_cast<const uchar*>(frame.rgba8888.constData()), frame.size.width(),
@@ -326,7 +416,8 @@ ImageSaveResult writeFrameImage(const MotionPhotoFrameRaster& frame, QString des
         }
     }
 
-    return writeExportImage(std::move(image), destination, options, maximumMegapixels);
+    return writeExportImage(std::move(image), destination, options, maximumMegapixels, cancelled,
+                            validateSource);
 }
 
 SizeEstimateResult measureEditedImageSize(const QString& sourcePath,

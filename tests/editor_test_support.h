@@ -3,15 +3,19 @@
 #include "export/image_export_contract.h"
 #include "export/image_save_operations.h"
 #include "imaging/image_edit_pipeline.h"
+#include "media/motion/motion_photo_frame.h"
 #include <QAccessible>
 #include <QClipboard>
 #include <QColorSpace>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QImageReader>
+#include <QMutex>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QSaveFile>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -20,6 +24,25 @@
 class EditorTestSupport final : public QObject {
     Q_OBJECT
   public:
+    // The production policy's processing gate. Holding it on the test thread
+    // keeps a started save waiting, as the native save tests do.
+    void setProcessingGate(QMutex* gate) { gate_ = gate; }
+    Q_INVOKABLE bool holdProcessing()
+    {
+        if (!gate_ || held_) {
+            return false;
+        }
+        gate_->lock();
+        held_ = true;
+        return true;
+    }
+    Q_INVOKABLE void releaseProcessing()
+    {
+        if (held_) {
+            gate_->unlock();
+        }
+        held_ = false;
+    }
     Q_INVOKABLE QUrl destination(const QString& name) const
     {
         return QUrl::fromLocalFile(directory_.filePath(name));
@@ -39,6 +62,7 @@ class EditorTestSupport final : public QObject {
         pixels.setDotsPerMeterX(11811);
         pixels.setDotsPerMeterY(11811);
         const auto url = destination(name);
+        QDir().mkpath(QFileInfo(url.toLocalFile()).absolutePath());
         return pixels.save(url.toLocalFile()) ? url : QUrl();
     }
     Q_INVOKABLE QVariantMap inspect(const QUrl& url) const
@@ -108,6 +132,75 @@ class EditorTestSupport final : public QObject {
         }
         return QDir().mkpath(folder) && window->grabWindow().save(folder + '/' + name + ".png");
     }
+    Q_INVOKABLE QObject* visibleFilePicker(QQuickWindow* window) const
+    {
+        for (QObject* object : window->findChildren<QObject*>()) {
+            if (object->inherits("QQuickFileDialogImpl") && object->property("visible").toBool()) {
+                return object;
+            }
+        }
+        return nullptr;
+    }
+    Q_INVOKABLE QObject* visibleMessagePicker(QQuickWindow* window) const
+    {
+        for (QObject* object : window->findChildren<QObject*>()) {
+            if (object->inherits("QQuickMessageDialogImpl") &&
+                object->property("visible").toBool()) {
+                return object;
+            }
+        }
+        return nullptr;
+    }
+    Q_INVOKABLE QQuickItem* filePickerButtonBox(QObject* picker) const
+    {
+        for (QQuickItem* item : picker->findChildren<QQuickItem*>()) {
+            if (item->inherits("QQuickDialogButtonBox") && item->isVisible()) {
+                return item;
+            }
+        }
+        return nullptr;
+    }
+    Q_INVOKABLE bool writeDialogOutput(const QUrl& source, const QUrl& destinationUrl) const
+    {
+        const QString path = destinationUrl.toLocalFile();
+        if (!QDir::cleanPath(path).startsWith(directory_.path() + '/')) {
+            return false;
+        }
+        QFile input(source.toLocalFile());
+        QSaveFile output(path);
+        if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly)) {
+            return false;
+        }
+        const QByteArray bytes = input.readAll();
+        return input.error() == QFile::NoError && output.write(bytes) == bytes.size() &&
+               output.commit();
+    }
+    Q_INVOKABLE bool writeDialogFrame(const QUrl& source, const QUrl& destinationUrl) const
+    {
+        const QString path = destinationUrl.toLocalFile();
+        if (!QDir::cleanPath(path).startsWith(directory_.path() + '/')) {
+            return false;
+        }
+        const QImage image = QImage(source.toLocalFile()).convertToFormat(QImage::Format_RGBA8888);
+        if (image.isNull()) {
+            return false;
+        }
+        Licasa::MotionPhotoFrameRaster frame;
+        frame.size = image.size();
+        frame.bytesPerLine = image.bytesPerLine();
+        frame.rgba8888 =
+            QByteArray(reinterpret_cast<const char*>(image.constBits()), image.sizeInBytes());
+        frame.iccProfile = image.colorSpace().iccProfile();
+        const auto result =
+            Licasa::ImageSaveOperations::writeFrameImage(frame, source.toLocalFile(), path, {}, 25);
+        return result.errorMessage.isEmpty() && result.destinationUrl == destinationUrl;
+    }
+    Q_INVOKABLE bool samePixels(const QUrl& first, const QUrl& second) const
+    {
+        const QImage a(first.toLocalFile()), b(second.toLocalFile());
+        return !a.isNull() && a.convertToFormat(QImage::Format_RGBA8888) ==
+                                  b.convertToFormat(QImage::Format_RGBA8888);
+    }
     Q_INVOKABLE void key(QQuickWindow* window, int code, int modifiers = 0) const
     {
         QTest::keyClick(window, Qt::Key(code), Qt::KeyboardModifiers(modifiers));
@@ -127,6 +220,10 @@ class EditorTestSupport final : public QObject {
         accessible->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
         return true;
     }
+    Q_INVOKABLE bool activateDialogButton(QObject* object) const
+    {
+        return press(object) || QMetaObject::invokeMethod(object, "clicked");
+    }
     Q_INVOKABLE QVariantMap accessible(QObject* object) const
     {
         auto* item = QAccessible::queryAccessibleInterface(object);
@@ -144,4 +241,6 @@ class EditorTestSupport final : public QObject {
 
   private:
     QTemporaryDir directory_;
+    QMutex* gate_ = nullptr;
+    bool held_ = false;
 };

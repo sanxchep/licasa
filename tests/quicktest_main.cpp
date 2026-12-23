@@ -4,18 +4,23 @@
 #include "export/image_save_service.h"
 #include "imaging/async_image_provider.h"
 #include "imaging/codec_plugins.h"
+#include "imaging/format_support.h"
 #include "imaging/image_animation.h"
 #include "imaging/image_resource_policy.h"
 #include <QAnimationDriver>
 #include <QColor>
 #include <QCoreApplication>
+#include <QDragEnterEvent>
 #include <QEvent>
+#include <QMimeData>
 #include <QMutexLocker>
 #include <QPointer>
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QQuickImageResponse>
+#include <QQuickItem>
 #include <QQuickTextureFactory>
+#include <QQuickWindow>
 #include <QTemporaryDir>
 #include <QUrlQuery>
 #include <QtQuickTest/quicktest.h>
@@ -208,6 +213,28 @@ class ControlledPreviewProvider final : public QQuickAsyncImageProvider {
     std::shared_ptr<PreviewRequestState> state_;
 };
 
+class TestDrop final : public QObject {
+    Q_OBJECT
+  public:
+    Q_INVOKABLE bool send(QQuickItem* target, const QList<QUrl>& urls)
+    {
+        auto* window = target->window();
+        const QPoint pos =
+            target->mapToScene({target->width() / 2, target->height() / 2}).toPoint();
+        QMimeData mime;
+        if (urls.isEmpty()) {
+            mime.setText(QStringLiteral("no URLs"));
+        } else {
+            mime.setUrls(urls);
+        }
+        QDragEnterEvent enter(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(window, &enter);
+        QDropEvent drop(pos, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(window, &drop);
+        return drop.isAccepted();
+    }
+};
+
 class LicasaQuickSetup final : public QObject {
     Q_OBJECT
   public:
@@ -224,6 +251,9 @@ class LicasaQuickSetup final : public QObject {
         Licasa::initializeImagePlugins();
         preferences_ = std::make_unique<Licasa::ViewerPreferences>();
         policy_ = std::make_unique<Licasa::ImageResourcePolicy>(*preferences_);
+        editorSupport_.setProcessingGate(&policy_->processingMutex());
+        formatSupport_ = std::make_unique<Licasa::FormatSupport>();
+        engine->rootContext()->setContextProperty("testFormatSupport", formatSupport_.get());
         auto* provider = new Licasa::AsyncImageProvider(*policy_);
         animations_ = std::make_unique<Licasa::ImageAnimationService>(*policy_, *provider);
         engine->addImageProvider("testStill", provider);
@@ -237,6 +267,7 @@ class LicasaQuickSetup final : public QObject {
         engine->rootContext()->setContextProperty("testEditor", &editorSupport_);
         engine->rootContext()->setContextProperty("testImageSaveService", saveService_.get());
         engine->rootContext()->setContextProperty("testAnimationClock", &animationClock_);
+        engine->rootContext()->setContextProperty("testDrop", &drop_);
     }
 
   private:
@@ -244,10 +275,12 @@ class LicasaQuickSetup final : public QObject {
     std::unique_ptr<Licasa::LanguageManager> languageManager_;
     std::unique_ptr<Licasa::ViewerPreferences> preferences_;
     std::unique_ptr<Licasa::ImageResourcePolicy> policy_;
+    std::unique_ptr<Licasa::FormatSupport> formatSupport_;
     std::unique_ptr<Licasa::ImageAnimationService> animations_;
     PreviewRequestController previewRequests_;
     EditorTestSupport editorSupport_;
     TestAnimationClock animationClock_;
+    TestDrop drop_;
     std::unique_ptr<Licasa::ImageSaveService> saveService_;
 };
 

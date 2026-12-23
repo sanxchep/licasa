@@ -110,11 +110,9 @@ QImage readFastXpm(const QString& path, quint64 maximumPixels, quint64 maximumBy
         file.size() > 512LL * 1024 * 1024) {
         return {};
     }
-    const uchar* mapped = file.map(0, file.size());
-    if (!mapped) {
-        return {};
-    }
-    Records records(reinterpret_cast<const char*>(mapped), file.size());
+    // Read, not mapped: a program rewriting the file in place would end a mapping with SIGBUS.
+    const QByteArray text = file.read(file.size());
+    Records records(text.constData(), text.size());
     if (!records.begin()) {
         return {};
     }

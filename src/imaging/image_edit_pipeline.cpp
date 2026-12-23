@@ -907,7 +907,14 @@ bool applyImageEdits(QImage& image, const ImageEditParameters& parameters,
     }
 
     if (flipHorizontal || flipVertical) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+        Qt::Orientations axes;
+        axes.setFlag(Qt::Horizontal, flipHorizontal);
+        axes.setFlag(Qt::Vertical, flipVertical);
+        image = std::move(image).flipped(axes);
+#else
         image = std::move(image).mirrored(flipHorizontal, flipVertical);
+#endif
         if (image.isNull()) {
             return false;
         }

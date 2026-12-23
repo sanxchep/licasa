@@ -234,7 +234,9 @@ Item {
             windowedWheelSensitivity: 1.0009
             maxWheelDeltaPerEvent: 120
             interactionBlocked: false
-            canOpen: function() { return true }
+            function acceptsDroppedUrl(url: url): bool {
+                return testFormatSupport.canOpen(url)
+            }
         }
     }
 
@@ -282,8 +284,30 @@ Item {
             windowedWheelSensitivity: 1.0009
             maxWheelDeltaPerEvent: 120
             interactionBlocked: false
-            canOpen: function() { return true }
         }
+    }
+
+    function test_imageViewportFileDrop_data() {
+        return [
+            { tag: "supported first URL", files: ["licasa.png", "unsupported.txt"], accepted: true },
+            { tag: "unsupported first URL", files: ["unsupported.txt", "licasa.png"], accepted: false },
+            { tag: "plain text", files: [], accepted: false }
+        ]
+    }
+
+    function test_imageViewportFileDrop(data) {
+        const viewport = createTemporaryObject(imageViewportComponent, visualRoot)
+        verify(viewport)
+        const spy = createTemporaryObject(signalSpyComponent, viewport, {
+            target: viewport, signalName: "openUrlRequested"
+        })
+        verify(spy.valid)
+
+        const urls = data.files.map(name => Qt.resolvedUrl("../assets/" + name))
+        compare(testDrop.send(viewport, urls), data.accepted)
+        compare(spy.count, data.accepted ? 1 : 0)
+        if (data.accepted)
+            compare(spy.signalArguments[0][0].toString(), urls[0].toString())
     }
 
     Component {
@@ -1986,6 +2010,30 @@ Item {
         compare(center.toastVisible, false)
         wait(350)
         compare(center.toastVisible, false)
+    }
+
+    function test_notificationWithCancelStaysUntilTheWorkEnds() {
+        const center = createControl(notificationCenterComponent)
+        const requested = []
+        center.cancelRequested.connect(function(key) { requested.push(key) })
+        center.begin("save", "Saving image", "large.dng", 0, true)
+        const chip = findChild(center, "notificationCancel")
+        verify(chip)
+        compare(chip.visible, true)
+        wait(2300)
+        compare(center.toastVisible, true)
+        mouseClick(chip)
+        compare(requested.length, 1)
+        compare(requested[0], "save")
+        center.markCancelling("save")
+        compare(center.toastTitle, "Cancelling…")
+        compare(chip.visible, false)
+        center.update("save", "Saving image", "Still writing")
+        compare(center.toastTitle, "Cancelling…")
+        center.finish("save", "info", "Save cancelled", "No file was changed.")
+        compare(center.toastCategory, "info")
+        compare(center.anyLoading, false)
+        tryCompare(center, "toastVisible", false, 3000)
     }
 
     function test_notificationHistoryIsBounded() {

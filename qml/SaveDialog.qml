@@ -16,12 +16,27 @@ FileDialog {
     required property var formatSupport
     required property url suggestedFile
     property string fileFormat: ""
+    readonly property string suffixHint: FileUrls.parts(suggestedFile).suffix || "png"
+    property url pendingDestination: ""
+    property var retrySelection: null
+    readonly property bool confirmationPending: String(pendingDestination).length > 0
+    property MessageDialog confirmation: DestinationConfirmation {
+        parentWindow: dialog.parentWindow
+        destination: dialog.pendingDestination
+        onAccepted: {
+            const destination = dialog.pendingDestination
+            dialog.pendingDestination = ""
+            dialog.fileChosen(destination)
+        }
+        onRejected: dialog.pendingDestination = ""
+    }
 
     signal fileChosen(url fileUrl)
     signal openFailed(string message)
+    signal destinationRejected(string message)
 
     function openSafely() {
-        return DialogRuntime.open(dialog)
+        return DialogRuntime.openDestination(dialog)
     }
 
     function selectSuggestedFormat() {
@@ -41,7 +56,7 @@ FileDialog {
             return String(filter).indexOf("*." + FileUrls.parts(suggestedFile).suffix) >= 0
                 && String(filter) !== formatSupport.allWritableNameFilter
         }) : formatSupport.saveNameFilters
-    defaultSuffix: FileUrls.parts(suggestedFile).suffix || "png"
+    defaultSuffix: ""
 
     Component.onCompleted: {
         selectedFile = suggestedFile
@@ -51,5 +66,6 @@ FileDialog {
         selectedFile = suggestedFile
         selectSuggestedFormat()
     }
-    onAccepted: fileChosen(selectedFile)
+    onAccepted: DialogRuntime.acceptExplicitDestination(dialog)
+    onRejected: retrySelection = null
 }

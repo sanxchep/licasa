@@ -2,6 +2,7 @@
 #include "../src/imaging/parallel_smooth_scale.h"
 #include "../src/imaging/planar_rgb_pack.h"
 #include <algorithm>
+#include <atomic>
 #include <limits>
 
 #include <QDir>
@@ -15,7 +16,6 @@
 #include <QColorSpace>
 #include <QDebug>
 #include <QTemporaryDir>
-#include <atomic>
 #include <memory>
 #include <openjpeg.h>
 #include <utility>
@@ -27,6 +27,17 @@ QString fixture(const char* name)
 {
     return QStringLiteral(LICASA_SOURCE_DIR "/tests/test-assets/modern/format-readers/") +
            QString::fromLatin1(name);
+}
+
+QByteArray fixtureBytes(const char* name)
+{
+    QFile file(fixture(name));
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+QString readerCause(const QImageReader& reader)
+{
+    return reader.device()->property(Licasa::ImageDecodeContract::errorProperty).toString();
 }
 
 #ifdef LICASA_TEST_JP2
@@ -514,7 +525,91 @@ class ExtraImageReadersTest final : public QObject {
         reader.device()->setProperty(Licasa::ImageDecodeContract::scaledDecodePixelBudgetProperty,
                                      QVariant::fromValue(quint64(1)));
         QVERIFY(reader.read().isNull());
+        QCOMPARE(
+            readerCause(reader),
+            QStringLiteral("JPEG 2000 cannot decode this image within the selected image limit."));
 #endif
+    }
+
+    // The application shows a reader's own explanation in place of Qt's generic one: each
+    // refused or damaged file leaves a short cause on its device.
+    void failedReadsExplainThemselves_data()
+    {
+        QTest::addColumn<QByteArray>("bytes");
+        QTest::addColumn<quint64>("budget");
+        QTest::addColumn<QString>("cause");
+        const quint64 enough = 25'000'000;
+#ifdef LICASA_TEST_QOI
+        const QByteArray qoi = fixtureBytes("qoi-check.qoi");
+        QTest::newRow("qoi-over-limit")
+            << qoi << quint64(4) << "QOI cannot decode this image within the selected image limit.";
+        QTest::newRow("qoi-truncated")
+            << qoi.chopped(10) << enough << "The QOI image data is truncated or damaged.";
+#endif
+#ifdef LICASA_TEST_JP2
+        const QByteArray jp2 = fixtureBytes("jp2-check.jp2");
+        QTest::newRow("jp2-over-limit")
+            << jp2 << quint64(4)
+            << "JPEG 2000 cannot decode this image within the selected image limit.";
+        QTest::newRow("jp2-truncated")
+            << jp2.chopped(100) << enough << "The JPEG 2000 file is damaged or not supported.";
+        // More wavelet levels than the format allows: OpenJPEG's own reason follows.
+        QByteArray levels = jp2;
+        const qsizetype cod = levels.indexOf(QByteArray::fromHex("ff52"),
+                                             levels.indexOf(QByteArray::fromHex("ff4fff51")));
+        if (cod >= 0 && cod + 9 < levels.size()) {
+            levels[cod + 9] = char(0xff);
+        }
+        QTest::newRow("jp2-damaged-header") << levels << enough << "JPEG 2000 decoding failed: ";
+#endif
+    }
+
+    void failedReadsExplainThemselves()
+    {
+        QFETCH(QByteArray, bytes);
+        QFETCH(quint64, budget);
+        QFETCH(QString, cause);
+        QTemporaryFile file;
+        QVERIFY(file.open());
+        QCOMPARE(file.write(bytes), qint64(bytes.size()));
+        QVERIFY(file.flush());
+        QImageReader reader(file.fileName());
+        Licasa::ImageDecodeContract::configure(reader, budget);
+        QVERIFY(reader.read().isNull());
+        const QString actual = readerCause(reader);
+        QVERIFY2(actual.startsWith(cause), qPrintable(actual));
+        // A library's reason follows the colon; it never runs on.
+        QVERIFY2(!cause.endsWith(u' ') || actual.size() > cause.size(), qPrintable(actual));
+        QVERIFY2(actual.size() < 300, qPrintable(actual));
+    }
+
+    void successAndCancellationLeaveNoCause_data()
+    {
+        QTest::addColumn<QByteArray>("name");
+#ifdef LICASA_TEST_QOI
+        QTest::newRow("qoi") << QByteArray("qoi-check.qoi");
+#endif
+#ifdef LICASA_TEST_JP2
+        QTest::newRow("jp2") << QByteArray("jp2-check.jp2");
+#endif
+    }
+
+    void successAndCancellationLeaveNoCause()
+    {
+        QFETCH(QByteArray, name);
+        std::atomic_bool cancelled{false};
+        QImageReader reader(fixture(name.constData()));
+        Licasa::ImageDecodeContract::configure(reader, 25'000'000, &cancelled);
+        reader.device()->setProperty(Licasa::ImageDecodeContract::errorProperty,
+                                     QStringLiteral("An earlier failure."));
+        QVERIFY(!reader.read().isNull());
+        QCOMPARE(readerCause(reader), QString());
+
+        cancelled = true;
+        QImageReader stopped(fixture(name.constData()));
+        Licasa::ImageDecodeContract::configure(stopped, 25'000'000, &cancelled);
+        QVERIFY(stopped.read().isNull());
+        QCOMPARE(readerCause(stopped), QString());
     }
 
     void registrationAndExactPixels()

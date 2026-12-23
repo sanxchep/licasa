@@ -247,6 +247,8 @@ void ImageAnimation::reset()
     busy_ = false;
     frameSource_ = QUrl();
     currentFrame_ = -1;
+    targetFrame_ = -1;
+    restartLoops_ = false;
     frameCount_ = 0;
     {
         QMutexLocker lock(&service_.frames_->mutex);
@@ -336,10 +338,25 @@ void ImageAnimation::start(int frame)
 
 void ImageAnimation::seekFrame(int number)
 {
-    if (number < 0 || number > 100000 || (frameCount_ > 0 && number >= frameCount_)) {
+    if (!active_ || number < 0 || number > 100000 || (frameCount_ > 0 && number >= frameCount_) ||
+        (work_ && number == targetFrame_) || (number == currentFrame_ && targetFrame_ < 0)) {
         return;
     }
-    reset();
+    // A seek starts the animation's loop count over, as opening it does.
+    restartLoops_ = true;
+    if (work_ && targetFrame_ < 0 && currentFrame_ >= 0 && number == currentFrame_ + 1) {
+        // The decoder already stands there, or is reading that frame now.
+        targetFrame_ = number;
+        if (!busy_) {
+            timer_.stop();
+            requestFrame();
+        }
+        return;
+    }
+    timer_.stop();
+    retireWork();
+    busy_ = false;
+    targetFrame_ = number;
     start(number);
 }
 
@@ -372,6 +389,8 @@ void ImageAnimation::requestFrame()
 
 void ImageAnimation::retireWork()
 {
+    // A frame that was asked for will not come from retired work.
+    targetFrame_ = -1;
     if (!work_) {
         return;
     }
@@ -428,11 +447,14 @@ void ImageAnimation::finishSequence(int frameCount)
 
 void ImageAnimation::publishFrame(AnimationFrameResult result)
 {
-    if (currentFrame_ < 0) {
+    if (currentFrame_ < 0 || restartLoops_) {
         repeatsLeft_ = result.repeats;
+        restartLoops_ = false;
     }
     currentFrame_ = result.number;
-    frameCount_ = result.count;
+    targetFrame_ = -1;
+    // Some formats report the count only at the end; keep what is known.
+    frameCount_ = result.count > 0 ? result.count : frameCount_;
     delayMs_ = result.delay;
     ++revision_;
     {

@@ -15,6 +15,9 @@
 
 namespace Licasa {
 namespace {
+// Read, not mapped: a program rewriting the file in place would end a mapping with SIGBUS.
+QByteArray readWhole(QFile& file) { return file.seek(0) ? file.read(file.size()) : QByteArray(); }
+
 bool staticWebpEnvelope(QFile& file, bool* lossless = nullptr)
 {
     if (file.size() < 20 || file.size() > 512LL * 1024 * 1024 || !file.seek(0)) {
@@ -131,13 +134,11 @@ QImage readFastWebpPreview(const QString& path, const QSize& target, quint64 max
     if (!staticWebpEnvelope(file)) {
         return {};
     }
-    const uchar* const bytes = file.map(0, file.size());
-    if (!bytes) {
-        return {};
-    }
+    const QByteArray data = readWhole(file);
+    const auto* const bytes = reinterpret_cast<const uint8_t*>(data.constData());
     WebPDecoderConfig config;
     if (!WebPInitDecoderConfig(&config) ||
-        WebPGetFeatures(bytes, size_t(file.size()), &config.input) != VP8_STATUS_OK ||
+        WebPGetFeatures(bytes, size_t(data.size()), &config.input) != VP8_STATUS_OK ||
         config.input.has_animation || config.input.width <= 0 || config.input.height <= 0 ||
         quint64(config.input.width) * config.input.height > maximumPixels ||
         target.width() > config.input.width || target.height() > config.input.height) {
@@ -168,9 +169,9 @@ QImage readFastWebpPreview(const QString& path, const QSize& target, quint64 max
     config.output.u.RGBA.size = size_t(image.sizeInBytes());
     VP8StatusCode status = VP8_STATUS_SUSPENDED;
     if (retainBase) {
-        status = decodeInSlices(bytes, quint64(file.size()), config, cancelled);
+        status = decodeInSlices(bytes, quint64(data.size()), config, cancelled);
     } else {
-        status = WebPDecode(bytes, size_t(file.size()), &config);
+        status = WebPDecode(bytes, size_t(data.size()), &config);
     }
     WebPFreeDecBuffer(&config.output);
     if (status != VP8_STATUS_OK || stopped(cancelled)) {
@@ -197,10 +198,11 @@ QImage readFastWebpFull(const QString& path, quint64 maximumPixels,
         !staticWebpEnvelope(file)) {
         return {};
     }
-    const uchar* const bytes = file.map(0, file.size());
+    const QByteArray data = readWhole(file);
+    const auto* const bytes = reinterpret_cast<const uint8_t*>(data.constData());
     WebPDecoderConfig config;
-    if (!bytes || !WebPInitDecoderConfig(&config) ||
-        WebPGetFeatures(bytes, size_t(file.size()), &config.input) != VP8_STATUS_OK ||
+    if (!WebPInitDecoderConfig(&config) ||
+        WebPGetFeatures(bytes, size_t(data.size()), &config.input) != VP8_STATUS_OK ||
         config.input.has_animation || config.input.has_alpha || config.input.width <= 0 ||
         config.input.height <= 0 ||
         quint64(config.input.width) * config.input.height > maximumPixels) {
@@ -218,7 +220,7 @@ QImage readFastWebpFull(const QString& path, quint64 maximumPixels,
     config.output.u.RGBA.rgba = image.bits();
     config.output.u.RGBA.stride = int(image.bytesPerLine());
     config.output.u.RGBA.size = size_t(image.sizeInBytes());
-    const VP8StatusCode status = decodeInSlices(bytes, quint64(file.size()), config, cancelled);
+    const VP8StatusCode status = decodeInSlices(bytes, quint64(data.size()), config, cancelled);
     WebPFreeDecBuffer(&config.output);
     return status == VP8_STATUS_OK && !stopped(cancelled) ? image : QImage();
 }

@@ -18,7 +18,9 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME licasa_translation_catalog
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_translations.py
         --lupdate $<TARGET_FILE:Qt6::lupdate>)
-set_tests_properties(licasa_translation_catalog PROPERTIES TIMEOUT 75 LABELS "core;localization;packaging")
+# 77: this lupdate cannot read QML (KDE SDK 6.11), so the QML strings could not be compared.
+set_tests_properties(licasa_translation_catalog PROPERTIES TIMEOUT 75 SKIP_RETURN_CODE 77
+        LABELS "core;localization;packaging")
 
 add_executable(licasa_language_tests tests/tst_language_manager.cpp)
 target_compile_definitions(licasa_language_tests PRIVATE LICASA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -84,12 +86,24 @@ set_tests_properties(licasa_lifecycle_platform_tests PROPERTIES TIMEOUT 15 LABEL
 
 add_executable(licasa_application_lifecycle_tests tests/tst_application_lifecycle.cpp)
 target_include_directories(licasa_application_lifecycle_tests PRIVATE src)
-target_link_libraries(licasa_application_lifecycle_tests PRIVATE Qt6::Core Qt6::Test)
+target_link_libraries(licasa_application_lifecycle_tests PRIVATE Qt6::Core Qt6::Test
+        licasa_lifecycle_platform)
 licasa_enable_warnings(licasa_application_lifecycle_tests)
 list(APPEND LICASA_TEST_TARGETS licasa_application_lifecycle_tests)
 list(APPEND LICASA_CORE_TEST_TARGETS licasa_application_lifecycle_tests)
 add_test(NAME licasa_application_lifecycle_tests COMMAND licasa_application_lifecycle_tests)
 set_tests_properties(licasa_application_lifecycle_tests PROPERTIES TIMEOUT 15 LABELS "core;lifecycle;fast")
+
+# The built viewer in private offscreen processes: preparation and its expiry, stop, termination
+# signals, Quit and emulated Snap updates. The full campaign, with more seeds, is in TESTING.md.
+if(UNIX AND NOT APPLE)
+    add_test(NAME licasa_lifecycle_process_tests
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_unprivileged.py"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/verify_update_lifecycle.py"
+                    --binary $<TARGET_FILE:licasa> --seeds 1729 --operations 20)
+    set_tests_properties(licasa_lifecycle_process_tests PROPERTIES
+            TIMEOUT 180 LABELS "core;lifecycle")
+endif()
 add_test(NAME licasa_lifecycle_protocol_tests
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lifecycle_protocol.py")
 set_tests_properties(licasa_lifecycle_protocol_tests PROPERTIES TIMEOUT 30 LABELS "lifecycle;fast")
@@ -272,6 +286,7 @@ set_tests_properties(licasa_photo_asset_probe_tests PROPERTIES
 add_executable(licasa_atomic_file_copy_tests
         tests/tst_atomic_file_copy.cpp
         src/io/atomic_file_copy.cpp
+        src/io/checked_save_file.cpp
         src/io/byte_range_device.cpp)
 target_include_directories(licasa_atomic_file_copy_tests PRIVATE src)
 target_link_libraries(licasa_atomic_file_copy_tests PRIVATE Qt6::Core Qt6::Test)
@@ -286,6 +301,7 @@ add_executable(licasa_motion_photo_export_tests
         tests/tst_motion_photo_export.cpp
         src/export/motion_photo_export.cpp
         src/io/atomic_file_copy.cpp
+        src/io/checked_save_file.cpp
         src/media/photo_asset_probe.cpp
         src/media/live_photo_pairing.cpp
         src/media/android_motion_photo.cpp
@@ -310,6 +326,7 @@ add_executable(licasa_animation_export_tests
         tests/tst_animation_export.cpp
         src/export/animation_export.cpp
         src/io/atomic_file_copy.cpp
+        src/io/checked_save_file.cpp
         src/io/byte_range_device.cpp
         src/imaging/codec_plugins.cpp)
 target_include_directories(licasa_animation_export_tests PRIVATE src)
@@ -388,6 +405,22 @@ if(LICASA_ENABLE_RAW)
     set_tests_properties(licasa_raw_tests PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE LABELS "codec;raw;fast")
     set_tests_properties(licasa_raw_hostile_environment PROPERTIES
             TIMEOUT 120 LABELS "codec;raw;security")
+
+    add_executable(licasa_decode_isolation_tests
+            tests/tst_decode_isolation.cpp
+            src/imaging/codec_plugins.cpp
+            src/isolation/worker_sandbox.cpp
+            )
+    target_link_libraries(licasa_decode_isolation_tests PRIVATE licasa_image_services Qt6::Test)
+    target_include_directories(licasa_decode_isolation_tests PRIVATE src)
+    target_compile_definitions(licasa_decode_isolation_tests PRIVATE
+            LICASA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    licasa_enable_warnings(licasa_decode_isolation_tests)
+    add_dependencies(licasa_decode_isolation_tests licasa_raw licasa_raw_plugin licasa_decode_worker)
+    list(APPEND LICASA_TEST_TARGETS licasa_decode_isolation_tests)
+    add_test(NAME licasa_decode_isolation_tests COMMAND licasa_decode_isolation_tests)
+    set_tests_properties(licasa_decode_isolation_tests PROPERTIES
+            TIMEOUT 120 LABELS "codec;raw;security;fast")
 endif()
 
 if(LICASA_ENABLE_AVIF)
@@ -529,7 +562,8 @@ set_tests_properties(licasa_accessibility_controls PROPERTIES
 # FileDialog failures live in native Qt code, beyond Loader.Error. Exercise
 # the shipped QML wrappers in a clean engine and a deliberately incomplete
 # import tree in separate processes before qualification can pass.
-add_executable(licasa_file_dialog_tests tests/tst_file_dialog_runtime.cpp)
+add_executable(licasa_file_dialog_tests
+        tests/tst_file_dialog_runtime.cpp src/app/destination_picker.cpp)
 target_link_libraries(licasa_file_dialog_tests PRIVATE Qt6::Quick Qt6::Qml Qt6::Test)
 get_target_property(LICASA_TEST_QMAKE Qt6::qmake IMPORTED_LOCATION)
 execute_process(COMMAND "${LICASA_TEST_QMAKE}" -query QT_INSTALL_QML
@@ -552,6 +586,7 @@ set_property(TEST licasa_file_dialog_missing_module APPEND PROPERTY ENVIRONMENT
 add_executable(licasa_qml_tests
         tests/quicktest_main.cpp
         tests/editor_test_support.h
+        src/app/destination_picker.cpp
         src/imaging/codec_plugins.cpp
         src/imaging/image_animation.cpp
         )
@@ -560,7 +595,9 @@ target_include_directories(licasa_qml_tests PRIVATE src)
 qt_add_resources(licasa_qml_tests "editor_dialog_fixtures"
         PREFIX "/Licasa/qml"
         BASE "${CMAKE_CURRENT_SOURCE_DIR}/qml"
-        FILES qml/SaveDialog.qml qml/FileUrls.js qml/DialogRuntime.js
+        FILES qml/SaveDialog.qml qml/FrameSaveDialog.qml qml/MotionExportDialog.qml
+        qml/AnimationExportDialog.qml qml/FileUrls.js qml/DialogRuntime.js
+        qml/DestinationConfirmation.qml
         qml/ShortcutsDialog.qml qml/ShortcutCatalog.js
         qml/components/RoundIconButton.qml qml/components/InteractiveScrollBar.qml)
 qt_add_resources(licasa_qml_tests "shortcut_visual_fixtures"
@@ -598,6 +635,50 @@ set_tests_properties(licasa_qml_tests PROPERTIES
         ENVIRONMENT "QT_QUICK_BACKEND=software"
         LABELS "core;qml;fast"
 )
+
+qt_add_executable(licasa_window_manager_tests
+        tests/tst_window_manager.cpp ${LICASA_APPLICATION_SOURCES})
+target_include_directories(licasa_window_manager_tests PRIVATE src)
+target_link_libraries(licasa_window_manager_tests PRIVATE licasa_image_services
+        Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickDialogs2 Qt6::Test)
+file(GLOB licasa_manager_qml RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qml/*.qml" "${CMAKE_CURRENT_SOURCE_DIR}/qml/*.js"
+        "${CMAKE_CURRENT_SOURCE_DIR}/qml/components/*.qml")
+foreach(qml_file IN LISTS licasa_manager_qml)
+    set_source_files_properties("${qml_file}" PROPERTIES QT_RESOURCE_ALIAS "${qml_file}")
+endforeach()
+licasa_add_qml(licasa_window_manager_tests)
+licasa_enable_warnings(licasa_window_manager_tests)
+if(LICASA_ENABLE_MOTION_PLAYBACK)
+    licasa_enable_motion_backend_loader(licasa_window_manager_tests)
+endif()
+list(APPEND LICASA_TEST_TARGETS licasa_window_manager_tests)
+list(APPEND LICASA_CORE_TEST_TARGETS licasa_window_manager_tests)
+add_test(NAME licasa_window_manager_tests COMMAND licasa_window_manager_tests -platform offscreen)
+set_tests_properties(licasa_window_manager_tests PROPERTIES
+        ENVIRONMENT "QT_QUICK_BACKEND=software" TIMEOUT 90 LABELS "core;qml;fast")
+
+# Deterministic multiprocess regression for F-000018 forwarding ambiguity.
+# Calls the real forwardLaunchToExistingInstance() against a real peer
+# process speaking the lifecycle protocol; see tests/tst_forwarding_lost_ack.cpp.
+# Production exercises the BeforeGui phase (LICASA_FORWARDING_BEFORE_GUI);
+# staging exercises the Gui phase.
+qt_add_executable(licasa_forwarding_lost_ack_tests
+        tests/tst_forwarding_lost_ack.cpp ${LICASA_APPLICATION_SOURCES})
+target_include_directories(licasa_forwarding_lost_ack_tests PRIVATE src)
+target_link_libraries(licasa_forwarding_lost_ack_tests PRIVATE licasa_image_services
+        Qt6::Core Qt6::Gui Qt6::Network Qt6::Test)
+target_compile_definitions(licasa_forwarding_lost_ack_tests PRIVATE
+        LICASA_FORWARDING_BEFORE_GUI=1)
+licasa_enable_warnings(licasa_forwarding_lost_ack_tests)
+list(APPEND LICASA_TEST_TARGETS licasa_forwarding_lost_ack_tests)
+list(APPEND LICASA_CORE_TEST_TARGETS licasa_forwarding_lost_ack_tests)
+add_test(NAME licasa_forwarding_lost_ack_tests
+        COMMAND licasa_forwarding_lost_ack_tests -platform offscreen)
+set_tests_properties(licasa_forwarding_lost_ack_tests PROPERTIES
+        ENVIRONMENT "QT_QUICK_BACKEND=software" TIMEOUT 90
+        LABELS "core;lifecycle;fast")
+
 add_executable(licasa_async_image_provider_tests tests/tst_async_image_provider.cpp)
 target_link_libraries(licasa_async_image_provider_tests PRIVATE licasa_image_services Qt6::Test)
 if(LICASA_HAVE_FAST_SVGZ_INPUT)
@@ -621,8 +702,10 @@ list(APPEND LICASA_TEST_TARGETS licasa_async_image_provider_tests)
 list(APPEND LICASA_CORE_TEST_TARGETS licasa_async_image_provider_tests)
 add_test(NAME licasa_async_image_provider_tests
         COMMAND licasa_async_image_provider_tests -platform offscreen)
+# This suite combines large image fixtures and asynchronous lifecycle checks;
+# leave room for their cumulative runtime while retaining their own deadlines.
 set_tests_properties(licasa_async_image_provider_tests PROPERTIES
-        TIMEOUT 15 RUN_SERIAL TRUE LABELS "core;async;lifecycle;fast")
+        TIMEOUT 60 RUN_SERIAL TRUE LABELS "core;async;lifecycle;fast")
 # Prepared Next previews of QOI files need the project's QOI reader.
 if(LICASA_ENABLE_QOI)
     add_dependencies(licasa_async_image_provider_tests licasa_qoi_plugin)
@@ -949,6 +1032,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_hardening.py
             $<TARGET_FILE:licasa>)
     set_tests_properties(licasa_release_hardening PROPERTIES LABELS "security;packaging")
+    if(TARGET licasa_decode_worker)
+        add_test(NAME licasa_decode_worker_hardening
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_hardening.py
+                $<TARGET_FILE:licasa_decode_worker>)
+        set_tests_properties(licasa_decode_worker_hardening PROPERTIES LABELS "security;packaging")
+    endif()
     if(LICASA_BUILD_DIAGNOSTICS)
         list(APPEND LICASA_TEST_TARGETS licasa_diagnostics)
         add_test(NAME licasa_qml_startup_cache
@@ -1029,7 +1118,9 @@ endif()
 if(LICASA_SANITIZER MATCHES "address" AND Qt6_VERSION VERSION_LESS "6.8.0"
         AND NOT LICASA_QT_QUICK_BACKPORT_LIBRARY)
     foreach(test_name licasa_qml_tests licasa_navigation_transition
-            licasa_navigation_burst licasa_viewer_lifecycle)
+            licasa_navigation_burst licasa_viewer_lifecycle
+            licasa_language_tests licasa_file_dialog_runtime licasa_window_manager_tests
+            licasa_qml_startup_cache licasa_raw_viewer_behavior licasa_lifecycle_process_tests)
         if(TEST ${test_name})
             set_property(TEST ${test_name} APPEND PROPERTY ENVIRONMENT
                     "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan-qt-software.supp:print_suppressions=1")
@@ -1054,6 +1145,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/LicasaTemporalTests.cmake)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     include(${CMAKE_CURRENT_LIST_DIR}/LicasaComputeFailureTests.cmake)
 endif()
+include(${CMAKE_CURRENT_LIST_DIR}/LicasaFuzzTests.cmake)
 
 # CLion exposes custom CMake targets directly in the target selector. These
 # targets turn the existing CTest suite into a repeatable local bench: one

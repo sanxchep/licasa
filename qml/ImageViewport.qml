@@ -94,7 +94,7 @@ Item {
     required property real maxWheelDeltaPerEvent
     required property bool interactionBlocked
 
-    required property var canOpen
+    function acceptsDroppedUrl(url: url): bool { return true }
 
     property int activeImageSlot: -1
     property int pendingImageSlot: -1
@@ -1413,7 +1413,7 @@ Item {
         onDropped: function(drop) {
             if (drop.hasUrls && drop.urls.length > 0) {
                 const u = drop.urls[0]
-                if (!root.canOpen || root.canOpen(u)) {
+                if (root.acceptsDroppedUrl(u)) {
                     root.openUrlRequested(u)
                     drop.acceptProposedAction()
                 }

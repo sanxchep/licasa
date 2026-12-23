@@ -1,9 +1,16 @@
 #include "io/atomic_file_copy.h"
+#include "io/checked_save_file.h"
+#if defined(Q_OS_UNIX)
+#include "file_size_limit.h"
+
+#include <unistd.h>
+#endif
 
 #include <QDir>
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <atomic>
 #include <limits>
 
 using namespace Licasa;
@@ -67,6 +74,166 @@ class AtomicFileCopyTest final : public QObject {
         QVERIFY2(error.isEmpty(), qPrintable(error));
         QCOMPARE(readBytes(destination), payload);
         QCOMPARE(readBytes(sourcePath), original);
+    }
+
+    void shortWritePreservesDestination_data()
+    {
+        QTest::addColumn<int>("size");
+        QTest::newRow("buffered") << 4000;
+        QTest::newRow("direct") << 800000;
+    }
+
+    void shortWritePreservesDestination()
+    {
+#if defined(Q_OS_UNIX)
+        QFETCH(int, size);
+        QTemporaryDir dir;
+        const QString sourcePath = dir.filePath("source");
+        const QString destination = dir.filePath("copy");
+        QVERIFY(writeBytes(sourcePath, QByteArray(size, 's')));
+        QVERIFY(writeBytes(destination, "old destination"));
+        QFile source(sourcePath);
+        QVERIFY(source.open(QIODevice::ReadOnly | QIODevice::Unbuffered));
+        const auto identity = externalFileIdentity(source);
+        QVERIFY(identity);
+        QString error;
+        {
+            const FileSizeLimit limit(100);
+            QVERIFY(limit.active());
+            error = copyFileRangeAtomically(source, *identity, {0, quint64(size)}, destination);
+        }
+        QVERIFY2(!error.isEmpty(), "A truncated copy was reported as complete");
+        QCOMPARE(readBytes(destination), QByteArray("old destination"));
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden),
+                 QStringList({"copy", "source"}));
+#else
+        QSKIP("Needs a POSIX file size limit.");
+#endif
+    }
+
+    void progressCoversTheWholeRange()
+    {
+        QTemporaryDir dir;
+        const QString sourcePath = dir.filePath("source");
+        QVERIFY(writeBytes(sourcePath, QByteArray(600000, 's')));
+        QFile source(sourcePath);
+        QVERIFY(source.open(QIODevice::ReadOnly | QIODevice::Unbuffered));
+        const auto identity = externalFileIdentity(source);
+        QVERIFY(identity);
+        QList<quint64> copied;
+        const CopyControl control{nullptr, [&copied](quint64 done, quint64 total) {
+                                      QCOMPARE(total, quint64(600000));
+                                      copied.append(done);
+                                  }};
+        const QString error =
+            copyFileRangeAtomically(source, *identity, {0, 600000}, dir.filePath("copy"), control);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(copied, QList<quint64>({262144, 524288, 600000}));
+    }
+
+    void cancelledCopyPreservesDestination_data()
+    {
+        QTest::addColumn<bool>("midway");
+        QTest::newRow("before-start") << false;
+        QTest::newRow("midway") << true;
+    }
+
+    void cancelledCopyPreservesDestination()
+    {
+        QFETCH(bool, midway);
+        QTemporaryDir dir;
+        const QString sourcePath = dir.filePath("source");
+        const QString destination = dir.filePath("copy");
+        QVERIFY(writeBytes(sourcePath, QByteArray(800000, 's')));
+        QVERIFY(writeBytes(destination, "old destination"));
+        QFile source(sourcePath);
+        QVERIFY(source.open(QIODevice::ReadOnly | QIODevice::Unbuffered));
+        const auto identity = externalFileIdentity(source);
+        QVERIFY(identity);
+        std::atomic_bool cancelled{!midway};
+        int chunks = 0;
+        const CopyControl control{&cancelled, [&](quint64, quint64) {
+                                      ++chunks;
+                                      cancelled = true;
+                                  }};
+        QCOMPARE(copyFileRangeAtomically(source, *identity, {0, 800000}, destination, control),
+                 QStringLiteral("The export was cancelled."));
+        QCOMPARE(chunks, midway ? 1 : 0);
+        QCOMPARE(readBytes(destination), QByteArray("old destination"));
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden),
+                 QStringList({"copy", "source"}));
+    }
+
+    // An encoder that is cancelled mid-write must not leave its partial file behind.
+    void cancelledWritesNeverReplaceTheDestination()
+    {
+        QTemporaryDir dir;
+        const QString destination = dir.filePath("copy");
+        QVERIFY(writeBytes(destination, "old destination"));
+        std::atomic_bool cancelled{false};
+        CheckedSaveFile output(destination);
+        output.setCancellation(&cancelled);
+        QVERIFY(output.open(QIODevice::WriteOnly));
+        QCOMPARE(output.write("part"), qint64(4));
+        cancelled = true;
+        QCOMPARE(output.write("rest"), qint64(-1));
+        QVERIFY(output.failed());
+        QVERIFY(!output.commitChecked());
+        QCOMPARE(readBytes(destination), QByteArray("old destination"));
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden), QStringList("copy"));
+    }
+
+    void destinationFailureNamesTheCause_data()
+    {
+        QTest::addColumn<QString>("problem");
+        QTest::addColumn<QString>("expected");
+        const QString permission = QStringLiteral(
+            "You do not have permission to save there. Choose another folder or file name.");
+        QTest::newRow("folder-in-the-way")
+            << "folder" << "A folder already has that name. Choose another file name.";
+        QTest::newRow("folder-gone") << "missing" << "The destination folder no longer exists.";
+        QTest::newRow("long-name") << "long" << "That file name is too long. Choose a shorter one.";
+        QTest::newRow("locked-folder") << "locked-folder" << permission;
+        QTest::newRow("locked-file") << "locked-file" << permission;
+    }
+
+    void destinationFailureNamesTheCause()
+    {
+        QFETCH(QString, problem);
+        QFETCH(QString, expected);
+#if defined(Q_OS_UNIX)
+        if (problem.startsWith("locked") && ::geteuid() == 0) {
+            QSKIP("Permissions do not limit root.");
+        }
+#endif
+        QTemporaryDir dir;
+        const QString sourcePath = dir.filePath("source");
+        QVERIFY(writeBytes(sourcePath, "source"));
+        QVERIFY(QDir(dir.path()).mkpath("locked"));
+        QString destination = dir.filePath("copy");
+        if (problem == "folder") {
+            destination = dir.filePath("locked");
+        } else if (problem == "missing") {
+            destination = dir.filePath("gone/copy");
+        } else if (problem == "long") {
+            destination = dir.filePath(QString(300, 'a'));
+        } else if (problem == "locked-folder") {
+            destination = dir.filePath("locked/copy");
+            QVERIFY(
+                QFile::setPermissions(dir.filePath("locked"), QFile::ReadOwner | QFile::ExeOwner));
+        } else {
+            QVERIFY(writeBytes(destination, "keep"));
+            QVERIFY(QFile::setPermissions(destination, QFile::ReadOwner));
+        }
+        QFile source(sourcePath);
+        QVERIFY(source.open(QIODevice::ReadOnly | QIODevice::Unbuffered));
+        const auto identity = externalFileIdentity(source);
+        QVERIFY(identity);
+        const QString error = copyFileRangeAtomically(source, *identity, {0, 6}, destination);
+        QVERIFY(QFile::setPermissions(dir.filePath("locked"),
+                                      QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        QCOMPARE(error, expected);
+        QCOMPARE(readBytes(sourcePath), QByteArray("source"));
     }
 
     void invalidRangePreservesDestination_data()

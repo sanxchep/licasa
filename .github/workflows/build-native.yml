@@ -81,7 +81,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: build/ci-package-dependencies/${{ inputs.target }}
-          key: package-ci-deps-v2-${{ inputs.cache_scope }}-${{ inputs.target }}-${{ runner.arch }}-${{ steps.builder.outputs.imageid }}-${{ hashFiles('packaging/codecs.lock.json', 'packaging/qt-backport.lock.json', 'packaging/qt-ffmpeg.lock.json', 'packaging/qt-ffmpeg-debian.lock.json', 'packaging/patches/**', 'packaging/qt-runtime-modules.json', 'packaging/verify-fresh-build.sh', 'tools/build_codecs.py', 'tools/build_qt_backport.py', 'tools/build_qt_ffmpeg.py', 'tools/verify_qt_ffmpeg_wakeup.py', 'tools/build_ubuntu_deb.py', 'tools/build_debian_deb.py', 'tools/build_ci_packages.py', 'tools/source_cache.py', 'tools/runtime_profiles.py', 'tools/qt_runtime.py', 'cmake/strip_codec_rpath.cmake', 'cmake/LicasaRuntimeProfiles.cmake') }}
+          key: package-ci-deps-v2-${{ inputs.cache_scope }}-${{ inputs.target }}-${{ runner.arch }}-${{ steps.builder.outputs.imageid }}-${{ hashFiles('packaging/codecs.lock.json', 'packaging/qt-backport.lock.json', 'packaging/qt-ffmpeg.lock.json', 'packaging/qt-ffmpeg-debian.lock.json', 'packaging/patches/**', 'packaging/qt-runtime-modules.json', 'packaging/verify-fresh-build.sh', 'tools/build_codecs.py', 'tools/build_qt_backport.py', 'tools/build_qt_ffmpeg.py', 'tools/verify_qt_ffmpeg_wakeup.py', 'tools/build_ubuntu_deb.py', 'tools/build_debian_deb.py', 'tools/build_ci_packages.py', 'tools/reproducible_build.py', 'tools/source_cache.py', 'tools/runtime_profiles.py', 'tools/qt_runtime.py', 'cmake/strip_codec_rpath.cmake', 'cmake/LicasaRuntimeProfiles.cmake') }}
       - name: Build and test the canonical native runtime and packages
         env:
           TARGET: ${{ inputs.target }}
@@ -89,6 +89,9 @@ jobs:
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
           set -o pipefail
+          # Rebuilding this commit must give the same bytes; see tools/reproducible_build.py.
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
           mkdir -p build/candidate-build-reports
           reuse=()
           if [ "$REUSE" = true ]; then reuse=(--reuse-dependencies); fi
@@ -107,7 +110,12 @@ jobs:
           python3 tools/build_appimage.py --work-dir "$work" --output-dir "$output" \
             --prepare-only
           PYTHONPATH="$PWD/tools" python3 -c 'from pathlib import Path; from package_appimage import fetch_tools; import sys; fetch_tools(Path(sys.argv[1]))' "$work/tools"
+          # The same commit date for the portable package. setarch -R in this build
+          # needs personality(), which Docker's default seccomp profile refuses.
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
           docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -e SOURCE_DATE_EPOCH --security-opt seccomp=unconfined \
             -e HOME=/work -e PYTHONDONTWRITEBYTECODE=1 \
             -v "$PWD:/source:ro" -v "$work:/work" -v "$output:/output" \
             licasa-verification:appimage python3 /source/tools/build_appimage.py \
@@ -121,6 +129,9 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          # unsquashfs applies the caller's umask to extracted files. Avoid
+          # mistaking a restrictive runner umask for an archive permission.
+          umask 022
           if ! command -v unsquashfs >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends squashfs-tools
@@ -140,6 +151,9 @@ jobs:
               exit 1
             fi
           done
+      - name: Test archive permission gate
+        if: inputs.target == 'ubuntu-24.04'
+        run: python3 -B tests/test_ci_package_build.py AppImageArchiveGateTests -v
       - name: Retain immutable packages in the support manifest layout
         env:
           TARGET: ${{ inputs.target }}

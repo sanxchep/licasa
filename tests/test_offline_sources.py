@@ -16,7 +16,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from source_cache import fetch_archive
-from build_codecs import prepare_archive_source, prepare_git_source, git_output, selected_names
+from build_codecs import (git_output, prepare_archive_source, prepare_git_source,
+                          refresh_source_copy, selected_names)
 
 
 class ArchiveDownloadTests(unittest.TestCase):
@@ -185,7 +186,7 @@ class OfflineSourceTests(unittest.TestCase):
             (origin / "input.txt").write_text("pinned input")
             subprocess.run(["git", "-C", str(origin), "add", "input.txt"], check=True)
             subprocess.run(["git", "-C", str(origin), "-c", "user.name=Fixture",
-                            "-c", "user.email=fixture@example.invalid", "commit", "--quiet",
+                            "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet",
                             "-m", "Local offline source fixture"], check=True)
             spec = {"url": str(origin), "commit": git_output(origin, "rev-parse", "HEAD"),
                     "tree": git_output(origin, "rev-parse", "HEAD^{tree}")}
@@ -200,6 +201,20 @@ class OfflineSourceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "dirty pinned source"):
                 prepare_git_source("fixture", spec, base / "another-fresh", offline=True,
                                    source_cache=base / "cache")
+
+    def test_patched_source_copy_is_reused_only_for_the_same_pin(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            pinned = Path(temporary) / "pinned"
+            copy = Path(temporary) / "copy"
+            pinned.mkdir()
+            (pinned / "input.txt").write_text("first pin")
+            self.assertTrue(refresh_source_copy(pinned, copy, "first"))
+            (copy / "input.txt").write_text("first pin, patched")
+            self.assertFalse(refresh_source_copy(pinned, copy, "first"))
+            self.assertEqual((copy / "input.txt").read_text(), "first pin, patched")
+            (pinned / "input.txt").write_text("second pin")
+            self.assertTrue(refresh_source_copy(pinned, copy, "second"))
+            self.assertEqual((copy / "input.txt").read_text(), "second pin")
 
     def test_selection_includes_transitive_locked_requirements(self):
         lock = {"reader": {"requires": ["decoder"]}, "decoder": {"requires": ["pixels"]},

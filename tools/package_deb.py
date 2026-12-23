@@ -13,6 +13,7 @@ import tempfile
 
 from qt_runtime import runtime_packages
 from native_lifecycle import embedded_script, stage_payload
+from reproducible_build import set_tree_times, source_date_epoch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -187,6 +188,11 @@ def main() -> None:
             " A Qt image viewer with private HEIF, JPEG XL, RAW and AVIF decoders.\n"
         )
         write_maintainer_scripts(control_dir)
+        epoch = source_date_epoch()
+        if epoch is not None:
+            # Installed files keep their sources' times, which differ between
+            # checkouts and dependency caches. dpkg-deb only lowers newer ones.
+            set_tree_times(stage, epoch)
         # Ubuntu's pkgbinarymangler wrapper expects a Debian source package.
         # This deb is assembled inside Snapcraft too, where those source-level
         # hooks print errors despite a successful dpkg-deb build.

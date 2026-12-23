@@ -193,6 +193,24 @@ class QoiRuntimeTest final : public QObject {
         QCOMPARE(decode(bytes, expected.size()), expected);
     }
 
+    void threeChannelStreamsDecodeOpaque()
+    {
+        // 4x1, three channels: an unset index entry, a transparent RGBA literal and a run.
+        const QByteArray bytes = QByteArray::fromHex("716f696600000004000000010300"
+                                                     "00ff11223300c1"
+                                                     "0000000000000001");
+        for (const QSize& target : {QSize(4, 1), QSize(2, 1)}) {
+            const QImage image = decode(bytes, target);
+            QCOMPARE(image.format(), QImage::Format_RGB32);
+            QCOMPARE(image.size(), target);
+            // QImage equality ignores the unused byte, so compare the stored words.
+            const auto* row = reinterpret_cast<const QRgb*>(image.constScanLine(0));
+            QCOMPARE(row[0], target.width() == 4 ? qRgb(0, 0, 0) : qRgb(17, 34, 51));
+            QCOMPARE(row[target.width() - 1], qRgb(17, 34, 51));
+            QCOMPARE(row[target.width() / 2], qRgb(17, 34, 51));
+        }
+    }
+
     void exactRunsOpcodesAndSampling()
     {
         const QSize sizes[] = {{1, 1}, {3, 2}, {67, 5}, {257, 129}, {100000, 1}, {1, 100000}};

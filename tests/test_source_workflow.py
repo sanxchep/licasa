@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -130,26 +131,35 @@ with Path(os.environ['CI_APT_CAPTURE']).open('a') as output:
         quick_steps = self.jobs["quick"]["steps"]
         archive = next(step["run"] for step in quick_steps
                        if step.get("name") == "Preserve runtime permissions, links and provenance")
-        restore = next(step["run"] for step in self.jobs["test"]["steps"]
-                       if step.get("name") == "Restore the same verified Qt runtime")
-        with tempfile.TemporaryDirectory() as temporary:
-            work = Path(temporary)
-            runtime = work / "build/deps/qt-backport-runtime"
-            runtime.mkdir(parents=True)
-            payload = runtime / "libQt6Quick.so.6.4.2"
-            payload.write_bytes(b"exact runtime fixture")
-            payload.chmod(0o755)
-            (runtime / "libQt6Quick.so.6").symlink_to(payload.name)
-            subprocess.run(["bash", "-euc", archive], cwd=work, check=True, timeout=10)
-            shared = work / "build/shared-runtime"
-            shared.mkdir()
-            (work / "build/quick-runtime.tar.gz").rename(shared / "quick-runtime.tar.gz")
-            payload.unlink()
-            (runtime / "libQt6Quick.so.6").unlink()
-            subprocess.run(["bash", "-euc", restore], cwd=work, check=True, timeout=10)
-            self.assertEqual(payload.read_bytes(), b"exact runtime fixture")
-            self.assertEqual(payload.stat().st_mode & 0o777, 0o755)
-            self.assertEqual(os.readlink(runtime / "libQt6Quick.so.6"), payload.name)
+        for job in ("core", "test"):
+            restore = next(step["run"] for step in self.jobs[job]["steps"]
+                           if step.get("name") == "Restore the same verified Qt runtime")
+            for mask in ("022", "077"):
+                with self.subTest(job=job, umask=mask), tempfile.TemporaryDirectory() as temporary:
+                    work = Path(temporary)
+                    runtime = work / "build/deps/qt-backport-runtime"
+                    runtime.mkdir(parents=True)
+                    runtime.chmod(0o755)
+                    payload = runtime / "libQt6Quick.so.6.4.2"
+                    payload.write_bytes(b"exact runtime fixture")
+                    payload.chmod(0o755)
+                    private = runtime / "private-file"
+                    private.write_bytes(b"restricted fixture")
+                    private.chmod(0o640)
+                    (runtime / "libQt6Quick.so.6").symlink_to(payload.name)
+                    subprocess.run(["bash", "-euc", archive], cwd=work, check=True, timeout=10)
+                    shared = work / "build/shared-runtime"
+                    shared.mkdir()
+                    (work / "build/quick-runtime.tar.gz").rename(shared / "quick-runtime.tar.gz")
+                    shutil.rmtree(runtime)
+                    subprocess.run(["bash", "-euc", f"umask {mask}\n" + restore],
+                                   cwd=work, check=True, timeout=10)
+                    self.assertEqual(payload.read_bytes(), b"exact runtime fixture")
+                    self.assertEqual(runtime.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(payload.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(private.read_bytes(), b"restricted fixture")
+                    self.assertEqual(private.stat().st_mode & 0o777, 0o640)
+                    self.assertEqual(os.readlink(runtime / "libQt6Quick.so.6"), payload.name)
 
     def test_exact_dependency_caches_and_toolchain_selection_remain_enforced(self):
         steps = self.jobs["test"]["steps"]

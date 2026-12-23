@@ -1,0 +1,595 @@
+import QtQuick
+import QtQuick.Controls as Controls
+import QtTest
+import Qt.labs.folderlistmodel
+import Licasa.DialogSupport 1.0
+import "../qml"
+import "support"
+
+TestCase {
+    id: test
+    name: "DestinationDialogSafety"
+    when: windowShown
+    Component { id: viewerComponent; EditorWindow {} }
+    Component { id: coordinatorComponent; TemporalExportCoordinator {} }
+    Component { id: saveDialogComponent; SaveDialog {} }
+    Component { id: confirmationComponent; DestinationConfirmation {} }
+    function respondToConfirmation(viewer, dialog, accept) {
+        tryCompare(dialog.confirmation, "visible", true)
+        let picker
+        tryVerify(function() { picker = testEditor.visibleMessagePicker(viewer); return picker })
+        const box = testEditor.filePickerButtonBox(picker)
+        verify(box)
+        const button = box.standardButton(accept ? Controls.DialogButtonBox.Save : Controls.DialogButtonBox.Cancel)
+        verify(button && button.enabled)
+        verify(testEditor.activateDialogButton(button))
+        tryCompare(dialog.confirmation, "visible", false)
+    }
+    Component {
+        id: receiverComponent
+        QtObject {
+            property bool canSaveFrame: true
+            property bool available: true
+            property bool busy: false
+            property string suggestedSuffix: "mp4"
+            property url motionSource
+            property bool realFrameWriter: false
+            property var requests: []
+            signal exportCompleted(url source, url destination)
+            signal exportFailed(url source, string message)
+            function record(source, destination) {
+                requests = requests.concat([{source: source, destination: destination,
+                    written: testEditor.writeDialogOutput(source, destination)}])
+            }
+            function saveCurrentFrame(source, destination, options, owner) {
+                if (realFrameWriter)
+                    requests = requests.concat([{source: source, destination: destination,
+                        written: testEditor.writeDialogFrame(source, destination)}])
+                else record(source, destination)
+            }
+            function exportCopy(source, destination) {
+                if (destination === undefined) record(motionSource, source)
+                else record(source, destination)
+            }
+        }
+    }
+    function test_frameLoaderDoesNotReplacePendingSession() {
+        const source = testEditor.image("dialog-frame-load-source.png")
+        const receiver = createTemporaryObject(receiverComponent, test, {motionSource: source})
+        const viewer = createTemporaryObject(viewerComponent, test, {realFiles: true})
+        viewer.width = 900; viewer.height = 650
+        viewer.motionPhotoFrameSaveCoordinator = receiver
+        viewer.show(); viewer.requestActivate()
+        tryCompare(viewer, "active", true)
+        viewer.loadImageUrl(source, true)
+        tryCompare(findChild(viewer, "infoOverlays"), "currentFileName", "dialog-frame-load-source.png")
+        const loader = findChild(viewer, "frameSaveDialogLoader")
+        viewer.openFrameSaveAsDialog()
+        verify(loader.active && !loader.item)
+        const generation = viewer.frameSaveGenerationAtOpen
+        viewer.imageSessionGeneration += 1
+        viewer.openFrameSaveAsDialog()
+        compare(viewer.frameSaveGenerationAtOpen, generation)
+        tryVerify(function() { return loader.item !== null })
+        compare(loader.item.visible, false)
+        viewer.acceptFrameDestination(testEditor.destination("stale-frame.png"))
+        compare(receiver.requests.length, 0)
+        verify(!testEditor.exists(testEditor.destination("stale-frame.png")))
+        loader.item.close()
+    }
+    function test_editedLoaderRejectsStaleSession() {
+        const first = testEditor.image("stale-loader-first.png")
+        const second = testEditor.image("stale-loader-second.png", 83, 53)
+        const destination = testEditor.image("stale-loader-existing.png", 19, 17)
+        const before = testEditor.digest(destination)
+        const viewer = createTemporaryObject(viewerComponent, test, {realFiles: true})
+        viewer.width = 900; viewer.height = 650
+        viewer.show(); viewer.requestActivate()
+        tryCompare(viewer, "active", true)
+        viewer.loadImageUrl(first, true)
+        tryCompare(findChild(viewer, "infoOverlays"), "currentFileName", "stale-loader-first.png")
+        const loader = findChild(viewer, "saveDialogLoader")
+        viewer.openSaveAsDialog()
+        verify(loader.active && !loader.item)
+        const intent = viewer.pendingCopyIntent
+        verify(intent)
+        viewer.openSaveAsDialog(true)
+        compare(viewer.pendingCopyIntent, intent)
+        viewer.loadImageUrl(second, true)
+        viewer.pendingCopyIntent = null
+        tryVerify(function() { return loader.item !== null })
+        compare(loader.item.visible, false)
+        loader.item.fileChosen(destination)
+        compare(viewer.imageSaveService.pending, null)
+        compare(testEditor.digest(destination), before)
+        tryCompare(findChild(viewer, "infoOverlays"), "currentFileName", "stale-loader-second.png")
+        viewer.openSaveAsDialog()
+        tryCompare(loader.item, "visible", true)
+        viewer.imageSessionGeneration += 1
+        loader.item.fileChosen(destination)
+        compare(viewer.imageSaveService.pending, null)
+        compare(testEditor.digest(destination), before)
+        loader.item.close()
+    }
+    function test_temporalLoaderRejectsStaleSession_data() {
+        return [{tag: "motion", kind: "motion"}, {tag: "animation", kind: "animation"}]
+    }
+    function test_temporalLoaderRejectsStaleSession(data) {
+        const receiver = createTemporaryObject(receiverComponent, test)
+        const viewer = createTemporaryObject(viewerComponent, test)
+        const coordinator = createTemporaryObject(coordinatorComponent, viewer.contentItem, {
+            sourceUrl: "file:///tmp/first.gif", imageAnimated: true,
+            motionExportService: receiver, animationExportService: receiver
+        })
+        if (data.kind === "motion") coordinator.openMotionExportDialog()
+        else coordinator.openAnimationExportDialog()
+        const loader = findChild(coordinator, data.kind + "ExportDialogLoader")
+        verify(loader.active && !loader.item)
+        coordinator.sourceUrl = "file:///tmp/second.gif"
+        coordinator.sourceGeneration += 1
+        if (data.kind === "motion") coordinator.openMotionExportDialog()
+        else coordinator.openAnimationExportDialog()
+        tryVerify(function() { return loader.item !== null })
+        compare(loader.item.visible, false)
+        compare(receiver.requests.length, 0)
+        if (data.kind === "motion") coordinator.openMotionExportDialog()
+        else coordinator.openAnimationExportDialog()
+        tryCompare(loader.item, "visible", true)
+        loader.item.close()
+    }
+    function test_editedPickerRejectsSuffixlessBeforeExistingFile() {
+        const source = testEditor.image("dialog-edited/source.png")
+        const destination = testEditor.image("dialog-edited/other/chosen.png", 23, 19)
+        const folder = testEditor.destination("dialog-edited/other")
+        const digest = testEditor.digest(destination)
+        const viewer = createTemporaryObject(viewerComponent, test, {realFiles: true})
+        viewer.width = 900; viewer.height = 650
+        viewer.show(); viewer.requestActivate()
+        tryCompare(viewer, "active", true)
+        const dialog = createTemporaryObject(saveDialogComponent, viewer, {
+            formatSupport: viewer.formatSupport, suggestedFile: source, parentWindow: viewer
+        })
+        let selected = ""
+        let rejection = ""
+        dialog.fileChosen.connect(function(url) { selected = String(url) })
+        dialog.destinationRejected.connect(function(message) { rejection = message })
+        verify(dialog.openSafely())
+        let picker
+        tryVerify(function() { picker = testEditor.visibleFilePicker(viewer); return picker && picker.opened })
+        tryCompare(findChild(picker, "fileDialogListView").model, "status", FolderListModel.Ready)
+        navigateToOther(picker, folder)
+        const field = findChild(picker, "fileNameTextField")
+        field.forceActiveFocus()
+        testEditor.key(field.Window.window, Qt.Key_A, Qt.ControlModifier)
+        testEditor.text(field.Window.window, "chosen")
+        compare(field.text, "chosen")
+        testEditor.key(field.Window.window, Qt.Key_Tab)
+        const box = testEditor.filePickerButtonBox(picker)
+        mouseClick(box.standardButton(Controls.DialogButtonBox.Save) || box.standardButton(Controls.DialogButtonBox.Open))
+        tryCompare(dialog, "visible", false)
+        compare(selected, "")
+        verify(rejection.indexOf("extension") >= 0)
+        compare(testEditor.digest(destination), digest)
+        for (const accept of [false, true]) {
+            verify(dialog.openSafely())
+            tryVerify(function() { picker = testEditor.visibleFilePicker(viewer); return picker && picker.opened })
+            tryCompare(findChild(picker, "fileDialogListView").model, "status", FolderListModel.Ready)
+            const name = findChild(picker, "fileNameTextField")
+            if (!accept) {
+                compare(String(dialog.currentFolder), String(folder))
+                compare(name.text, "chosen")
+            }
+            navigateToOther(picker, folder)
+            name.forceActiveFocus()
+            testEditor.key(name.Window.window, Qt.Key_A, Qt.ControlModifier)
+            testEditor.text(name.Window.window, "chosen.png")
+            testEditor.key(name.Window.window, Qt.Key_Tab)
+            const buttons = testEditor.filePickerButtonBox(picker)
+            mouseClick(buttons.standardButton(Controls.DialogButtonBox.Save) || buttons.standardButton(Controls.DialogButtonBox.Open))
+            const nativeConfirmation = findChild(picker, "confirmationDialog")
+            if (nativeConfirmation && nativeConfirmation.visible) {
+                const nativeButtons = testEditor.filePickerButtonBox(nativeConfirmation)
+                mouseClick(nativeButtons.standardButton(Controls.DialogButtonBox.Yes))
+            }
+            respondToConfirmation(viewer, dialog, accept)
+            compare(selected, accept ? String(destination) : "")
+            compare(testEditor.digest(destination), digest)
+        }
+    }
+    function navigateToOther(picker, folder) {
+        const list = findChild(picker, "fileDialogListView")
+        if (String(list.model.folder) === String(folder)) return
+        let index = -1
+        tryVerify(function() {
+            for (let i = 0; i < list.model.count; ++i)
+                if (list.model.get(i, "fileName") === "other") index = i
+            return index >= 0
+        })
+        list.positionViewAtIndex(index, ListView.Contain)
+        let item
+        tryVerify(function() { item = list.itemAtIndex(index); return item && item.visible })
+        mouseDoubleClickSequence(item, item.width / 2, item.height / 2, Qt.LeftButton)
+        tryCompare(list.model, "folder", folder)
+        tryCompare(list.model, "status", FolderListModel.Ready)
+    }
+    function test_editedOwnerRetryAndNewSession() {
+        const source = testEditor.image("dialog-edited-owner/source.png")
+        verify(testEditor.exists(testEditor.image("dialog-edited-owner/other/sentinel.png")))
+        const folder = testEditor.destination("dialog-edited-owner/other")
+        const viewer = createTemporaryObject(viewerComponent, test, {realFiles: true})
+        viewer.width = 900; viewer.height = 650
+        viewer.show(); viewer.requestActivate()
+        tryCompare(viewer, "active", true)
+        viewer.loadImageUrl(source, true)
+        tryCompare(findChild(viewer, "infoOverlays"), "currentFileName", "source.png")
+        function openPicker() {
+            viewer.openSaveAsDialog()
+            const loader = findChild(viewer, "saveDialogLoader")
+            tryVerify(function() { return loader && loader.item && loader.item.visible })
+            let picker
+            tryVerify(function() { picker = testEditor.visibleFilePicker(viewer); return picker && picker.opened })
+            tryCompare(findChild(picker, "fileDialogListView").model, "status", FolderListModel.Ready)
+            return {dialog: loader.item, picker: picker, field: findChild(picker, "fileNameTextField"),
+                    buttons: testEditor.filePickerButtonBox(picker)}
+        }
+        function reject(p) {
+            navigateToOther(p.picker, folder)
+            p.field.forceActiveFocus()
+            testEditor.key(p.field.Window.window, Qt.Key_A, Qt.ControlModifier)
+            testEditor.text(p.field.Window.window, "renamed")
+            testEditor.key(p.field.Window.window, Qt.Key_Tab)
+            const save = p.buttons.standardButton(Controls.DialogButtonBox.Save) || p.buttons.standardButton(Controls.DialogButtonBox.Open)
+            tryVerify(function() { return save && save.enabled })
+            mouseClick(save)
+            tryCompare(p.dialog, "visible", false)
+        }
+        let p = openPicker()
+        reject(p)
+        compare(viewer.pendingCopyIntent, null)
+        p = openPicker()
+        compare(String(p.dialog.currentFolder), String(folder))
+        compare(p.field.text, "renamed")
+        mouseClick(p.buttons.standardButton(Controls.DialogButtonBox.Cancel))
+        p = openPicker()
+        reject(p)
+        viewer.imageSessionGeneration += 1
+        p = openPicker()
+        verify(p.field.text !== "renamed")
+        verify(String(p.dialog.currentFolder) !== String(folder))
+        mouseClick(p.buttons.standardButton(Controls.DialogButtonBox.Cancel))
+    }
+    function test_retry_data() {
+        return [{tag: "frame", kind: "frame", suffix: "png"},
+                {tag: "motion", kind: "motion", suffix: "mp4"},
+                {tag: "animation", kind: "animation", suffix: "gif"}]
+    }
+    // A picker's default name must never be one that Save would replace.
+    function test_suggestedNamesSkipExistingFiles() {
+        const unused = testEditor.destination("names/holiday-edited.png")
+        compare(String(DestinationPicker.freeName(unused)), String(unused))
+        verify(!DestinationPicker.exists(unused))
+        const first = testEditor.image("names/holiday-edited.png")
+        verify(DestinationPicker.exists(first))
+        compare(String(DestinationPicker.freeName(first)),
+                String(testEditor.destination("names/holiday-edited-2.png")))
+        testEditor.image("names/holiday-edited-2.png")
+        compare(String(DestinationPicker.freeName(first)),
+                String(testEditor.destination("names/holiday-edited-3.png")))
+        const shortened = DestinationPicker.freeName(testEditor.destination("names/" + "a".repeat(300) + ".png"))
+        const name = decodeURIComponent(String(shortened).split("/").pop())
+        compare(name.length, 248)
+        verify(name.endsWith(".png"))
+
+        // The question before writing says whether a file would be replaced.
+        const replacing = createTemporaryObject(confirmationComponent, test, { destination: first })
+        compare(replacing.text, "Replace this file?")
+        verify(replacing.informativeText.indexOf("will be replaced") >= 0)
+        const adding = createTemporaryObject(confirmationComponent, test,
+                                             { destination: testEditor.destination("names/new.png") })
+        compare(adding.text, "Save to this file?")
+        verify(adding.informativeText.indexOf("new file") >= 0)
+    }
+
+    function test_coordinatorLoadRetainsSourceSession() {
+        const source = testEditor.image("dialog-load-source.png")
+        const replacement = testEditor.image("dialog-load-replacement.png", 83, 53)
+        const receiver = createTemporaryObject(receiverComponent, test, {motionSource: source})
+        const viewer = createTemporaryObject(viewerComponent, test, {realFiles: true})
+        viewer.width = 900; viewer.height = 650
+        viewer.show(); viewer.requestActivate()
+        tryCompare(viewer, "active", true)
+        viewer.motionPhotoExportService = receiver
+        viewer.loadImageUrl(source, true)
+        tryCompare(findChild(viewer, "infoOverlays"), "currentFileName", "dialog-load-source.png")
+        const loader = findChild(viewer, "temporalExportCoordinatorLoader")
+        verify(loader && !loader.item)
+        loader.requestExport("motion")
+        verify(!loader.item)
+        const originalSource = String(loader.pendingExportSource)
+        const originalGeneration = loader.pendingExportGeneration
+        viewer.loadImageUrl(replacement, true)
+        loader.requestExport("animation")
+        compare(loader.pendingExportKind, "motion")
+        compare(String(loader.pendingExportSource), originalSource)
+        compare(loader.pendingExportGeneration, originalGeneration)
+        tryVerify(function() { return loader.item !== null })
+        compare(loader.item.dialogVisible, false)
+        compare(receiver.requests.length, 0)
+        // The replacement can finish loading afterwards and put its own notice in the toast.
+        const notice = findChild(viewer, "notificationCenter")
+        verify(notice.notifications.some(entry => entry.detail.indexOf("photo changed") >= 0))
+    }
+    function test_pendingOpenPickerExcludesExports() {
+        const source = testEditor.image("pending-open-source.png")
+        const receiver = createTemporaryObject(receiverComponent, test, {motionSource: source})
+        const viewer = createTemporaryObject(viewerComponent, test, {realFiles: true})
+        viewer.width = 900; viewer.height = 650
+        viewer.motionPhotoFrameSaveCoordinator = receiver
+        viewer.motionPhotoExportService = receiver
+        viewer.show(); viewer.requestActivate()
+        tryCompare(viewer, "active", true)
+        viewer.loadImageUrl(source, true)
+        tryCompare(findChild(viewer, "infoOverlays"), "currentFileName", "pending-open-source.png")
+        const open = findChild(viewer, "openDialogLoader")
+        const save = findChild(viewer, "saveDialogLoader")
+        const frame = findChild(viewer, "frameSaveDialogLoader")
+        const temporal = findChild(viewer, "temporalExportCoordinatorLoader")
+        viewer.openFileDialog()
+        verify(open.active && !open.item && viewer.fileDialogVisible)
+        viewer.openSaveAsDialog()
+        viewer.openFrameSaveAsDialog()
+        temporal.requestExport("motion")
+        verify(!save.active && !frame.active && !temporal.active)
+        // This test harness does not embed OpenDialog.qml; its load failure must
+        // also release the pending slot and permit another picker to open.
+        tryVerify(function() { return !open.active })
+        tryVerify(function() { return !viewer.fileDialogVisible })
+        viewer.openSaveAsDialog()
+        tryVerify(function() { return save.item && save.item.visible })
+        save.item.close()
+    }
+    function test_pendingPickerExcludesOtherTypes_data() {
+        return [{tag: "save", kind: "save"}, {tag: "frame", kind: "frame"},
+                {tag: "temporal", kind: "temporal"}]
+    }
+    function test_pendingPickerExcludesOtherTypes(data) {
+        const first = testEditor.image("pending-" + data.kind + "-first.png")
+        const second = testEditor.image("pending-" + data.kind + "-second.png", 83, 53)
+        const receiver = createTemporaryObject(receiverComponent, test, {motionSource: first})
+        const viewer = createTemporaryObject(viewerComponent, test, {realFiles: true})
+        viewer.width = 900; viewer.height = 650
+        viewer.motionPhotoFrameSaveCoordinator = receiver
+        viewer.motionPhotoExportService = receiver
+        viewer.animationExportService = receiver
+        viewer.show(); viewer.requestActivate()
+        tryCompare(viewer, "active", true)
+        viewer.loadImageUrl(first, true)
+        tryCompare(findChild(viewer, "infoOverlays"), "currentFileName", "pending-" + data.kind + "-first.png")
+        const save = findChild(viewer, "saveDialogLoader")
+        const frame = findChild(viewer, "frameSaveDialogLoader")
+        const temporal = findChild(viewer, "temporalExportCoordinatorLoader")
+        if (data.kind === "save") viewer.openSaveAsDialog()
+        else if (data.kind === "frame") viewer.openFrameSaveAsDialog()
+        else temporal.requestExport("motion")
+        const owner = data.kind === "save" ? save : data.kind === "frame" ? frame : temporal
+        verify(owner.active && !owner.item)
+        verify(viewer.fileDialogVisible)
+        viewer.openSaveAsDialog()
+        viewer.openFrameSaveAsDialog()
+        temporal.requestExport("motion")
+        temporal.requestExport("animation")
+        compare(save.active, data.kind === "save")
+        compare(frame.active, data.kind === "frame")
+        compare(temporal.active, data.kind === "temporal")
+        viewer.loadImageUrl(second, true)
+        tryVerify(function() { return owner.item !== null })
+        if (data.kind === "temporal")
+            compare(owner.item.dialogVisible, false)
+        else
+            compare(owner.item.visible, false)
+        compare(receiver.requests.length, 0)
+        tryVerify(function() { return !viewer.fileDialogVisible })
+        tryCompare(findChild(viewer, "infoOverlays"), "currentFileName", "pending-" + data.kind + "-second.png")
+        if (data.kind === "temporal") {
+            temporal.requestExport("motion")
+            const inner = findChild(temporal.item, "motionExportDialogLoader")
+            verify(inner.active && !inner.item)
+            verify(viewer.fileDialogVisible)
+            viewer.openSaveAsDialog()
+            viewer.openFrameSaveAsDialog()
+            compare(save.active, false)
+            compare(frame.active, false)
+            tryVerify(function() { return inner.item && inner.item.visible })
+            inner.item.close()
+            tryVerify(function() { return !viewer.fileDialogVisible })
+        }
+        viewer.openSaveAsDialog()
+        tryVerify(function() { return save.item && save.item.visible })
+        save.item.close()
+    }
+    function test_retry(data) {
+        const folder = "dialog-retry-" + data.kind
+        const sourceName = folder + "/source-" + data.kind + ".png"
+        // The frame case sizes its window to the loaded image. Leave room for
+        // the picker and toast on a window that actually follows that geometry.
+        let source = data.kind === "frame" ? testEditor.image(sourceName, 900, 650)
+                                          : testEditor.image(sourceName)
+        if (data.kind === "animation")
+            source = testEditor.copy(Qt.resolvedUrl("test-assets/animated/gif/standard-transparent-320x240.gif"), folder + "/source-animation.gif")
+        verify(testEditor.exists(source))
+        const sourceDigest = testEditor.digest(source)
+        const sentinel = testEditor.image(folder + "/other/sentinel-" + data.kind + ".png", 23, 19)
+        const retryFolder = testEditor.destination(folder + "/other")
+        const name = "chosen-" + data.kind
+        const destination = testEditor.destination(folder + "/other/" + name + "." + data.suffix)
+        verify(testEditor.writeDialogOutput(sentinel, destination))
+        const before = testEditor.digest(destination)
+        const receiver = createTemporaryObject(receiverComponent, test, {
+            motionSource: source, suggestedSuffix: data.suffix, realFrameWriter: data.kind === "frame"
+        })
+        const viewer = createTemporaryObject(viewerComponent, test, {realFiles: true})
+        viewer.width = 900; viewer.height = 650; viewer.fullScreenMode = false
+        viewer.show(); viewer.requestActivate()
+        tryCompare(viewer, "active", true)
+        viewer.motionPhotoFrameSaveCoordinator = receiver
+        const coordinator = createTemporaryObject(coordinatorComponent, viewer.contentItem, {
+            sourceUrl: source, imageAnimated: data.kind === "animation",
+            motionExportService: receiver, animationExportService: receiver
+        })
+        if (data.kind === "frame") {
+            viewer.loadImageUrl(source, true)
+            tryCompare(findChild(viewer, "infoOverlays"), "currentFileName", "source-frame.png")
+        }
+        let rejection = ""
+        coordinator.destinationRejected.connect(function(message) { rejection = message })
+        function openPicker() {
+            if (data.kind === "frame") viewer.openFrameSaveAsDialog()
+            else if (data.kind === "motion") coordinator.openMotionExportDialog()
+            else coordinator.openAnimationExportDialog()
+            const owner = data.kind === "frame" ? viewer : coordinator
+            const loader = findChild(owner, data.kind + (data.kind === "frame" ? "Save" : "Export") + "DialogLoader")
+            tryVerify(function() { return loader && loader.item && loader.item.visible })
+            let picker
+            tryVerify(function() { picker = testEditor.visibleFilePicker(viewer); return picker && picker.opened })
+            tryCompare(findChild(picker, "fileDialogListView").model, "status", FolderListModel.Ready)
+            const field = findChild(picker, "fileNameTextField")
+            return {dialog: loader.item, picker: picker, field: field,
+                    buttons: testEditor.filePickerButtonBox(picker), window: field.Window.window}
+        }
+        function choose(p, text) {
+            p.field.forceActiveFocus()
+            testEditor.key(p.window, Qt.Key_A, Qt.ControlModifier)
+            testEditor.text(p.window, text)
+            compare(p.field.text, text)
+            testEditor.key(p.window, Qt.Key_Tab)
+            const save = p.buttons.standardButton(Controls.DialogButtonBox.Save) || p.buttons.standardButton(Controls.DialogButtonBox.Open)
+            tryVerify(function() { return save && save.enabled })
+            mouseClick(save)
+        }
+        let picker = openPicker()
+        navigateToOther(picker.picker, retryFolder)
+        choose(picker, name)
+        tryCompare(picker.dialog, "visible", false)
+        compare(receiver.requests.length, 0)
+        compare(testEditor.digest(destination), before)
+        if (data.kind === "frame") {
+            const notice = findChild(viewer, "notificationCenter")
+            verify(notice.visible && findChild(notice, "notificationToast").visible)
+            verify(notice.toastDetail.indexOf("extension") >= 0)
+        } else verify(rejection.indexOf("extension") >= 0)
+        picker = openPicker()
+        compare(String(picker.dialog.currentFolder), String(retryFolder))
+        compare(picker.field.text, name)
+        choose(picker, name + "." + data.suffix)
+        let confirmation = findChild(picker.picker, "confirmationDialog")
+        if (confirmation && confirmation.visible) {
+            let box = testEditor.filePickerButtonBox(confirmation)
+            verify(box)
+            mouseClick(box.standardButton(Controls.DialogButtonBox.No))
+            tryCompare(confirmation, "visible", false)
+            compare(receiver.requests.length, 0)
+            compare(testEditor.digest(destination), before)
+            mouseClick(picker.buttons.standardButton(Controls.DialogButtonBox.Cancel))
+            tryCompare(picker.dialog, "visible", false)
+            picker = openPicker()
+            navigateToOther(picker.picker, retryFolder)
+            choose(picker, name + "." + data.suffix)
+            confirmation = findChild(picker.picker, "confirmationDialog")
+            tryCompare(confirmation, "visible", true)
+            box = testEditor.filePickerButtonBox(confirmation)
+            verify(box)
+            mouseClick(box.standardButton(Controls.DialogButtonBox.Yes))
+        }
+        respondToConfirmation(viewer, picker.dialog, false)
+        compare(receiver.requests.length, 0)
+        compare(testEditor.digest(destination), before)
+        picker = openPicker()
+        navigateToOther(picker.picker, retryFolder)
+        choose(picker, name + "." + data.suffix)
+        confirmation = findChild(picker.picker, "confirmationDialog")
+        if (confirmation && confirmation.visible) {
+            const box = testEditor.filePickerButtonBox(confirmation)
+            verify(box)
+            mouseClick(box.standardButton(Controls.DialogButtonBox.Yes))
+        }
+        respondToConfirmation(viewer, picker.dialog, true)
+        tryVerify(function() { return receiver.requests.length === 1 })
+        compare(String(receiver.requests[0].source), String(source))
+        compare(String(receiver.requests[0].destination), String(destination))
+        verify(receiver.requests[0].written)
+        if (data.kind === "frame") verify(testEditor.samePixels(destination, source))
+        else compare(testEditor.digest(destination), sourceDigest)
+        compare(testEditor.digest(source), sourceDigest)
+        picker = openPicker()
+        choose(picker, "stale-" + data.kind + "." + data.suffix)
+        tryCompare(picker.dialog.confirmation, "visible", true)
+        verify(data.kind === "frame" ? viewer.fileDialogVisible : coordinator.dialogVisible)
+        if (data.kind === "frame") viewer.imageSessionGeneration += 1
+        else coordinator.sourceGeneration += 1
+        respondToConfirmation(viewer, picker.dialog, true)
+        tryCompare(picker.dialog, "visible", false)
+        compare(receiver.requests.length, 1)
+        picker = openPicker()
+        navigateToOther(picker.picker, retryFolder)
+        choose(picker, "abandoned")
+        tryCompare(picker.dialog, "visible", false)
+        if (data.kind === "frame") viewer.imageSessionGeneration += 1
+        else coordinator.sourceGeneration += 1
+        picker = openPicker()
+        verify(picker.field.text !== "abandoned")
+        verify(String(picker.dialog.currentFolder) !== String(retryFolder))
+        mouseClick(picker.buttons.standardButton(Controls.DialogButtonBox.Cancel))
+        verify(!testEditor.exists(testEditor.destination("stale-" + data.kind + "." + data.suffix)))
+    }
+
+    function test_clearingCancelsTemporalExport_data() {
+        return [{tag: "loading", opened: false}, {tag: "open", opened: true}]
+    }
+
+    function test_clearingCancelsTemporalExport(data) {
+        const source = testEditor.image("clear-export-" + data.tag + ".png")
+        const receiver = createTemporaryObject(receiverComponent, test, {motionSource: source})
+        const viewer = createTemporaryObject(viewerComponent, test, {realFiles: true})
+        viewer.width = 900; viewer.height = 650
+        viewer.motionPhotoExportService = receiver
+        viewer.show(); viewer.requestActivate()
+        tryCompare(viewer, "active", true)
+        viewer.loadImageUrl(source, true)
+        tryCompare(findChild(viewer, "infoOverlays"), "currentFileName", "clear-export-" + data.tag + ".png")
+        const temporal = findChild(viewer, "temporalExportCoordinatorLoader")
+        temporal.requestExport("motion")
+        verify(temporal.active)
+        if (data.opened)
+            tryVerify(function() {
+                const loader = temporal.item && findChild(temporal.item, "motionExportDialogLoader")
+                return loader && loader.item && loader.item.visible
+            })
+        viewer.clearImageState()
+        verify(!temporal.active)
+        tryVerify(function() { return !viewer.fileDialogVisible })
+        compare(receiver.requests.length, 0)
+    }
+
+    function test_framePickerHoldsThePlayingFrame() {
+        const source = testEditor.image("playing-frame-source.png")
+        const receiver = createTemporaryObject(receiverComponent, test, {motionSource: source})
+        const viewer = createTemporaryObject(viewerComponent, test, {realFiles: true})
+        viewer.width = 900; viewer.height = 650
+        viewer.motionPhotoFrameSaveCoordinator = receiver
+        viewer.show(); viewer.requestActivate()
+        tryCompare(viewer, "active", true)
+        viewer.loadImageUrl(source, true)
+        tryCompare(findChild(viewer, "infoOverlays"), "currentFileName", "playing-frame-source.png")
+        const playback = Qt.createQmlObject(
+            'import QtQuick; QtObject { property bool available: true; property bool active: true; '
+            + 'property bool playing: true; property int pauseCalls: 0; '
+            + 'function pause() { pauseCalls += 1; playing = false } function stop() {} }', viewer)
+        viewer.motionPhotoSession = playback
+        viewer.openFrameSaveAsDialog()
+        compare(playback.pauseCalls, 1)
+        const frame = findChild(viewer, "frameSaveDialogLoader")
+        tryVerify(function() { return frame.item && frame.item.visible })
+        frame.item.close()
+        viewer.motionPhotoSession = null
+    }
+}

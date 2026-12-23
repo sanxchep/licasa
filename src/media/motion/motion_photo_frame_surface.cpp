@@ -8,12 +8,18 @@
 #include <QPainter>
 
 namespace Licasa {
+namespace {
+// Without a frame nothing is painted, yet an unset texture size would still
+// allocate one as large as the photo this item covers.
+constexpr QSize noFrameTexture{1, 1};
+} // namespace
 
 MotionPhotoFrameSurface::MotionPhotoFrameSurface(QQuickItem* parent) : QQuickPaintedItem(parent)
 {
     setAntialiasing(false);
     setMipmap(false);
     setOpaquePainting(false);
+    setTextureSize(noFrameTexture);
 }
 
 MotionPhotoFrameSurface::~MotionPhotoFrameSurface()
@@ -144,7 +150,7 @@ void MotionPhotoFrameSurface::clearFrame()
         frame_.reset();
     }
 
-    setTextureSize(QSize());
+    setTextureSize(noFrameTexture);
     update();
     if (changed) {
         emit frameChanged();

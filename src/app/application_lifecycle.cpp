@@ -2,6 +2,7 @@
 
 #include "app/application_settings.h"
 #include "app/window_manager.h"
+#include "platform/application_identity.h"
 
 #include <QCoreApplication>
 #include <QDebug>
@@ -16,6 +17,9 @@
 
 namespace Licasa {
 namespace {
+// How often a hidden Snap copy looks for an update or removal; nothing announces either.
+constexpr int revisionCheckMs = 10000;
+
 #ifdef Q_OS_UNIX
 volatile sig_atomic_t terminationWriteDescriptor = -1;
 
@@ -61,11 +65,11 @@ struct ApplicationLifecycle::TerminationBridge {
 ApplicationLifecycle::ApplicationLifecycle(BackgroundModeManager* backgroundModeManager,
                                            WindowManager* windowManager, QObject* parent)
     : QObject(parent), backgroundModeManager_(backgroundModeManager), windowManager_(windowManager),
-      snap_(qEnvironmentVariableIsSet("SNAP_NAME"))
+      snapDirectory_(runningSnapDirectory())
 {
     clock_.start();
-    idleTimer_.setSingleShot(true);
-    connect(&idleTimer_, &QTimer::timeout, this, &ApplicationLifecycle::observeState);
+    hiddenTimer_.setSingleShot(true);
+    connect(&hiddenTimer_, &QTimer::timeout, this, &ApplicationLifecycle::observeState);
     prepareTimer_.setSingleShot(true);
     connect(&prepareTimer_, &QTimer::timeout, this,
             [this] { (void)command(QStringLiteral("cancel-update")); });
@@ -101,7 +105,6 @@ QJsonObject ApplicationLifecycle::status() const
             {QStringLiteral("state"), stopping_   ? QStringLiteral("stopping")
                                       : prepared_ ? QStringLiteral("prepared")
                                                   : QStringLiteral("running")},
-            {QStringLiteral("idleRemainingMs"), idlePolicy_.remainingMs(clock_.elapsed())},
             {QStringLiteral("prepareLeaseRemainingMs"),
              prepareDeadlineMs_ < 0 ? -1 : qMax<qint64>(0, prepareDeadlineMs_ - clock_.elapsed())}};
 }
@@ -157,7 +160,7 @@ QJsonObject ApplicationLifecycle::command(QString operation)
             prepareTimer_.start(30000);
         }
         prepared_ = true;
-        idleTimer_.stop();
+        hiddenTimer_.stop();
         if (windowManager_) {
             windowManager_->setLaunchesAllowed(false);
             windowManager_->quiesceForLifecycle();
@@ -182,23 +185,20 @@ void ApplicationLifecycle::observeState()
     if (stopping_ || prepared_) {
         return;
     }
-    const qint64 now = clock_.elapsed();
-    const bool due =
-        idlePolicy_.observe(now, windowManager_ ? windowManager_->visibleWindowCount() : 0,
-                            backgroundModeManager_ && backgroundModeManager_->enabled(), snap_);
-    idleTimer_.stop();
-    if (due) {
+    const int visible = windowManager_ ? windowManager_->visibleWindowCount() : 0;
+    const bool background = backgroundModeManager_ && backgroundModeManager_->enabled();
+    const bool watchRevision = visible == 0 && !snapDirectory_.isEmpty();
+    const bool superseded = watchRevision && !snapRevisionIsCurrent(snapDirectory_);
+    hiddenTimer_.stop();
+    if (hiddenInstanceShouldExit(visible, background, superseded)) {
         if (!windowManager_ || windowManager_->lifecycleBusyReason().isEmpty()) {
             beginExit();
             return;
         }
-        // Busy work does not move the deadline; retry after safe completion.
-        idleTimer_.start(100);
-    } else {
-        const qint64 remaining = idlePolicy_.remainingMs(now);
-        if (remaining >= 0) {
-            idleTimer_.start(int(qMax<qint64>(1, remaining)));
-        }
+        // Retry after safe completion.
+        hiddenTimer_.start(100);
+    } else if (watchRevision) {
+        hiddenTimer_.start(revisionCheckMs);
     }
     emit stateChanged();
 }
@@ -218,7 +218,7 @@ void ApplicationLifecycle::beginExit()
         return;
     }
     stopping_ = true;
-    idleTimer_.stop();
+    hiddenTimer_.stop();
     prepareTimer_.stop();
     if (windowManager_) {
         windowManager_->setLaunchesAllowed(false);

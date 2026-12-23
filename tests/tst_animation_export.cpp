@@ -3,9 +3,11 @@
 #include "imaging/codec_plugins.h"
 #include "imaging/image_resource_policy.h"
 
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QMutexLocker>
 #include <QSettings>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -113,6 +115,35 @@ class AnimationExportTest final : public QObject {
         QVERIFY(!service.busy());
         QCOMPARE(readAll(destination), original);
         QCOMPARE(readAll(animatedGif().toLocalFile()), original);
+    }
+
+    void cancelledServiceExportLeavesTheDestination()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString destination = directory.filePath("cancelled.gif");
+        QFile existing(destination);
+        QVERIFY(existing.open(QIODevice::WriteOnly));
+        QCOMPARE(existing.write("keep-me"), qint64(7));
+        existing.close();
+
+        Licasa::AnimationExportService service(*policy_);
+        QSignalSpy completed(&service, &Licasa::AnimationExportService::exportCompleted);
+        QSignalSpy failed(&service, &Licasa::AnimationExportService::exportFailed);
+        QSignalSpy cancelled(&service, &Licasa::AnimationExportService::exportCancelled);
+        QVERIFY(!service.cancel());
+        // Held here, so the export is cancelled while it waits for the decode gate.
+        QMutexLocker gate(&policy_->processingMutex());
+        QVERIFY(service.exportCopy(animatedGif(), QUrl::fromLocalFile(destination)));
+        QVERIFY(service.cancel());
+        QTRY_COMPARE_WITH_TIMEOUT(cancelled.count(), 1, 5000);
+        QCOMPARE(completed.count(), 0);
+        QCOMPARE(failed.count(), 0);
+        QVERIFY(!service.busy());
+        QVERIFY(!service.cancel());
+        QCOMPARE(readAll(destination), QByteArray("keep-me"));
+        QCOMPARE(QDir(directory.path()).entryList(QDir::Files | QDir::Hidden),
+                 QStringList("cancelled.gif"));
     }
 
   private:

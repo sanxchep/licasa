@@ -163,7 +163,7 @@ class ByteRangeDeviceTest final : public QObject {
 
         ByteRangeDevice device(path, 0, identity->size, *identity);
         QVERIFY(!device.open(QIODevice::ReadOnly));
-        QVERIFY(device.errorString().contains(QStringLiteral("changed after Live Photo pairing")));
+        QVERIFY(device.errorString().contains(QStringLiteral("changed after it was validated")));
     }
 
     void pinnedDescriptorCannotBeRedirectedByPathReplacement()
@@ -196,7 +196,7 @@ class ByteRangeDeviceTest final : public QObject {
         // link/ctime change is detected and the pinned read fails closed.
         char byte = '\0';
         QCOMPARE(device.read(&byte, 1), qint64(-1));
-        QVERIFY(device.errorString().contains(QStringLiteral("changed after Live Photo pairing")));
+        QVERIFY(device.errorString().contains(QStringLiteral("changed after it was validated")));
         QFile current(path);
         QVERIFY(current.open(QIODevice::ReadOnly));
         QCOMPARE(current.readAll(), QByteArray("REPLACED", 8));
@@ -233,7 +233,7 @@ class ByteRangeDeviceTest final : public QObject {
 
         char byte = '\0';
         QCOMPARE(device.read(&byte, 1), qint64(-1));
-        QVERIFY(device.errorString().contains(QStringLiteral("changed after Live Photo pairing")));
+        QVERIFY(device.errorString().contains(QStringLiteral("changed after it was validated")));
     }
 
     void concurrentCancellationStopsSubsequentOperations()

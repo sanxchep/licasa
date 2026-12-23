@@ -106,6 +106,9 @@ bool decodePixels(QIODevice* device, QSize sourceSize, QSize outputSize, QImage&
     Pixel pixel{0, 0, 0, 255};
     int run = 0;
     int nextOutputY = 0;
+    // The channel count only describes the file: its chunks may still carry transparency,
+    // which the unused byte of an RGB32 raster must not hold.
+    const QRgb opaque = decoded.format() == QImage::Format_RGB32 ? 0xff000000u : 0u;
     const int sourceWidth = sourceSize.width();
     const int sourceHeight = sourceSize.height();
     const int sampleDenominator = 2 * outputSize.width();
@@ -186,11 +189,11 @@ bool decodePixels(QIODevice* device, QSize sourceSize, QSize outputSize, QImage&
                 // path: form a pixel only when this source pixel is selected.
                 if constexpr (FullWidth) {
                     if (selectedRow) {
-                        row[x] = qRgba(pixel.r, pixel.g, pixel.b, pixel.a);
+                        row[x] = qRgba(pixel.r, pixel.g, pixel.b, pixel.a) | opaque;
                         nextOutputX = x + 1;
                     }
                 } else if (selectedRow && nextOutputX < outputSize.width() && x == nextSourceX) {
-                    row[nextOutputX++] = qRgba(pixel.r, pixel.g, pixel.b, pixel.a);
+                    row[nextOutputX++] = qRgba(pixel.r, pixel.g, pixel.b, pixel.a) | opaque;
                     advanceSample();
                 }
                 run = 0;
@@ -200,7 +203,7 @@ bool decodePixels(QIODevice* device, QSize sourceSize, QSize outputSize, QImage&
             const int count = std::min(run, sourceWidth - x);
             const int spanEnd = x + count;
             if (selectedRow) {
-                const QRgb value = qRgba(pixel.r, pixel.g, pixel.b, pixel.a);
+                const QRgb value = qRgba(pixel.r, pixel.g, pixel.b, pixel.a) | opaque;
                 if constexpr (FullWidth) {
                     std::fill(row + x, row + spanEnd, value);
                     nextOutputX = spanEnd;
@@ -276,26 +279,28 @@ class QoiHandler final : public QImageIOHandler {
         if (!image || !device() || !device()->isReadable()) {
             return false;
         }
+        // An earlier failure on this device must not explain this read.
+        device()->setProperty(Licasa::ImageDecodeContract::errorProperty, {});
         Header header;
         if (!parseHeader(device()->peek(headerBytes), &header) ||
             device()->read(headerBytes).size() != headerBytes) {
-            return false;
+            return fail("The QOI header is invalid.");
         }
         const QSize requestedSize = scaledSize_.isValid() ? scaledSize_ : header.size;
         const QSize outputSize = requestedSize.boundedTo(header.size);
         if (!Licasa::ImageDecodeContract::allows(
                 requestedSize, Licasa::ImageDecodeContract::pixelBudget(device()))) {
-            return false;
+            return fail(overLimit);
         }
         const quint64 outputBytes = quint64(requestedSize.width()) * requestedSize.height() * 4;
         const int allocationMiB = QImageReader::allocationLimit();
         if (allocationMiB > 0 && outputBytes > quint64(allocationMiB) * 1024 * 1024) {
-            return false;
+            return fail(overLimit);
         }
         QImage decoded(outputSize,
                        header.channels == 4 ? QImage::Format_ARGB32 : QImage::Format_RGB32);
         if (decoded.isNull()) {
-            return false;
+            return fail("QOI cannot allocate this image.");
         }
 
         const bool decodedPixels =
@@ -303,7 +308,10 @@ class QoiHandler final : public QImageIOHandler {
                 ? decodePixels<true>(device(), header.size, outputSize, decoded)
                 : decodePixels<false>(device(), header.size, outputSize, decoded);
         if (!decodedPixels) {
-            return false;
+            // A cancelled read is not a failure worth reporting.
+            return Licasa::ImageDecodeContract::cancelled(device())
+                       ? false
+                       : fail("The QOI image data is truncated or damaged.");
         }
         decoded.setColorSpace(
             QColorSpace(header.colorSpace == 1 ? QColorSpace::SRgbLinear : QColorSpace::SRgb));
@@ -314,6 +322,17 @@ class QoiHandler final : public QImageIOHandler {
     }
 
   private:
+    static constexpr char overLimit[] =
+        "QOI cannot decode this image within the selected image limit.";
+
+    // The application shows this instead of Qt's "Unable to read image data".
+    bool fail(const char* message)
+    {
+        device()->setProperty(Licasa::ImageDecodeContract::errorProperty,
+                              QString::fromLatin1(message));
+        return false;
+    }
+
     QSize scaledSize_;
 };
 

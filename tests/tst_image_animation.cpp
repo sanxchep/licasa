@@ -11,6 +11,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <memory>
+#include <tuple>
 
 namespace {
 QUrl gif()
@@ -143,6 +144,48 @@ class ImageAnimationTest final : public QObject {
         QTRY_VERIFY_WITH_TIMEOUT(!viewer.animation->playing(), 5000);
         QCOMPARE(viewer.animation->currentFrame(), 2);
         QCOMPARE(frames.count(), 5); // frames 1,2 then 0,1,2 for the second play
+        QVERIFY(viewer.animation->error().isEmpty());
+
+        // A seek after the last loop starts the loop count over.
+        viewer.animation->seekFrame(1);
+        QTRY_COMPARE_WITH_TIMEOUT(viewer.animation->currentFrame(), 1, 5000);
+        frames.clear();
+        viewer.animation->setPlaying(true);
+        QTRY_VERIFY_WITH_TIMEOUT(!viewer.animation->playing(), 5000);
+        QCOMPARE(viewer.animation->currentFrame(), 2);
+        QCOMPARE(frames.count(), 4); // frame 2 then 0,1,2
+    }
+    void seekKeepsThePictureUntilTheNextOneIsReady()
+    {
+        Viewer viewer;
+        viewer.animation->setSource(jxl("animated.jxl"));
+        viewer.animation->setPlaying(false);
+        viewer.animation->setActive(true);
+        QTRY_COMPARE_WITH_TIMEOUT(viewer.animation->currentFrame(), 0, 5000);
+
+        // A step forward reads on; a step back opens the file again. Neither
+        // may blank the picture. Nothing decodes while the gate is held.
+        for (const auto& [from, to, red] :
+             {std::tuple{0, 1, -1}, std::tuple{1, 2, 89}, std::tuple{2, 0, 31}}) {
+            const QUrl shown = viewer.animation->frameSource();
+            const QImage picture = viewer.frame();
+            QSignalSpy frames(viewer.animation, &Licasa::ImageAnimation::frameChanged);
+            viewer.policy.processingMutex().lock();
+            viewer.animation->seekFrame(to);
+            viewer.animation->seekFrame(to);
+            QTest::qWait(100);
+            const bool held = viewer.animation->currentFrame() == from &&
+                              viewer.animation->frameSource() == shown &&
+                              viewer.frame() == picture && frames.count() == 0;
+            viewer.policy.processingMutex().unlock();
+            QVERIFY(held);
+            QTRY_COMPARE_WITH_TIMEOUT(viewer.animation->currentFrame(), to, 5000);
+            QCOMPARE(frames.count(), 1);
+            QVERIFY(viewer.frame() != picture);
+            if (red >= 0) {
+                QCOMPARE(viewer.frame().pixelColor(64, 48).red(), red);
+            }
+        }
         QVERIFY(viewer.animation->error().isEmpty());
     }
     void changedLimitAndMalformedAnimationFailCleanly()

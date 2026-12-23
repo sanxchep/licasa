@@ -62,6 +62,11 @@ inline constexpr char scaledDecodePixelBudgetProperty[] = "_licasaScaledDecodePi
 inline constexpr char boundedJp2ScaleProperty[] = "_licasaBoundedJp2Scale";
 inline constexpr char cancellationProperty[] = "_licasaCancellation";
 inline constexpr char errorProperty[] = "_licasaCodecError";
+// The error's message and argument apart, and the suffix of an input without a file name:
+// what a decoder worker and the application exchange about a reader.
+inline constexpr char errorSourceProperty[] = "_licasaCodecErrorSource";
+inline constexpr char errorArgumentProperty[] = "_licasaCodecErrorArgument";
+inline constexpr char sourceSuffixProperty[] = "_licasaSourceSuffix";
 inline constexpr char fullDetailProperty[] = "_licasaFullDetail";
 inline constexpr char rawFastDevelopmentProperty[] = "_licasaRawFastDevelopment";
 inline constexpr char rawInteractiveDevelopmentProperty[] = "_licasaRawInteractiveDevelopment";
@@ -148,12 +153,13 @@ inline QImage readRaster(QImageReader& reader)
         reader.setScaledSize(QSize());
     }
     QImage image = reader.read();
+    // Scaling to the native size keeps the palette raster, so complete it first.
+    completePalette(image);
     if (scale) {
         reader.setScaledSize(scaled);
         // Qt scales before it turns.
         return smoothScaled(image, turned && reader.autoTransform() ? scaled.transposed() : scaled);
     }
-    completePalette(image);
     return image;
 }
 

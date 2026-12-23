@@ -3,6 +3,7 @@
 
 import hashlib
 import importlib.util
+import io
 import os
 from pathlib import Path
 import shutil
@@ -18,6 +19,17 @@ sys.path.insert(0, str(ROOT / "tools"))
 spec = importlib.util.spec_from_file_location("appimage_packager", ROOT / "tools/package_appimage.py")
 packager = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(packager)
+
+
+class FakeDownload(io.BytesIO):
+    """A response body whose served byte count stays readable after its context closes."""
+
+    served = 0
+
+    def read(self, size=-1):
+        block = super().read(size)
+        self.served += len(block)
+        return block
 
 
 class AppImagePackagingTests(unittest.TestCase):
@@ -202,6 +214,36 @@ class AppImagePackagingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Offline AppImage tool missing"):
                 packager.fetch_tools(self.work / "empty-tools", offline=True)
             download.assert_not_called()
+
+    def fetch_fake_tool(self, response, *, limit, digest):
+        name = "linuxdeploy-x86_64.AppImage"
+        with patch.object(packager, "TOOLS", {name: (f"https://tools.invalid/{name}", digest)}), \
+                patch.object(packager, "MAX_TOOL_BYTES", limit), \
+                patch.object(packager, "urlopen", return_value=response):
+            packager.fetch_tools(self.work / "fetched-tools")
+        return self.work / "fetched-tools" / name
+
+    def test_download_exactly_at_the_size_limit_is_installed_as_an_executable(self):
+        payload = bytes(range(256)) * 16
+        tool = self.fetch_fake_tool(FakeDownload(payload), limit=len(payload),
+                                    digest=hashlib.sha256(payload).hexdigest())
+        self.assertEqual(tool.read_bytes(), payload)
+        self.assertTrue(os.access(tool, os.X_OK))
+        self.assertEqual([path.name for path in tool.parent.iterdir()], [tool.name])
+
+    def test_download_over_the_size_limit_is_refused_and_not_read_further(self):
+        payload = bytes(range(256)) * 40
+        response = FakeDownload(payload)
+        with self.assertRaisesRegex(RuntimeError, "Oversized AppImage tool"):
+            # The digest is correct, so only the length can refuse this download.
+            self.fetch_fake_tool(response, limit=4096, digest=hashlib.sha256(payload).hexdigest())
+        self.assertLessEqual(response.served, 4097)
+        self.assertEqual(list((self.work / "fetched-tools").iterdir()), [])
+
+    def test_checksum_mismatch_within_the_size_limit_still_leaves_no_tool(self):
+        with self.assertRaisesRegex(RuntimeError, "Checksum mismatch for linuxdeploy"):
+            self.fetch_fake_tool(FakeDownload(b"unexpected tool"), limit=4096, digest="0" * 64)
+        self.assertEqual(list((self.work / "fetched-tools").iterdir()), [])
 
     def test_native_debian_launcher_is_normalized_before_portable_assembly(self):
         self.write(self.payload / "usr/bin/licasa.bin", b"native actual ELF fixture")

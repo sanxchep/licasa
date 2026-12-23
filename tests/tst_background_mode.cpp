@@ -17,10 +17,11 @@
 #include <memory>
 
 namespace {
-constexpr std::array<const char*, 9> environmentNames{
-    "HOME",           "XDG_CONFIG_HOME",  "SNAP_NAME",     "SNAP_INSTANCE_NAME",
-    "SNAP_USER_DATA", "SNAP_USER_COMMON", "SNAP_REVISION", "APPIMAGE",
-    "APPDIR"};
+constexpr std::array<const char*, 10> environmentNames{"HOME",           "XDG_CONFIG_HOME",
+                                                       "SNAP_NAME",      "SNAP_INSTANCE_NAME",
+                                                       "SNAP_USER_DATA", "SNAP_USER_COMMON",
+                                                       "SNAP_REVISION",  "APPIMAGE",
+                                                       "APPDIR",         "SNAP"};
 
 QString preferenceKey()
 {
@@ -196,6 +197,36 @@ class BackgroundModeTests final : public QObject {
         QCOMPARE(changed.size(), 2);
     }
 
+    void unsavedChoiceLeavesSettingAndStartupEntryAsBefore_data()
+    {
+        QTest::addColumn<bool>("enable");
+        QTest::newRow("turning on") << true;
+        QTest::newRow("turning off") << false;
+    }
+
+    // UI-I02: a choice that cannot be saved changes neither the reported state nor login start.
+    void unsavedChoiceLeavesSettingAndStartupEntryAsBefore()
+    {
+        QFETCH(bool, enable);
+        const QString preferences = QSettings().fileName();
+        if (!enable) {
+            Licasa::BackgroundModeManager earlier;
+            earlier.setEnabled(true);
+            QVERIFY(earlier.enabled());
+        }
+        QFile::remove(preferences);
+        QVERIFY(QDir().mkpath(preferences)); // Nothing can be saved over a directory.
+        Licasa::BackgroundModeManager manager;
+        QSignalSpy changed(&manager, &Licasa::BackgroundModeManager::enabledChanged);
+        QSignalSpy errors(&manager, &Licasa::BackgroundModeManager::errorOccurred);
+        QTest::ignoreMessage(QtWarningMsg, "Could not persist the background preference.");
+        manager.setEnabled(enable);
+        QCOMPARE(errors.size(), 1);
+        QCOMPARE(changed.size(), 0);
+        QCOMPARE(manager.enabled(), !enable);
+        QCOMPARE(QFileInfo::exists(entryPath()), !enable);
+    }
+
     void unaskedLegacyEntryOnlyRetiredForExactInstallation()
     {
         const QString path = home_->filePath(QStringLiteral("config/autostart/licasa.desktop"));
@@ -295,6 +326,57 @@ class BackgroundModeTests final : public QObject {
         reverted.syncAutostart();
         QVERIFY(!reverted.enabled());
         QVERIFY(!QFileInfo::exists(entryPath()));
+    }
+
+    // Snap settings move to SNAP_USER_COMMON once, and a revision's older copy never replaces
+    // them.
+    void snapSettingsMoveToTheSharedLocationOnce()
+    {
+        const auto save = [](const QString& value) {
+            QSettings settings;
+            settings.setValue(QStringLiteral("viewer/marker"), value);
+            settings.sync();
+        };
+        const auto marker = [] {
+            return QSettings().value(QStringLiteral("viewer/marker")).toString();
+        };
+        save(QStringLiteral("first-revision"));
+        const QString revisionFile = QSettings().fileName();
+        Licasa::useSharedSnapSettings(); // Outside a Snap nothing moves.
+        QCOMPARE(QSettings().fileName(), revisionFile);
+
+        const QString common = home_->filePath(QStringLiteral("snap/common"));
+        qputenv("SNAP", QFile::encodeName(
+                            QFileInfo(QCoreApplication::applicationFilePath()).absolutePath()));
+        qputenv("SNAP_USER_COMMON", common.toUtf8());
+        Licasa::useSharedSnapSettings();
+        const QString sharedFile = QSettings().fileName();
+        QVERIFY(sharedFile.startsWith(common + QStringLiteral("/.config/")));
+        QCOMPARE(marker(), QStringLiteral("first-revision"));
+
+        save(QStringLiteral("chosen-later"));
+        // The next start finds its revision's own file again, as snapd copied it.
+        QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope,
+                           home_->filePath(QStringLiteral("config")));
+        QCOMPARE(marker(), QStringLiteral("first-revision"));
+        Licasa::useSharedSnapSettings();
+        QCOMPARE(QSettings().fileName(), sharedFile);
+        QCOMPARE(marker(), QStringLiteral("chosen-later"));
+    }
+
+    void unwritableSharedSnapSettingsAreReported()
+    {
+        QSettings settings;
+        settings.setValue(QStringLiteral("viewer/marker"), QStringLiteral("kept"));
+        settings.sync();
+        const QString common = home_->filePath(QStringLiteral("snap/common"));
+        QVERIFY(writeFile(common + QStringLiteral("/.config"), "not a directory"));
+        qputenv("SNAP", QFile::encodeName(
+                            QFileInfo(QCoreApplication::applicationFilePath()).absolutePath()));
+        qputenv("SNAP_USER_COMMON", common.toUtf8());
+        QTest::ignoreMessage(QtWarningMsg,
+                             "Could not copy the settings to their shared Snap location.");
+        Licasa::useSharedSnapSettings();
     }
 
     void coinstalledPortableCopiesKeepSeparateConsent()

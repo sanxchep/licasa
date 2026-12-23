@@ -185,14 +185,30 @@ def install_libyuv(build, source, prefix, version):
         "Libs: -L${libdir} -lyuv\nCflags: -I${includedir}\n")
 
 
+def refresh_source_copy(pinned, copy, identity):
+    """Keep the patched copy of a pinned tree only while its inputs are unchanged."""
+    stamp = copy.with_name(copy.name + ".identity")
+    if copy.exists() and stamp.is_file() and stamp.read_text() == identity:
+        return False
+    stamp.unlink(missing_ok=True)
+    if copy.exists():
+        shutil.rmtree(copy)
+    shutil.copytree(pinned, copy, ignore=shutil.ignore_patterns(".git"))
+    stamp.write_text(identity)
+    return True
+
+
 def build_rawspeed3(source, build, prefix, spec, jobs):
     """Build LibRaw's pinned RawSpeed3 wrapper in this codec prefix only."""
     if shutil.which("xmllint") is None:
         raise RuntimeError("xmllint is required to validate the pinned RawSpeed3 camera data")
     pinned = build.parent / "rawspeed3-pinned"
     rawspeed_source = build / "rawspeed3-source"
-    if not rawspeed_source.exists():
-        shutil.copytree(pinned, rawspeed_source, ignore=shutil.ignore_patterns(".git"))
+    # A reused work directory must not build an earlier pin while sources.json
+    # records the current one.
+    identity = json.dumps([spec["version"], spec["rawspeed3"]], sort_keys=True)
+    if refresh_source_copy(pinned, rawspeed_source, identity):
+        shutil.rmtree(build / "rawspeed3-build", ignore_errors=True)
     patch_dir = source / "RawSpeed3/patches"
     camera_header = rawspeed_source / "src/librawspeed/metadata/CameraMetaData.h"
     camera_patch = patch_dir / "01.CameraMeta-extensibility.patch"

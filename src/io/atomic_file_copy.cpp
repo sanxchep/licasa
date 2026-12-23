@@ -1,9 +1,10 @@
 #include "io/atomic_file_copy.h"
 
+#include "io/checked_save_file.h"
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
-#include <QSaveFile>
 
 #include <algorithm>
 #include <array>
@@ -28,7 +29,8 @@ bool destinationAliasesSource(const QString& destinationPath, const QString& sou
 }
 
 QString copyFileRangeAtomically(QFile& source, const ExternalFileIdentity& identity,
-                                CheckedByteRange range, const QString& destinationPath)
+                                CheckedByteRange range, const QString& destinationPath,
+                                const CopyControl& control)
 {
     const auto unchanged = [&]() {
         const auto current = externalFileIdentity(source);
@@ -52,34 +54,49 @@ QString copyFileRangeAtomically(QFile& source, const ExternalFileIdentity& ident
         return QCoreApplication::translate("AtomicFileCopy", "Unable to seek the export source.");
     }
 
-    QSaveFile output(destinationPath);
+    CheckedSaveFile output(destinationPath);
     output.setDirectWriteFallback(false);
+    output.setCancellation(control.cancelled);
     if (!output.open(QIODevice::WriteOnly)) {
-        return output.errorString();
+        return output.failureReason();
     }
+    const auto cancelled = [&control]() {
+        return control.cancelled && control.cancelled->load(std::memory_order_relaxed);
+    };
+    const QString cancelledError =
+        QCoreApplication::translate("AtomicFileCopy", "The export was cancelled.");
 
     std::array<char, 256 * 1024> buffer;
     quint64 remaining = range.length;
     while (remaining > 0) {
+        if (cancelled()) {
+            output.cancelWriting();
+            return cancelledError;
+        }
         const qint64 request = qint64(std::min<quint64>(remaining, buffer.size()));
         if (!unchanged() || source.read(buffer.data(), request) != request) {
             output.cancelWriting();
             return changedError;
         }
         if (output.write(buffer.data(), request) != request) {
-            const QString error = output.errorString();
+            const QString error = output.failureReason();
             output.cancelWriting();
-            return error.isEmpty() ? QCoreApplication::translate("AtomicFileCopy",
-                                                                 "Unable to write the export.")
-                                   : error;
+            return error;
         }
         remaining -= quint64(request);
+        if (control.progress) {
+            control.progress(range.length - remaining, range.length);
+        }
     }
     if (!unchanged()) {
         output.cancelWriting();
         return changedError;
     }
-    if (!output.commit()) {
+    if (cancelled()) {
+        output.cancelWriting();
+        return cancelledError;
+    }
+    if (!output.commitChecked()) {
         return output.errorString();
     }
     return {};

@@ -1,9 +1,13 @@
 #pragma once
 
+#include "imaging/still_source_stamp.h"
+
 #include <QObject>
 #include <QSize>
 #include <QUrl>
 #include <QVariantMap>
+
+#include <optional>
 
 namespace Licasa {
 
@@ -20,9 +24,7 @@ class ImageProbe final : public QObject {
     Q_INVOKABLE QVariantMap inspect(const QUrl& url) const;
 
   private:
-    mutable QString lastProbePath_;
-    mutable qint64 lastProbeBytes_ = -1;
-    mutable qint64 lastProbeModified_ = -1;
+    mutable std::optional<StillSourceStamp> lastProbeSource_;
     mutable quint64 lastProbeBudget_ = 0;
     mutable QVariantMap lastProbe_;
     ImageResourcePolicy& resourcePolicy_;

@@ -64,9 +64,11 @@ TemporalControls {
             && temporalControls.motionSession.durationMs > 0
         : temporalControls.animationController
             && temporalControls.animationController.frameCount > 1
-    canStep: !motionMode
-        && temporalControls.animationController
-        && temporalControls.animationController.frameCount > 1
+    canStep: motionMode
+        ? temporalControls.motionSession.active && temporalControls.motionSession.seekable
+        : temporalControls.animationController
+            && temporalControls.animationController.frameCount > 1
+    loading: motionMode && temporalControls.motionSession.loading === true
     saveFrameVisible: motionMode
         && temporalControls.motionSession.active
     canSaveFrame: saveFrameVisible
@@ -91,6 +93,14 @@ TemporalControls {
         ? temporalControls.preferredCoverFrameCoordinator.hasPreferred : false
     currentIsPreferredCover: temporalControls.preferredCoverFrameCoordinator
         ? temporalControls.preferredCoverFrameCoordinator.currentIsPreferred : false
+    coverRemovesOnPress: temporalControls.preferredCoverFrameCoordinator
+        ? temporalControls.preferredCoverFrameCoordinator.currentIsPreferred
+            || (!temporalControls.preferredCoverFrameCoordinator.canSetCurrent
+                && temporalControls.preferredCoverFrameCoordinator.hasPreferred)
+        : false
+    coverMarkerPosition: temporalControls.preferredCoverFrameCoordinator
+        && temporalControls.preferredCoverFrameCoordinator.preferredPosition !== undefined
+        ? temporalControls.preferredCoverFrameCoordinator.preferredPosition : -1
     position: motionMode
         ? (temporalControls.motionSession.durationMs > 0
             ? Math.max(0.0, Math.min(1.0,
@@ -145,10 +155,14 @@ TemporalControls {
     }
 
     onStepRequested: function(delta) {
-        if (!interactionEnabled || motionMode)
+        if (!interactionEnabled || !canStep)
             return
-        if (!temporalControls.animationController || temporalControls.animationController.frameCount <= 1)
+        // Stepping is for looking at single frames, so playback stops.
+        if (motionMode) {
+            temporalControls.motionSession.step(delta)
             return
+        }
+        temporalControls.animationController.playing = false
         const lastFrame = temporalControls.animationController.frameCount - 1
         const frame = Math.max(0, Math.min(
             lastFrame, temporalControls.animationController.currentFrame + delta))

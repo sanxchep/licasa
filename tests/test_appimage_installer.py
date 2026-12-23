@@ -19,7 +19,7 @@ INSTALLER = ROOT / "packaging/install-licasa-appimage.sh"
 BASH = shutil.which("bash")
 sys.path.insert(0, str(ROOT / "tools"))
 from lifecycle_update import InstallationGate, recover_appimage, start_identity
-from process_fixture import start_fixture, stop_fixture, wait_for_message
+from process_fixture import install_idle_executable, start_fixture, stop_fixture, wait_for_message
 
 
 class AppImageInstallerTests(unittest.TestCase):
@@ -193,6 +193,22 @@ fi
         self.assertIn("Another Licasa installation", result.stderr)
         self.assert_preserved(paths)
 
+    def test_interrupted_preparation_does_not_block_the_next_install(self):
+        self.existing_installation()
+        # Terminate the installer once preparation is recorded, as Ctrl-C does
+        # while it waits for Licasa to stop.
+        self.write_tool("python3", f'''status=0
+"{sys.executable}" "$@" || status=$?
+if [[ " $* " == *" prepare "* && ! -e "$TMPDIR/failure-fired" ]]; then
+  touch "$TMPDIR/failure-fired"
+  kill -TERM "$PPID"
+fi
+exit "$status"
+''')
+        self.assertNotEqual(self.run_installer().returncode, 0)
+        retried = self.run_installer()
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+
     def test_failed_rollback_preserves_recovery_files(self):
         paths = self.existing_installation()
         real_mv = shutil.which("mv")
@@ -303,6 +319,7 @@ exec "{real_mv}" "$@"
             (target / name).unlink()
         desktop = data / "applications/licasa-appimage.desktop"
         desktop.write_text(desktop.read_text().replace('Exec=bash "', 'Exec="')
+                           .replace("AppRun\" %F\n", "AppRun\" %f\n")
                            .replace("Name=Licasa\n", "Name=Licasa (AppImage)\n")
                            .replace(f"Icon={data}/icons/hicolor/512x512/apps/licasa-appimage.png",
                                     "Icon=licasa-appimage"))
@@ -316,7 +333,7 @@ exec "{real_mv}" "$@"
         target = self.user_home / ".local/opt/licasa-appimage"
         shutil.rmtree(target / "usr/libexec")
         shutil.rmtree(target.parent / ".licasa-appimage.licasa-lifecycle")
-        shutil.copy2("/bin/sleep", target / "usr/bin/licasa")
+        legacy_runtime = install_idle_executable(target / "usr/bin/licasa")
         download = self.work / "download"
         download.mkdir()
         standalone = download / "install-licasa-appimage.sh"
@@ -328,7 +345,8 @@ exec "{real_mv}" "$@"
         foreign.write_text("foreign startup")
         paths = {path: path.read_bytes() for path in self.user_home.rglob("*")
                  if path.is_file() and ".local/state" not in str(path)}
-        process = start_fixture(self, [str(target / "usr/bin/licasa"), "60"])
+        process = start_fixture(self, legacy_runtime)
+        wait_for_message(process)
         completed = subprocess.run([BASH, str(standalone), "--uninstall"], env=self.environment,
                                    capture_output=True, text=True, timeout=10)
         self.assertNotEqual(completed.returncode, 0)
@@ -541,6 +559,38 @@ app.launch([Gio.File.new_for_path(sys.argv[2])], None)
         self.assertIn("fixture extraction failed", result.stderr)
         self.assertEqual(outside.read_text(), "keep this")
 
+    def test_logging_refuses_directories_that_others_can_change(self):
+        # Writable parents only matter where others can reach them, and TMPDIR may sit
+        # inside a private directory: build this tree under the sticky /tmp.
+        reachable = tempfile.TemporaryDirectory(prefix="licasa-log-test-", dir="/tmp")
+        self.addCleanup(reachable.cleanup)
+        base = Path(reachable.name)
+        base.chmod(0o755)
+        home = base / "home with spaces"
+        state = home / "state with spaces"
+        folder = state / "licasa"
+        folder.mkdir(parents=True)
+        for unsafe in (folder, state, home):
+            with self.subTest(writable=unsafe.name):
+                unsafe.chmod(0o777)
+                result = self.run_installer(EXTRACTION_FAILURE="1", XDG_STATE_HOME=str(state))
+                unsafe.chmod(0o755)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Could not retain an installation log", result.stderr)
+                self.assertIn("fixture extraction failed", result.stderr)
+                self.assertFalse((folder / "installation.log").exists())
+        with self.subTest(linked="parent"):
+            linked = base / "linked state"
+            linked.symlink_to(state)
+            result = self.run_installer(EXTRACTION_FAILURE="1", XDG_STATE_HOME=str(linked))
+            self.assertIn("Could not retain an installation log", result.stderr)
+            self.assertFalse((folder / "installation.log").exists())
+        with self.subTest(allowed="sticky parent"):
+            state.chmod(0o1777)
+            result = self.run_installer(EXTRACTION_FAILURE="1", XDG_STATE_HOME=str(state))
+            self.assertNotIn("Could not retain an installation log", result.stderr)
+            self.assertIn("fixture extraction failed", (folder / "installation.log").read_text())
+
     def test_missing_system_tool_has_explanation(self):
         limited_tools = self.work / "limited-tools"
         limited_tools.mkdir()
@@ -584,7 +634,7 @@ app.launch([Gio.File.new_for_path(sys.argv[2])], None)
             self.assertNotIn("/unrelated/developer", library_path)
             self.assertIn("squashfs-root/usr/lib/licasa/lib:", library_path)
         launcher = self.user_home / ".local/share/applications/licasa-appimage.desktop"
-        self.assertIn(f'Exec=bash "{self.user_home}/.local/opt/licasa-appimage/AppRun" %f',
+        self.assertIn(f'Exec=bash "{self.user_home}/.local/opt/licasa-appimage/AppRun" %F',
                       launcher.read_text())
 
     def test_desktop_cache_failure_reports_success_with_warning(self):

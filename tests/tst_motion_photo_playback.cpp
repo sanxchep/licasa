@@ -352,6 +352,19 @@ static QJsonObject processMemory()
     return result;
 }
 
+static PhotoAssetInfo portableAsset(const QString& name)
+{
+    const QString path = QStringLiteral(LICASA_TEST_ASSET_DIR "/modern/motion/") + name;
+    PhotoAssetInfo asset;
+    if (QFileInfo(path).isFile()) {
+        asset.kind = PhotoAssetKind::MotionPhoto;
+        asset.sourceUrl = QUrl::fromLocalFile(path);
+        asset.motion =
+            MotionComponent{{0, quint64(QFileInfo(path).size())}, QStringLiteral("video/mp4"), {}};
+    }
+    return asset;
+}
+
 class MotionPhotoPlaybackTest final : public QObject {
     Q_OBJECT
   private slots:
@@ -387,6 +400,7 @@ class MotionPhotoPlaybackTest final : public QObject {
         playback.play(asset);
         QTRY_COMPARE(changes.count(), 1);
         QVERIFY(!playback.error().isEmpty());
+        QCOMPARE(playback.failure(), MotionPhotoFailure::Unreadable);
         QTemporaryFile file;
         QVERIFY(file.open());
         QCOMPARE(file.write("bad media", 9), qint64(9));
@@ -426,11 +440,13 @@ class MotionPhotoPlaybackTest final : public QObject {
         playback.play(asset);
         QTRY_VERIFY(!playback.error().isEmpty());
         QVERIFY(playback.error().contains(QStringLiteral("busy")));
+        QCOMPARE(playback.failure(), MotionPhotoFailure::Busy);
         policy.processingMutex().unlock();
         QSignalSpy changes(&playback, &MotionPhotoPlayback::changed);
         playback.play(asset);
         QTRY_VERIFY_WITH_TIMEOUT(changes.count() > 0 && !playback.active(), 12000);
         QVERIFY(!playback.error().isEmpty());
+        QCOMPARE(playback.failure(), MotionPhotoFailure::Unreadable);
         QVERIFY(policy.processingMutex().tryLock());
         policy.processingMutex().unlock();
     }
@@ -574,10 +590,292 @@ class MotionPhotoPlaybackTest final : public QObject {
         policy.processingMutex().unlock();
     }
 
+    void frameSteppingShowsNeighbouringFrames_data() { portableBoundedPlayback_data(); }
+
+    void frameSteppingShowsNeighbouringFrames()
+    {
+        QFETCH(QString, name);
+        const PhotoAssetInfo asset = portableAsset(name);
+        QVERIFY(asset.motion.has_value());
+        ViewerPreferences preferences;
+        preferences.setMaximumImageMegapixels(25);
+        ImageResourcePolicy policy(preferences);
+        MotionPhotoPlayback playback(policy);
+        MotionPhotoFrameRaster frame;
+        playback.setFrameReadyCallback([&](auto value) { frame = std::move(value); });
+        const auto stepped = [&](int direction, int timeoutMs = 5000) {
+            const qint64 before = frame.timestampUs;
+            playback.step(direction);
+            return QTest::qWaitFor([&] { return frame.timestampUs != before; }, timeoutMs);
+        };
+        playback.play(asset);
+        QTRY_VERIFY_WITH_TIMEOUT(frame.isValid() || !playback.error().isEmpty(), 10000);
+        QVERIFY2(playback.error().isEmpty(), qPrintable(playback.error()));
+
+        // Stepping while playing pauses on a neighbouring frame and stays there.
+        playback.step(1);
+        QVERIFY(!playback.playing());
+        QTest::qWait(500);
+        const qint64 held = frame.timestampUs;
+        QTest::qWait(300);
+        QVERIFY(!playback.playing());
+        QCOMPARE(frame.timestampUs, held);
+
+        frame = {};
+        playback.seek(800);
+        QTRY_VERIFY_WITH_TIMEOUT(frame.isValid() && frame.timestampUs >= 800000, 10000);
+        const MotionPhotoFrameRaster anchor = frame;
+        QVERIFY(stepped(1));
+        const MotionPhotoFrameRaster next = frame;
+        const qint64 frameUs = next.timestampUs - anchor.timestampUs;
+        QVERIFY(frameUs > 0 && frameUs <= 200000);
+        QVERIFY(!playback.playing());
+        QCOMPARE(playback.position(), next.timestampUs / 1000);
+        const auto captured = playback.captureCurrentFrame();
+        QVERIFY(captured.has_value());
+        QCOMPARE(captured->timestampUs, next.timestampUs);
+        QVERIFY(stepped(1));
+        QVERIFY(qAbs(frame.timestampUs - next.timestampUs - frameUs) <= 2);
+        QVERIFY(stepped(-1));
+        QCOMPARE(frame.timestampUs, next.timestampUs);
+        QVERIFY2(frame.rgba8888 == next.rgba8888, "Stepping back showed different pixels");
+        QVERIFY(stepped(-1));
+        QCOMPARE(frame.timestampUs, anchor.timestampUs);
+        QVERIFY2(frame.rgba8888 == anchor.rgba8888, "Stepping back showed different pixels");
+
+        // A stored cover is the stepped position; seeking there shows that frame.
+        QVERIFY(stepped(1));
+        const qint64 cover = playback.position();
+        frame = {};
+        playback.seek(1500);
+        QTRY_VERIFY_WITH_TIMEOUT(frame.isValid() && frame.timestampUs >= 1400000, 10000);
+        playback.seek(cover);
+        QTRY_VERIFY_WITH_TIMEOUT(frame.timestampUs == next.timestampUs, 10000);
+
+        // There is nothing before the first frame.
+        playback.seek(0);
+        QTRY_VERIFY_WITH_TIMEOUT(frame.timestampUs == 0, 10000);
+        QVERIFY(!stepped(-1, 500));
+
+        // Stepping stops at the last frame and still goes back from there.
+        playback.seek(playback.duration() - 200);
+        QTRY_VERIFY_WITH_TIMEOUT(frame.timestampUs >= (playback.duration() - 200) * 1000 - frameUs,
+                                 10000);
+        int steps = 0;
+        while (steps < 20 && stepped(1, 3000)) {
+            ++steps;
+        }
+        QVERIFY(steps > 0 && steps < 20);
+        const qint64 last = frame.timestampUs;
+        QVERIFY(last + frameUs >= playback.duration() * 1000 - 2000);
+        QVERIFY(playback.error().isEmpty());
+        QVERIFY(stepped(-1));
+        QVERIFY(frame.timestampUs < last);
+
+        // Stepping back after playback ran to the end starts from the last
+        // frame, not from the start of the video.
+        playback.resume();
+        QTRY_VERIFY_WITH_TIMEOUT(playback.playing(), 2000);
+        playback.seek(playback.duration() - 200);
+        QTRY_VERIFY_WITH_TIMEOUT(!playback.playing() && frame.timestampUs == last, 5000);
+        QVERIFY(stepped(-1));
+        QVERIFY2(qAbs(frame.timestampUs - (last - frameUs)) <= 2,
+                 qPrintable(QString::number(frame.timestampUs)));
+        QCOMPARE(playback.position(), frame.timestampUs / 1000);
+
+        // Play continues from the frame on screen.
+        const qint64 shown = frame.timestampUs;
+        frame = {};
+        playback.resume();
+        QTRY_VERIFY_WITH_TIMEOUT(playback.playing(), 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(frame.isValid(), 2000);
+        QVERIFY(frame.timestampUs >= shown);
+        playback.stop();
+        QTRY_VERIFY(!playback.active());
+        QVERIFY(policy.processingMutex().tryLock());
+        policy.processingMutex().unlock();
+    }
+
+    void steppingPastTheLastFrameOfALongerContainerKeepsIt()
+    {
+        // Phone videos often carry sound that runs longer than the pictures.
+        // Lasting two seconds longer on the last frame lengthens the container
+        // the same way without moving any frame.
+        const PhotoAssetInfo original = portableAsset(QStringLiteral("qt-runtime-0deg.mp4"));
+        QFile source(original.sourceUrl.toLocalFile());
+        QVERIFY(source.open(QIODevice::ReadOnly));
+        QByteArray video = source.readAll();
+        const auto read32 = [&](qsizetype offset) {
+            return qFromBigEndian<quint32>(video.constData() + offset);
+        };
+        const auto write32 = [&](qsizetype offset, quint32 value) {
+            qToBigEndian(value, video.data() + offset);
+        };
+        // Duration fields of the movie, track, media and edit list boxes.
+        for (const auto& [box, offset] : {std::pair{"mvhd", 20}, std::pair{"tkhd", 24},
+                                          std::pair{"mdhd", 20}, std::pair{"elst", 12}}) {
+            const qsizetype type = video.indexOf(box);
+            QVERIFY(type > 0);
+            QCOMPARE(video.at(type + 4), char(0)); // version 0: 32-bit fields
+            write32(type + offset, read32(type + offset) * 2);
+        }
+        // The sample times: 60 equal frames become 59 and one long one.
+        const qsizetype stts = video.indexOf("stts");
+        QVERIFY(stts > 0);
+        QCOMPARE(read32(stts + 8), quint32(1));
+        QCOMPARE(read32(stts + 12), quint32(60));
+        const quint32 delta = read32(stts + 16);
+        write32(stts + 8, 2);
+        write32(stts + 12, 59);
+        QByteArray lastRun(8, '\0');
+        qToBigEndian(quint32(1), lastRun.data());
+        qToBigEndian(quint32(61 * delta), lastRun.data() + 4);
+        video.insert(stts + 20, lastRun);
+        // The eight new bytes come out of the free box after moov, so that the
+        // pictures stay where the chunk offsets expect them.
+        for (const char* box : {"moov", "trak", "mdia", "minf", "stbl", "stts"}) {
+            const qsizetype header = video.indexOf(box) - 4;
+            write32(header, read32(header) + 8);
+        }
+        const qsizetype unused = video.indexOf("free") - 4;
+        QCOMPARE(read32(unused), quint32(8));
+        video.remove(unused, 8);
+        QTemporaryFile longer;
+        QVERIFY(longer.open());
+        QCOMPARE(longer.write(video), qint64(video.size()));
+        QVERIFY(longer.flush());
+        PhotoAssetInfo asset = original;
+        asset.sourceUrl = QUrl::fromLocalFile(longer.fileName());
+
+        ViewerPreferences preferences;
+        ImageResourcePolicy policy(preferences);
+        MotionPhotoPlayback playback(policy);
+        MotionPhotoFrameRaster frame;
+        playback.setFrameReadyCallback([&](auto value) { frame = std::move(value); });
+        playback.play(asset);
+        QTRY_VERIFY_WITH_TIMEOUT(frame.isValid() || !playback.error().isEmpty(), 10000);
+        QVERIFY2(playback.error().isEmpty(), qPrintable(playback.error()));
+        QVERIFY2(playback.duration() > 3000, qPrintable(QString::number(playback.duration())));
+        playback.pause();
+        // Qt shows nothing that starts before the sought time, so stay just
+        // ahead of the last frame, which starts at 1.967 s.
+        playback.seek(1950);
+        QTRY_VERIFY_WITH_TIMEOUT(frame.timestampUs >= 1800000, 10000);
+        const qint64 last = frame.timestampUs;
+        const qint64 position = playback.position();
+        playback.step(1);
+        QTest::qWait(2500);
+        QCOMPARE(frame.timestampUs, last);
+        QVERIFY(!playback.playing());
+        QVERIFY(playback.error().isEmpty());
+        QVERIFY(playback.position() >= position);
+
+        // The next request is not stuck behind the one that found nothing.
+        playback.step(-1);
+        QTRY_VERIFY_WITH_TIMEOUT(frame.timestampUs < last, 5000);
+        playback.stop();
+        QTRY_VERIFY(!playback.active());
+    }
+
+    void onlyDecodingHoldsTheProcessingGate()
+    {
+        const PhotoAssetInfo asset = portableAsset(QStringLiteral("qt-runtime-0deg.mp4"));
+        QVERIFY(asset.motion.has_value());
+        ViewerPreferences preferences;
+        preferences.setMaximumImageMegapixels(25);
+        ImageResourcePolicy policy(preferences);
+        MotionPhotoPlayback playback(policy);
+        MotionPhotoFrameRaster frame;
+        playback.setFrameReadyCallback([&](auto value) { frame = std::move(value); });
+        // Every other decode in the process, another window's included, needs this.
+        QMutex& gate = policy.processingMutex();
+        const auto gateFree = [&] {
+            if (!gate.tryLock()) {
+                return false;
+            }
+            gate.unlock();
+            return true;
+        };
+
+        playback.play(asset);
+        QTRY_VERIFY_WITH_TIMEOUT(frame.isValid() || !playback.error().isEmpty(), 10000);
+        QVERIFY2(playback.error().isEmpty(), qPrintable(playback.error()));
+        QVERIFY(!gateFree());
+        playback.pause();
+        QVERIFY(gateFree());
+        frame = {};
+        playback.seek(800);
+        QTRY_VERIFY_WITH_TIMEOUT(frame.isValid() && frame.timestampUs >= 800000, 10000);
+        QVERIFY(gateFree());
+
+        // While something else decodes, stepping and playing wait their turn.
+        qint64 shown = frame.timestampUs;
+        QVERIFY(gate.tryLock());
+        playback.step(1);
+        QTest::qWait(200);
+        QCOMPARE(frame.timestampUs, shown);
+        QVERIFY(playback.error().isEmpty());
+        gate.unlock();
+        QTRY_VERIFY_WITH_TIMEOUT(frame.timestampUs > shown, 5000);
+        QTRY_VERIFY(gateFree());
+        QVERIFY(gate.tryLock());
+        playback.resume();
+        QTest::qWait(200);
+        QVERIFY(!playback.playing());
+        QVERIFY(playback.error().isEmpty());
+        gate.unlock();
+        QTRY_VERIFY_WITH_TIMEOUT(playback.playing(), 2000);
+        QVERIFY(!gateFree());
+
+        // The end of the clip frees it, and so does waiting to play it again.
+        QTRY_VERIFY_WITH_TIMEOUT(!playback.playing() && gateFree(), 5000);
+        frame = {};
+        QVERIFY(gate.tryLock());
+        playback.resume();
+        QTest::qWait(200);
+        QVERIFY(!playback.playing());
+        gate.unlock();
+        QTRY_VERIFY_WITH_TIMEOUT(playback.playing() && frame.isValid(), 10000);
+        QVERIFY(!gateFree());
+
+        // Pause withdraws a play that is still waiting.
+        playback.pause();
+        QVERIFY(gate.tryLock());
+        playback.resume();
+        QCoreApplication::processEvents();
+        playback.pause();
+        // Nor is the withdrawn play reported once it has waited too long.
+        QTest::qWait(5500);
+        QVERIFY(playback.error().isEmpty());
+        gate.unlock();
+        QTest::qWait(200);
+        QVERIFY(!playback.playing());
+        QVERIFY(gateFree());
+
+        // A decode that takes too long is reported, and the clip stays.
+        QVERIFY(gate.tryLock());
+        playback.seek(500);
+        QTRY_VERIFY_WITH_TIMEOUT(!playback.error().isEmpty(), 10000);
+        QCOMPARE(playback.failure(), MotionPhotoFailure::Busy);
+        QVERIFY(playback.active());
+        gate.unlock();
+        playback.seek(500);
+        QTRY_VERIFY_WITH_TIMEOUT(frame.timestampUs == 500000, 10000);
+        QVERIFY(playback.error().isEmpty());
+        QCOMPARE(playback.failure(), MotionPhotoFailure::None);
+        QVERIFY(gateFree());
+
+        playback.resume();
+        QTRY_VERIFY_WITH_TIMEOUT(playback.playing(), 2000);
+        playback.stop();
+        QTRY_VERIFY(!playback.active());
+        QVERIFY(gateFree());
+    }
+
     void playbackSeekStopAndReopen()
     {
 #ifndef LICASA_HEIC_MOTION_FIXTURE
-        QSKIP("Configure the external S23 fixture for runtime qualification");
+        QSKIP("HEIC Motion Photo fixture definition is absent; current CMake does not wire it");
 #else
         const auto asset = fixture();
         QVERIFY(asset.motion.has_value());
@@ -624,7 +922,7 @@ class MotionPhotoPlaybackTest final : public QObject {
     void pauseIntentTakesEffectBeforeReturning()
     {
 #ifndef LICASA_HEIC_MOTION_FIXTURE
-        QSKIP("Configure the external S23 fixture for pause-intent qualification");
+        QSKIP("HEIC Motion Photo fixture definition is absent; current CMake does not wire it");
 #else
         const auto asset = fixture();
         QVERIFY(asset.motion.has_value());
@@ -725,7 +1023,7 @@ class MotionPhotoPlaybackTest final : public QObject {
     void overBudgetMetadataDoesNotDecode()
     {
 #ifndef LICASA_HEIC_MOTION_FIXTURE
-        QSKIP("Configure the external S23 fixture for runtime qualification");
+        QSKIP("HEIC Motion Photo fixture definition is absent; current CMake does not wire it");
 #else
         const bool requireLazyPreflight =
             qEnvironmentVariableIsSet("LICASA_EXPECT_PREPLAYBACK_LAZY");
@@ -837,7 +1135,8 @@ class MotionPhotoPlaybackTest final : public QObject {
     void externalAppleMovPlaybackIsPinnedAndSeekable()
     {
 #if !defined(LICASA_APPLE_EXTERNAL_MOV_FIXTURE) || !defined(LICASA_APPLE_EXTERNAL_MOV_IDENTIFIER)
-        QSKIP("Configure the generated Apple external MOV fixture for runtime qualification");
+        QSKIP(
+            "Apple external MOV fixture definitions are absent; current CMake does not wire them");
 #else
         QTemporaryDir directory;
         QString moviePath;
@@ -883,7 +1182,7 @@ class MotionPhotoPlaybackTest final : public QObject {
     void realLegacyPixelMvimgProbeAndPlayback()
     {
 #ifndef LICASA_LEGACY_PIXEL_REAL_FIXTURE
-        QSKIP("Configure the pinned original legacy Pixel MVIMG fixture for final qualification");
+        QSKIP("Legacy Pixel fixture definition is absent; current CMake does not wire it");
 #else
         const QString path = QStringLiteral(LICASA_LEGACY_PIXEL_REAL_FIXTURE);
         QVERIFY2(QFileInfo::exists(path), qPrintable(path));
@@ -933,7 +1232,7 @@ class MotionPhotoPlaybackTest final : public QObject {
     void realRotatedPixelTrackMatrixIsPresentedUpright()
     {
 #ifndef LICASA_ROTATED_PIXEL_REAL_FIXTURE
-        QSKIP("Configure the rotated Pixel Motion Photo regression fixture");
+        QSKIP("Rotated Pixel fixture definition is absent; current CMake does not wire it");
 #else
         const QString path = QStringLiteral(LICASA_ROTATED_PIXEL_REAL_FIXTURE);
         QVERIFY2(QFileInfo::exists(path), qPrintable(path));
@@ -975,7 +1274,7 @@ class MotionPhotoPlaybackTest final : public QObject {
     {
 #if !defined(LICASA_SAMSUNG_REAL_FIXTURE_1) || !defined(LICASA_SAMSUNG_REAL_FIXTURE_2) ||          \
     !defined(LICASA_SAMSUNG_REAL_FIXTURE_3)
-        QSKIP("Configure all three pinned original Samsung SEFT fixtures for final qualification");
+        QSKIP("Samsung fixture definitions are incomplete; current CMake does not wire them");
 #else
         for (const auto& expected : samsungRealPlaybackFixtures()) {
             const QString path = QString::fromUtf8(expected.path);
@@ -1036,8 +1335,7 @@ class MotionPhotoPlaybackTest final : public QObject {
     {
 #if !defined(LICASA_XIAOMI_REAL_FIXTURE_MODERN) || !defined(LICASA_XIAOMI_REAL_FIXTURE_LEGACY) ||  \
     !defined(LICASA_XIAOMI_REAL_FIXTURE_GAINMAP)
-        QSKIP("Configure all three pinned original Xiaomi Motion Photo fixtures for final "
-              "qualification");
+        QSKIP("Xiaomi fixture definitions are incomplete; current CMake does not wire them");
 #else
         for (const auto& expected : xiaomiRealPlaybackFixtures()) {
             const QString path = QString::fromUtf8(expected.path);
@@ -1099,7 +1397,8 @@ class MotionPhotoPlaybackTest final : public QObject {
     void realAppleHeicMovPairProbeAndPlayback()
     {
 #if !defined(LICASA_APPLE_REAL_HEIC_FIXTURE) || !defined(LICASA_APPLE_REAL_MOV_FIXTURE)
-        QSKIP("Configure the pinned real Apple HEIC+MOV fixture for final qualification");
+        QSKIP(
+            "Apple HEIC+MOV fixture definitions are incomplete; current CMake does not wire them");
 #else
         const QString still = QStringLiteral(LICASA_APPLE_REAL_HEIC_FIXTURE);
         const QString movie = QStringLiteral(LICASA_APPLE_REAL_MOV_FIXTURE);
@@ -1147,7 +1446,8 @@ class MotionPhotoPlaybackTest final : public QObject {
     void externalReplacementIsRejectedBeforeBackendActivation()
     {
 #if !defined(LICASA_APPLE_EXTERNAL_MOV_FIXTURE) || !defined(LICASA_APPLE_EXTERNAL_MOV_IDENTIFIER)
-        QSKIP("Configure the generated Apple external MOV fixture for runtime qualification");
+        QSKIP(
+            "Apple external MOV fixture definitions are absent; current CMake does not wire them");
 #else
         const bool requireLazy =
             qEnvironmentVariableIsSet("LICASA_EXPECT_EXTERNAL_PREPLAYBACK_LAZY");
@@ -1178,7 +1478,7 @@ class MotionPhotoPlaybackTest final : public QObject {
         QSignalSpy changes(&playback, &MotionPhotoPlayback::changed);
         playback.play(asset);
         QTRY_VERIFY_WITH_TIMEOUT(!playback.error().isEmpty(), 2000);
-        QVERIFY(playback.error().contains(QStringLiteral("changed after Live Photo pairing")));
+        QVERIFY(playback.error().contains(QStringLiteral("changed after it was validated")));
         QVERIFY(!playback.active());
         QVERIFY(frames.isEmpty());
         QVERIFY(changes.count() > 0);
@@ -1194,7 +1494,7 @@ class MotionPhotoPlaybackTest final : public QObject {
     void replacementAndDestruction()
     {
 #ifndef LICASA_HEIC_MOTION_FIXTURE
-        QSKIP("Configure the external S23 fixture for runtime qualification");
+        QSKIP("HEIC Motion Photo fixture definition is absent; current CMake does not wire it");
 #else
         const auto asset = fixture();
         QVERIFY(asset.motion.has_value());

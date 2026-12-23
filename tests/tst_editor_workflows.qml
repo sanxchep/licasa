@@ -15,7 +15,11 @@ Item {
         property var windows: []
         function cleanup() {
             tryCompare(testImageSaveService, "busy", false, 10000)
-            for (const main of windows) { main.clearImageState(); main.destroy() }
+            for (const main of windows) main.clearImageState()
+            // Deliver queued window events while the windows are still whole: one handed to
+            // destroy() keeps receiving them, and its bindings then read null.
+            wait(0)
+            for (const main of windows) main.destroy()
             windows = []
             testPreviewRequests.reset()
         }
@@ -265,6 +269,9 @@ Item {
             verify(dialog.visible)
             dialog.selectedFile = destination
             dialog.accepted()
+            verify(dialog.confirmationPending)
+            dialog.confirmation.accepted()
+            dialog.confirmation.close()
             dialog.close()
         }
         function test_everyAdjustmentReachesTheCorrectModelAndSave_data() {
@@ -615,6 +622,123 @@ Item {
             compare(main.editorExposure, .3); verify(main.editorSourceChanged)
             main.loadImageUrl(source, true)
             tryCompare(main, "editorSourceChanged", false)
+        }
+        function navigationWindow(source) {
+            const main = window(true)
+            main.editPanelOpen = false
+            main.formatSupport = testFormatSupport
+            main.imageSaveService = testImageSaveService
+            main.loadImageUrl(source, true)
+            compare(main.fullScreenMode, true)
+            tryCompare(findChild(main, "imageViewport"), "imageStatus", Image.Ready, 10000)
+            return main
+        }
+        function test_customRatioEditorYieldsToOtherChoices() {
+            const main = realWindow(testEditor.image("custom-then-preset.png", 120, 80))
+            findChild(main, "editorMenuButton").parent.activateTool("crop")
+            const custom = findChild(main, "editorCustomAspectChip")
+            // Repeater delegates are visual children only, so look in the grid.
+            const square = Array.prototype.find.call(findChild(main, "editorCropRatioGrid").children,
+                function(tile) { return tile.objectName === "editorCropRatio_square" })
+            const fields = findChild(main, "editorCustomAspectFields")
+            verify(square)
+            verify(testEditor.press(custom))
+            tryCompare(fields, "visible", true)
+
+            verify(testEditor.press(square))
+            compare(main.cropAspectPreset, "square")
+            compare(square.checked, true)
+            compare(custom.checked, false)
+            compare(fields.visible, false)
+
+            // Leaving crop mode retires the editor too.
+            verify(testEditor.press(custom))
+            tryCompare(fields, "visible", true)
+            main.cancelCropMode()
+            compare(main.editorCropMode, false)
+            tryCompare(fields, "visible", false)
+            compare(custom.checked, false)
+        }
+        function test_saveRefusedWhileAnotherWindowSaves_data() {
+            return [{ tag: "copy-dialog", dialog: true }, { tag: "shortcut-save", dialog: false }]
+        }
+        function test_saveRefusedWhileAnotherWindowSaves(data) {
+            // The save service is shared. A request that was already past its
+            // picker or confirmation must not vanish while another window saves.
+            const source = testEditor.image("busy-elsewhere/source.png")
+            const first = testEditor.destination("busy-elsewhere/first.png")
+            const refused = testEditor.destination("busy-elsewhere/refused.png")
+            const digest = testEditor.digest(source)
+            const owner = navigationWindow(source)
+            const other = navigationWindow(source)
+            other.editorExposure = 0.4
+            if (data.dialog)
+                other.openSaveAsDialog(true)
+            verify(testEditor.holdProcessing())
+            try {
+                owner.saveEditedImage(first)
+                compare(testImageSaveService.busy, true)
+                if (data.dialog)
+                    chooseFile(other, refused)
+                else
+                    other.saveCurrentImage()
+                const results = findChild(other, "notificationCenter").notifications.filter(function(entry) {
+                    return entry.operationKey === "save"
+                })
+                compare(results.length, 1)
+                compare(results[0].category, "error")
+                compare(results[0].title, "Image could not be saved")
+                compare(results[0].detail, "Another image is still being saved.")
+                compare(other.editorSaveStatus, "Another image is still being saved.")
+                // The unsaved draft keeps this window from closing over it.
+                other.close()
+                verify(other.visible)
+            } finally {
+                testEditor.releaseProcessing()
+            }
+            tryCompare(testImageSaveService, "busy", false, 10000)
+            verify(testEditor.exists(first))
+            verify(!testEditor.exists(refused))
+            compare(testEditor.digest(source), digest)
+            compare(other.editorExposure, 0.4)
+        }
+        function test_colorManagementSettingReachesEveryWindow() {
+            const first = window(false)
+            const second = window(false)
+            // Shared as in the application. The window destroyed last owns it.
+            first.viewerPreferences = second.viewerPreferences
+            second.viewerPreferences.colorManagedRenderingEnabled = false
+            verify(first.renderedProviderSource.indexOf("&cm=0") >= 0, first.renderedProviderSource)
+            verify(second.renderedProviderSource.indexOf("&cm=0") >= 0, second.renderedProviderSource)
+            second.viewerPreferences.colorManagedRenderingEnabled = true
+            verify(first.renderedProviderSource.indexOf("&cm=1") >= 0, first.renderedProviderSource)
+        }
+        function test_hiddenWindowShowsARefusedOpen() {
+            const main = window(false)
+            main.formatSupport = testFormatSupport
+            findChild(main, "imageViewport").sourceOverride = ""
+            // As closing to the background does it.
+            main.clearImageState()
+            main.visible = false
+            verify(!main.hasAssignedImage())
+            main.loadImageUrl(testEditor.destination("missing.png"))
+            tryCompare(main, "visible", true)
+            compare(findChild(main, "imageViewport").externalOpenFailed, true)
+        }
+        function test_localhostFileUrlOpens() {
+            const source = String(testEditor.image("localhost.png"))
+            const main = navigationWindow(source.replace("file:///", "file://localhost/"))
+            compare(String(main.residentImageUrl), source)
+        }
+        // A wheel tick past the largest scale must not stop the zoom under way.
+        function test_zoomTickAtTheLimitKeepsTheRunningZoom() {
+            const main = navigationWindow(testEditor.image("zoom-limit.png"))
+            tryVerify(function() { return main.hasImage() }, 5000)
+            main.zoomByFactor(10000, 700, 550)
+            // Still under way when the next tick, past the largest scale, arrives.
+            verify(main.currentScale < main.maxScale)
+            main.zoomByFactor(2, 700, 550)
+            tryCompare(main, "currentScale", main.maxScale, 5000)
         }
     }
 }

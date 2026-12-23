@@ -30,6 +30,7 @@ install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/licasa)
 # Optional IPO/LTO switch. Enabled by default, but only applied when supported.
 option(LICASA_ENABLE_IPO "Enable IPO/LTO for release builds when supported" ON)
 option(LICASA_BUILD_DIAGNOSTICS "Build format diagnostics and performance runner" OFF)
+option(LICASA_BUILD_FUZZERS "Build libFuzzer targets for Licasa's own parsers and readers (Clang)" OFF)
 option(LICASA_ENABLE_GPU_EDITS "Build optional, lazily loaded GPU edit backends" ON)
 option(LICASA_ENABLE_HEIF "Build the application-private HEIC/HEIF Qt reader" OFF)
 option(LICASA_ENABLE_JXL "Build the application-private JPEG XL Qt reader" OFF)
@@ -256,12 +257,28 @@ if(LICASA_ENABLE_RAW)
             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/plugins/licasa-codecs"
             INSTALL_RPATH "$ORIGIN/../../lib")
     licasa_enable_warnings(licasa_raw)
-    add_library(licasa_raw_plugin MODULE src/plugins/raw_plugin.cpp)
+    # LibRaw runs in a sandboxed worker process; the plugin only talks to it.
+    add_library(licasa_raw_plugin MODULE src/plugins/raw_plugin.cpp
+            src/plugins/raw_proxy_handler.cpp src/isolation/worker_process.cpp)
     target_include_directories(licasa_raw_plugin PRIVATE src)
     target_link_libraries(licasa_raw_plugin PRIVATE Qt6::Gui)
     set_target_properties(licasa_raw_plugin PROPERTIES
             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/plugins/imageformats")
     licasa_enable_warnings(licasa_raw_plugin)
+    add_executable(licasa_decode_worker src/isolation/decode_worker.cpp
+            src/isolation/worker_sandbox.cpp)
+    target_include_directories(licasa_decode_worker PRIVATE src)
+    target_link_libraries(licasa_decode_worker PRIVATE Qt6::Gui)
+    # Beside the codec modules it loads, and found through the same plugin paths. In an AppImage
+    # Qt is bundled three directories up.
+    set_target_properties(licasa_decode_worker PROPERTIES
+            OUTPUT_NAME licasa-decode-worker
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/plugins/licasa-codecs"
+            INSTALL_RPATH "$ORIGIN/../../lib:$ORIGIN/../../..")
+    licasa_enable_warnings(licasa_decode_worker)
+    add_dependencies(licasa_raw_plugin licasa_decode_worker)
+    install(TARGETS licasa_decode_worker
+            RUNTIME DESTINATION "${LICASA_PLUGIN_INSTALL_DIR}/licasa-codecs")
     install(TARGETS licasa_raw LIBRARY DESTINATION "${LICASA_PLUGIN_INSTALL_DIR}/licasa-codecs")
     install(TARGETS licasa_raw_plugin LIBRARY DESTINATION "${LICASA_PLUGIN_INSTALL_DIR}/imageformats")
     file(GLOB LICASA_RAW_RUNTIME "${LICASA_RAW_PREFIX}/lib/libraw_r.so.*")
@@ -387,7 +404,11 @@ target_compile_definitions(licasa_lifecycle_platform PRIVATE
 licasa_enable_warnings(licasa_lifecycle_platform)
 install(PROGRAMS tools/lifecycle_update.py DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/licasa")
 
+# Gzip input is measured before Qt's SVG reader may inflate it.
+find_package(ZLIB REQUIRED)
 add_library(licasa_image_services STATIC
+        src/imaging/compressed_input.cpp
+        src/imaging/compressed_input.h
         src/app/language_manager.cpp
         src/app/language_manager.h
         src/app/application_settings.cpp
@@ -412,11 +433,14 @@ add_library(licasa_image_services STATIC
         src/export/image_save_operations.h
         src/export/image_save_service.cpp
         src/export/image_save_service.h
+        src/io/checked_save_file.cpp
+        src/io/checked_save_file.h
         src/imaging/async_image_provider.cpp
         src/imaging/async_image_provider.h
         src/imaging/nearby_preview_cache.cpp
         src/imaging/nearby_preview_cache.h
         src/imaging/preview_decode_support.h
+        src/imaging/still_source_stamp.h
         src/imaging/fast_pnm_preview.cpp
         src/imaging/fast_pnm_preview.h
         src/imaging/fast_xpm_decode.cpp
@@ -424,7 +448,7 @@ add_library(licasa_image_services STATIC
         src/imaging/image_processing.cpp
         src/imaging/image_processing.h)
 target_include_directories(licasa_image_services PUBLIC src)
-target_link_libraries(licasa_image_services PUBLIC Qt6::Quick licasa_lifecycle_platform)
+target_link_libraries(licasa_image_services PUBLIC Qt6::Quick licasa_lifecycle_platform ZLIB::ZLIB)
 find_package(PkgConfig QUIET)
 option(LICASA_ENABLE_FAST_SVGZ_INPUT "Use optional bounded SVGZ decompression" ON)
 if(PkgConfig_FOUND AND LICASA_ENABLE_FAST_SVGZ_INPUT)
@@ -547,6 +571,7 @@ set(LICASA_APPLICATION_SOURCES
         src/app/application_lifecycle.cpp
         src/app/application_lifecycle.h
         src/app/app_constants.h
+        src/app/destination_picker.cpp
         src/media/android_motion_photo.cpp
         src/media/android_motion_photo.h
         src/export/animation_export.cpp
@@ -682,13 +707,19 @@ function(licasa_add_qml target_name)
             qml/FileUrls.js
             qml/ShortcutCatalog.js
             qml/DialogRuntime.js
+            qml/ImageRequestPolicy.js
             qml/Main.qml
+            qml/ViewerSaveCoordinator.qml
+            qml/ViewerShortcuts.qml
+            qml/ExportStatusWindow.qml
             qml/OpenDialog.qml
+            qml/DestinationConfirmation.qml
             qml/SaveDialog.qml
             qml/FrameSaveDialog.qml
             qml/MotionExportDialog.qml
             qml/AnimationExportDialog.qml
             qml/TemporalExportCoordinator.qml
+            qml/TemporalExportEndpoint.qml
             qml/FullscreenSideMenu.qml
             qml/FullscreenSettingsContent.qml
             qml/ShortcutsDialog.qml
@@ -900,7 +931,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         list(APPEND LICASA_LOCAL_DEPLOY_TARGETS licasa_jxl licasa_jxl_plugin)
     endif()
     if(LICASA_ENABLE_RAW)
-        list(APPEND LICASA_LOCAL_DEPLOY_TARGETS licasa_raw licasa_raw_plugin)
+        list(APPEND LICASA_LOCAL_DEPLOY_TARGETS licasa_raw licasa_raw_plugin licasa_decode_worker)
     endif()
     if(LICASA_ENABLE_AVIF)
         list(APPEND LICASA_LOCAL_DEPLOY_TARGETS licasa_avif licasa_avif_plugin)

@@ -2,8 +2,10 @@
 
 import os
 import selectors
+import shutil
 import signal
 import subprocess
+import sys
 import time
 
 
@@ -52,6 +54,20 @@ def start_fixture(testcase, command, **kwargs):
     process.fixture_process_group = separate_group and os.name == "posix"
     testcase.addCleanup(stop_fixture, process)
     return process
+
+
+def install_idle_executable(path):
+    """Place a real native executable at path and return a command that idles it.
+
+    The stand-in is a copy of the interpreter running the tests, so the kernel
+    reports the copy itself as /proc/<pid>/exe under whatever name the test
+    chose. A copied system utility cannot serve: where coreutils is one
+    multicall binary, /bin/sleep refuses to run under another file name.
+    The command prints the ready signal once startup no longer depends on the
+    file, so wait_for_message() must precede deleting or renaming it.
+    """
+    shutil.copy2(os.path.realpath(sys.executable), path)
+    return [str(path), "-I", "-S", "-c", "import time; print('ready', flush=True); time.sleep(60)"]
 
 
 def wait_for_message(process, expected=b"ready\n", timeout=5):

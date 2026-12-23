@@ -8,6 +8,15 @@ function isLocal(value) {
     return text.startsWith("/") || /^file:\/\//i.test(text)
 }
 
+// RFC 8089 lets a file URL name this machine "localhost"; QUrl would read that as a
+// //localhost/… path, which does not exist on Linux.
+function withoutLocalhost(value) {
+    if (!isLocal(value))
+        return value
+    const text = value.toString()
+    return /^file:\/\/localhost\//i.test(text) ? "file://" + text.substring(16) : value
+}
+
 function localPath(value) {
     if (!isLocal(value))
         return ""

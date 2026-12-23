@@ -100,12 +100,18 @@ FormatSupport::FormatSupport(QObject* parent) : QObject(parent)
         if (format == QStringLiteral("jpeg") || format == QStringLiteral("jpg")) {
             addExtension(QStringLiteral("jpg"));
             addExtension(QStringLiteral("jpeg"));
+            // What browsers and older cameras may call a JPEG.
+            addExtension(QStringLiteral("jfif"));
+            addExtension(QStringLiteral("jpe"));
         } else if (format == QStringLiteral("tif") || format == QStringLiteral("tiff")) {
             addExtension(QStringLiteral("tif"));
             addExtension(QStringLiteral("tiff"));
         } else if (format == QStringLiteral("svg") || format == QStringLiteral("svgz")) {
             addExtension(QStringLiteral("svg"));
             addExtension(QStringLiteral("svgz"));
+        } else if (format == QStringLiteral("avif")) {
+            addExtension(QStringLiteral("avif"));
+            addExtension(QStringLiteral("avifs")); // Animated AVIF, read by the same plugin.
         } else {
             addExtension(format);
         }
@@ -117,7 +123,12 @@ FormatSupport::FormatSupport(QObject* parent) : QObject(parent)
                   return left.localeAwareCompare(right) < 0;
               });
 
-    readablePatterns_ = allPatterns.join(' ');
+    // Qt's own file dialog and GTK's match patterns case by case, and cameras write .JPG.
+    QStringList bothCases;
+    for (const QString& pattern : std::as_const(allPatterns)) {
+        bothCases << pattern << QStringLiteral("*.") + pattern.sliced(2).toUpper();
+    }
+    readablePatterns_ = bothCases.join(' ');
 
     QSet<QString> writablePatterns;
     const QList<QByteArray> writableFormats = QImageWriter::supportedImageFormats();

@@ -1,4 +1,5 @@
 #include "imaging/image_probe.h"
+#include "imaging/compressed_input.h"
 #include "imaging/image_decode_contract.h"
 #include "imaging/image_resource_policy.h"
 #ifdef LICASA_HAVE_FAST_PNG_PREVIEW
@@ -109,18 +110,15 @@ QVariantMap ImageProbe::inspect(const QUrl& url) const
     }
 
     const quint64 budget = resourcePolicy_.maximumImagePixels();
-    const qint64 modified = fileInfo.lastModified().toMSecsSinceEpoch();
-    if (lastProbePath_ == fileInfo.absoluteFilePath() && lastProbeBytes_ == fileInfo.size() &&
-        lastProbeModified_ == modified && lastProbeBudget_ == budget) {
+    const StillSourceStamp source(fileInfo);
+    if (lastProbeSource_ && lastProbeSource_->matches(source) && lastProbeBudget_ == budget) {
         if (trace) {
             qInfo().noquote() << "[Licasa] Image metadata cache hit:"
                               << elapsed.nsecsElapsed() / 1000000.0 << "ms";
         }
         return lastProbe_;
     }
-    lastProbePath_ = fileInfo.absoluteFilePath();
-    lastProbeBytes_ = fileInfo.size();
-    lastProbeModified_ = modified;
+    lastProbeSource_ = source;
     lastProbeBudget_ = budget;
     lastProbe_ = {{QStringLiteral("fileSize"), fileInfo.size()}};
 
@@ -142,6 +140,9 @@ QVariantMap ImageProbe::inspect(const QUrl& url) const
         }
     }
 
+    if (!inflatesWithinLimit(fileInfo.absoluteFilePath())) {
+        return lastProbe_;
+    }
     QImageReader reader(fileInfo.absoluteFilePath());
     ImageDecodeContract::configure(reader, budget);
     reader.setAutoTransform(true);

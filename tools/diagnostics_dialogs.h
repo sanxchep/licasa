@@ -339,6 +339,20 @@ class DialogInteractionCheck final : public QObject, public DiagnosticCheck {
         }
         case 8: {
             const QString output = outputDirectory_ + "/saved.png";
+            if (!destinationConfirmed_) {
+                // Save As asks before it writes, so nothing may exist yet.
+                if (QFileInfo::exists(output)) {
+                    finish("Saved without asking to confirm the destination");
+                    return;
+                }
+                auto* picker = dialog("saveDialogLoader");
+                auto* confirmation =
+                    picker ? picker->property("confirmation").value<QObject*>() : nullptr;
+                if (visible(confirmation)) {
+                    destinationConfirmed_ = QMetaObject::invokeMethod(confirmation, "accept");
+                }
+                return;
+            }
             if (!QFileInfo::exists(output)) {
                 return;
             }
@@ -455,6 +469,7 @@ class DialogInteractionCheck final : public QObject, public DiagnosticCheck {
     QString pendingLazyName_;
     bool unavailable_ = false;
     bool preservedEdits_ = false;
+    bool destinationConfirmed_ = false;
     bool finished_ = false;
     int stage_ = 0;
     int lastLoggedStage_ = -1;

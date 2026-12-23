@@ -16,8 +16,8 @@ import QtQuick
 import QtQuick.Window
 import "components"
 import "ViewerMath.js" as ViewerMath
+import "ImageRequestPolicy.js" as ImageRequestPolicy
 import "FileUrls.js" as FileUrls
-import "ShortcutCatalog.js" as ShortcutCatalog
 
 Window {
     id: root
@@ -81,6 +81,8 @@ Window {
 
     readonly property bool persistentShell: windowSession.persistentShell
     readonly property string lifecycleBusyReason: {
+        if (exportCloseFeedbackActive)
+            return "export-results"
         if (imageSaveService.busy)
             return "saving"
         if ((motionPhotoExportService && motionPhotoExportService.busy)
@@ -99,6 +101,8 @@ Window {
 
     property bool pendingImageReveal: false
     property bool pendingNavigationFit: false
+    property bool awaitingReplacementRaster: false
+    readonly property bool editorSourceAvailable: !awaitingReplacementRaster && hasAssignedImage()
     property bool fullScreenMode: true
 
     property var currentImageUrl: null
@@ -137,6 +141,14 @@ Window {
             }
         }
         function onQuitBlocked(reason) {
+            if (root.exportPreventsClose())
+                return
+            if (root.failedDraftPreventsClose()) {
+                root.show()
+                root.raise()
+                root.requestActivate()
+                return
+            }
             const message = reason === "unsaved-edits" || reason === "crop-draft"
                 ? qsTr("Save your changes, or export them and close the picture, then quit again.")
                 : qsTr("Finish the current save, export or file dialog, then quit again.")
@@ -149,6 +161,9 @@ Window {
     property bool currentPhotoHasMotion: false
     property string motionProbeRequestedUrl: ""
     property string renderedProviderSource: ""
+    // The edited picture last asked for, so that the next refresh can wait for it.
+    property string editRefreshSource: ""
+    property bool editRefreshPreviewPhase: false
     property string lastPresentedParallelPairId: ""
     property double imageOpenStartedMs: -1
 
@@ -189,6 +204,42 @@ Window {
         && (!motionPhotoExportService || !motionPhotoExportService.busy)
         && (!animationExportService || !animationExportService.busy)
         && (!imageViewport.decodePending || (motionPhotoSession && motionPhotoSession.active))
+    // Play, pause and frame stepping from the keyboard, when nothing is in the way.
+    readonly property bool playbackKeysEnabled: playbackInteractionEnabled && !editPanelOpen
+        && !editorHasAdjustments && !fullscreenSideMenu.panelOpen
+        && !notificationCenter.historyOpen
+    // A focused button keeps Space for itself.
+    readonly property bool keyboardPlaybackAvailable: playbackKeysEnabled
+        && !(activeFocusItem && activeFocusItem.activeFocusOnTab)
+        && (temporalControlsItem ? temporalControlsItem.visible
+            : !fullScreenMode && !currentImageAnimated && !!motionPhotoSession
+                && motionPhotoSession.available)
+    readonly property bool keyboardFrameStepAvailable: playbackKeysEnabled
+        && !!temporalControlsItem && temporalControlsItem.visible && temporalControlsItem.canStep
+
+    function togglePlaybackFromKeyboard() {
+        if (temporalControlsItem)
+            temporalControlsItem.togglePlaybackRequested()
+        else if (motionPhotoSession)
+            motionPhotoSession.togglePlayback()
+    }
+
+    function stepFrameFromKeyboard(delta) {
+        if (temporalControlsItem)
+            temporalControlsItem.stepRequested(delta)
+    }
+
+    Connections {
+        target: root.motionPhotoSession
+        ignoreUnknownSignals: true
+        function onErrorChanged() {
+            const message = root.motionPhotoSession.failureMessage
+            if (message)
+                notificationCenter.finish("motion-playback", "error",
+                                          qsTr("Video could not play"), message)
+        }
+    }
+
     readonly property bool smoothImageScalingEnabled:
         viewerPreferences.smoothImageScalingEnabled
     readonly property bool mipmapImageScalingEnabled:
@@ -199,6 +250,13 @@ Window {
         viewerPreferences.fullResolutionRenderingEnabled
     readonly property bool colorManagedRenderingEnabled:
         viewerPreferences.colorManagedRenderingEnabled
+    // One setting for every window, and part of each window's image request.
+    onColorManagedRenderingEnabledChanged: {
+        if (!FileUrls.isLocal(currentImageUrl))
+            return
+        imageRevision += 1
+        refreshEditedPreviewSource()
+    }
 
     onCurrentImageAnimatedChanged: {
         if (currentImageAnimated && !animationController && imageAnimationService)
@@ -276,8 +334,8 @@ Window {
     // A full preload can finish just after the preview's cache snapshot. Treat
     // that matching ready slot like a retained base without waiting another 80 ms.
     readonly property int fullResUpgradeDelayMs: decodedFullBaseReady ? 32
-        : isLargeTiff() ? 120
-        : isLargeJpeg() ? 220
+        : ImageRequestPolicy.isLargeTiff(root) ? 120
+        : ImageRequestPolicy.isLargeJpeg(root) ? 220
         : imageViewport.speculativeFullReady || !(editPanelOpen || editorHasAdjustments) ? 32
         // A slider moves faster than a full-resolution edit. Let it settle first.
         : 80
@@ -363,13 +421,27 @@ Window {
     property alias editorExportQuality: editorSession.exportQuality
     property alias compareOriginal: editorSession.compareOriginal
     property string editorSaveStatus: ""
-    property string pendingSaveKind: ""
-    property string pendingSavedEdits: ""
-    property var pendingCopyIntent: null
+    // Save, export and file-dialog state belongs to ViewerSaveCoordinator;
+    // tests, diagnostics and C++ keep reading it here.
+    readonly property alias fileDialogVisible: fileActions.fileDialogVisible
+    property alias pendingSaveKind: fileActions.pendingSaveKind
+    property alias ownedSaveKind: fileActions.ownedSaveKind
+    property alias failedSaveHasDraft: fileActions.failedSaveHasDraft
+    property alias pendingCopyIntent: fileActions.pendingCopyIntent
+    property alias closeExportResults: fileActions.closeExportResults
+    property alias closeSavePending: fileActions.closeSavePending
+    property alias closeMotionPending: fileActions.closeMotionPending
+    property alias closeAnimationPending: fileActions.closeAnimationPending
+    property alias exportCloseFeedbackActive: fileActions.exportCloseFeedbackActive
+    property alias frameSaveGenerationAtOpen: fileActions.frameSaveGenerationAtOpen
+    property alias shortcutsVisible: keyboardShortcuts.shortcutsVisible
+    property int imageSessionGeneration: 0
     property string editorSourceVersion: ""
     property bool editorSourceChanged: false
 
     function editorSourceIsCurrent() {
+        if (awaitingReplacementRaster)
+            return false
         if (editorSourceVersion.length > 0 && imageSaveService.sourceVersion(residentImageUrl) !== editorSourceVersion) {
             editorSourceChanged = true
             editorSaveStatus = qsTr("The original image changed. Reopen it before saving.")
@@ -407,7 +479,6 @@ Window {
         }
     }
 
-
     property int cropEstimateRevision: 0
     property string cropEstimateText: ""
 
@@ -422,6 +493,10 @@ Window {
     onEditorExportQualityChanged: invalidateCropEstimate()
 
     readonly property bool editorHasAdjustments: editorSession.hasAdjustments
+    readonly property bool openRequiresNewWindow: editorHasAdjustments || editorCropMode
+        || ownedSaveKind.length > 0
+        || (hasAssignedImage() && imageViewport.imageStatus !== Image.Error
+            && String(residentImageUrl) !== String(windowManager.defaultImageUrl))
 
     function clamp(v, lo, hi) {
         return ViewerMath.clamp(v, lo, hi)
@@ -625,133 +700,26 @@ Window {
         return windowedZoom.imageY()
     }
 
-    function buildProviderSource() {
-        if (!FileUrls.isLocal(currentImageUrl))
-            return ""
-
-        const activeExposure = compareOriginal ? 0.0 : editorExposure
-        const activeContrast = compareOriginal ? 0.0 : editorContrast
-        const activeHighlights = compareOriginal ? 0.0 : editorHighlights
-        const activeShadows = compareOriginal ? 0.0 : editorShadows
-        const activeSaturation = compareOriginal ? 0.0 : editorSaturation
-        const activeVibrance = compareOriginal ? 0.0 : editorVibrance
-        const activeWarmth = compareOriginal ? 0.0 : editorWarmth
-        const activeTint = compareOriginal ? 0.0 : editorTint
-        const activeBlur = compareOriginal ? 0.0 : editorBlur
-        const activeSharpen = compareOriginal ? 0.0 : editorSharpen
-        const activeVignette = compareOriginal ? 0.0 : editorVignette
-        const activeQuarterTurns = effectiveEditorQuarterTurns()
-        const activeFlipH = compareOriginal ? false : editorFlipHorizontal
-        const activeFlipV = compareOriginal ? false : editorFlipVertical
-
-        return "image://licasa/"
-            + imageRevision
-            + "/"
-            + encodeURIComponent(FileUrls.localPath(currentImageUrl))
-            + "?b=" + activeExposure.toFixed(4)
-            + "&c=" + activeContrast.toFixed(4)
-            + "&hi=" + activeHighlights.toFixed(4)
-            + "&sh=" + activeShadows.toFixed(4)
-            + "&s=" + activeSaturation.toFixed(4)
-            + "&vib=" + activeVibrance.toFixed(4)
-            + "&w=" + activeWarmth.toFixed(4)
-            + "&t=" + activeTint.toFixed(4)
-            + "&blur=" + activeBlur.toFixed(4)
-            + "&sharp=" + activeSharpen.toFixed(4)
-            + "&vig=" + activeVignette.toFixed(4)
-            + "&r=" + activeQuarterTurns
-            + "&fh=" + boolFlag(activeFlipH)
-            + "&fv=" + boolFlag(activeFlipV)
-            + "&cx=" + effectiveEditorCropX().toFixed(6)
-            + "&cy=" + effectiveEditorCropY().toFixed(6)
-            + "&cw=" + effectiveEditorCropWidth().toFixed(6)
-            + "&ch=" + effectiveEditorCropHeight().toFixed(6)
-            + "&cm=" + boolFlag(colorManagedRenderingEnabled)
-            + "&ew=" + editorComputeWarmupRevision
-    }
-
+    // The first hidden image window can briefly be 1 pixel wide. Request a
+    // useful bounded preview before the native window has its final size.
     function previewSourceWidth() {
-        const cropBoost = 1.0 / Math.max(
-            0.05,
-            Math.min(effectiveEditorCropWidth(), effectiveEditorCropHeight())
-        )
-        // The first hidden image window can briefly be 1 pixel wide. Request
-        // a useful bounded preview before the native window has its final size.
-        const viewportWidth = imageViewport.width > 64
-            ? imageViewport.width
-            : Math.min(Math.max(1360, Screen.width), 2560)
-        return Math.min(maxPreviewDecodeExtent, Math.max(1, Math.ceil(
-            viewportWidth * effectiveDpr() * previewOverscanFactor * cropBoost)))
+        return ImageRequestPolicy.previewExtent(root, imageViewport.width > 64
+            ? imageViewport.width : Math.min(Math.max(1360, Screen.width), 2560))
     }
 
     function previewSourceHeight() {
-        const cropBoost = 1.0 / Math.max(
-            0.05,
-            Math.min(effectiveEditorCropWidth(), effectiveEditorCropHeight())
-        )
-        const viewportHeight = imageViewport.height > 64
-            ? imageViewport.height
-            : Math.min(Math.max(860, Screen.height), 1440)
-        return Math.min(maxPreviewDecodeExtent, Math.max(1, Math.ceil(
-            viewportHeight * effectiveDpr() * previewOverscanFactor * cropBoost)))
+        return ImageRequestPolicy.previewExtent(root, imageViewport.height > 64
+            ? imageViewport.height : Math.min(Math.max(860, Screen.height), 1440))
     }
 
     function burstPreviewSize() {
-        const width = previewSourceWidth()
-        const height = previewSourceHeight()
-        const scale = Math.min(1, Math.sqrt(2000000 / (width * height)))
-        return Qt.size(Math.max(1, Math.floor(width * scale)),
-                       Math.max(1, Math.floor(height * scale)))
-    }
-
-    function shouldUsePreview() {
-        if (naturalImageSize.width <= 0 || naturalImageSize.height <= 0)
-            return true
-
-        return naturalImageSize.width > previewSourceWidth() * previewTriggerRatio
-            || naturalImageSize.height > previewSourceHeight() * previewTriggerRatio
-    }
-
-    function parallelOpeningWorthwhile() {
-        if (FileUrls.previewFirstFullResolution(residentImageUrl,
-                naturalImageSize.width * naturalImageSize.height, reusableWebpBase))
-            return false
-        const name = FileUrls.fileName(residentImageUrl).toLowerCase()
-        const dot = name.lastIndexOf(".")
-        const extension = dot >= 0 ? name.substring(dot + 1) : ""
-        // A very large JPEG full read can compete with the next arrow's preview.
-        if (isLargeJpeg())
-            return false
-        // A full-native-raster preview makes two large codec jobs compete for
-        // CPU and memory. These codecs overlap only with an embedded preview
-        // large enough for the current viewport.
-        if (extension === "avif" || extension === "avifs"
-                || extension === "heic" || extension === "heif"
-                || extension === "hif" || extension === "heics"
-                || extension === "heifs" || extension === "jxl")
-            return rawEmbeddedPreviewSize.width >= previewSourceWidth()
-                && rawEmbeddedPreviewSize.height >= previewSourceHeight()
-        if (extension === "tif" || extension === "tiff")
-            return false
-        return true
+        return ImageRequestPolicy.burstSize(previewSourceWidth(), previewSourceHeight())
     }
 
     function currentImageMegapixels() {
         if (naturalImageSize.width <= 0 || naturalImageSize.height <= 0)
             return 0.0
         return naturalImageSize.width * naturalImageSize.height / 1000000.0
-    }
-
-    function isLargeTiff() {
-        const name = FileUrls.fileName(residentImageUrl).toLowerCase()
-        return (name.endsWith(".tif") || name.endsWith(".tiff"))
-            && currentImageMegapixels() >= 25
-    }
-
-    function isLargeJpeg() {
-        const name = FileUrls.fileName(residentImageUrl).toLowerCase()
-        return (name.endsWith(".jpg") || name.endsWith(".jpeg"))
-            && currentImageMegapixels() >= 50
     }
 
     function syncCurrentImageResourceLimit() {
@@ -777,7 +745,7 @@ Window {
         else if (limited)
             previewPhase = true
         else
-            previewPhase = fullResolutionRenderingEnabled ? false : shouldUsePreview()
+            previewPhase = fullResolutionRenderingEnabled ? false : ImageRequestPolicy.shouldUsePreview(root)
 
         imageRevision += 1
         refreshEditedPreviewSource()
@@ -913,10 +881,10 @@ Window {
             animateWorkspaceFit(true)
     }
 
-    function setEditPanelOpen(open) {
+    function setEditPanelOpen(open, recoveringDraft = false) {
         if (!open) finishPendingEditorInput(true)
-        const shouldOpen = open && root.fullScreenMode && root.hasAssignedImage()
-        if (shouldOpen && fullscreenSideMenu.panelVisible)
+        const shouldOpen = open && root.fullScreenMode && root.editorSourceAvailable
+        if (shouldOpen && fullscreenSideMenu.panelVisible && !recoveringDraft)
             return
         if (editPanelOpen === shouldOpen
                 && Math.abs(editorWorkspaceInset - targetEditorWorkspaceInset(shouldOpen)) < 0.5) {
@@ -999,11 +967,14 @@ Window {
         // open-time promotion will resume after that preview refresh becomes
         // ready; never restart sensor development separately for every slider.
         fullResTimer.stop()
-        editorPreviewTimer.restart()
+        // A slider drag keeps changing the edit. Restarting the wait for every
+        // change would show nothing until the pointer rests.
+        if (!editorPreviewTimer.running)
+            editorPreviewTimer.start()
     }
 
     function refreshEditedPreviewSource() {
-        renderedProviderSource = buildProviderSource()
+        renderedProviderSource = ImageRequestPolicy.providerUrl(root)
     }
 
     function rememberCurrentWindowedGeometry() {
@@ -1110,7 +1081,7 @@ Window {
 
     function beginCropMode() {
         finishPendingEditorInput(true)
-        if (!hasImage() || editorCropMode)
+        if (!editorSourceAvailable || !hasImage() || editorCropMode)
             return
 
         cropAspectPreset = "free"
@@ -1297,6 +1268,7 @@ Window {
 
     function clearEditorSessionState(resetExportSettings, preserveDisplayedGeometry) {
         finishPendingEditorInput(false)
+        failedSaveHasDraft = false
         editorSession.clear(resetExportSettings)
         cropAspectPreset = "free"
         cropAspectRatio = 0.0
@@ -1322,6 +1294,7 @@ Window {
     }
 
     function clearImageState() {
+        fileActions.resetSaveState()
         nearbyPreviewTimer.stop()
         nearbyPreviewsAwaitingFrame = false
         nearbyPreviewsReadyForFrame = false
@@ -1334,7 +1307,6 @@ Window {
         browseBurstActive = false
         browseIdleTimer.stop()
         imageOpenStartedMs = -1
-        pendingSaveKind = ""
         stopMotionPhotoPlaybackForLifecycle()
         fullResTimer.stop()
         editorPreviewTimer.stop()
@@ -1343,6 +1315,7 @@ Window {
 
         currentImageUrl = ""
         residentImageUrl = ""
+        awaitingReplacementRaster = false
         editorSourceVersion = ""
         editorSourceChanged = false
         imageViewport.externalOpenFailed = false
@@ -1396,20 +1369,9 @@ Window {
         imageRevision += 1
         refreshEditedPreviewSource()
 
-        if (openDialogLoader.active) {
-            openDialogLoader.source = ""
-            openDialogLoader.active = false
-        }
-        if (saveDialogLoader.active) {
-            saveDialogLoader.source = ""
-            saveDialogLoader.active = false
-        }
-        if (frameSaveDialogLoader.active) {
-            frameSaveDialogLoader.source = ""
-            frameSaveDialogLoader.active = false
-        }
+        fileActions.releaseDialogs()
         notificationCenter.endSession()
-        windowManager.releasePictureResources()
+        windowManager.releasePictureResources(root)
     }
 
     function enterFullScreen() {
@@ -1537,13 +1499,15 @@ Window {
     function loadImageUrl(u, replaceCurrent) {
         if (!FileUrls.isLocal(u))
             return
+        u = FileUrls.withoutLocalhost(u)
         if (!formatSupport.canOpen(u)) {
             notificationCenter.startSession()
             notificationCenter.finish("image", "error", qsTr("Image could not be opened"),
                                       qsTr("Choose a supported local image file."))
             if (!hasAssignedImage()) {
                 imageViewport.externalOpenFailed = true
-                if (root.pendingImageReveal)
+                // A hidden background window has to appear to report it.
+                if (root.pendingImageReveal || !root.visible)
                     root.revealLoadedImage()
                 root.scheduleOpenActionFocus()
             }
@@ -1563,15 +1527,14 @@ Window {
             browseBurstActive = false
         }
 
-        if (!replaceCurrent && hasAssignedImage() && imageViewport.imageStatus !== Image.Error
-                && (String(residentImageUrl) !== String(windowManager.defaultImageUrl)
-                    || editorHasAdjustments)) {
+        if (!replaceCurrent && openRequiresNewWindow) {
             windowManager.openInNewWindow(u)
             return
         }
 
         // A result for the previous image session must not reset this editor,
         // even if navigation returns to the same source before saving finishes.
+        imageSessionGeneration += 1
         pendingSaveKind = ""
 
         // Scan the containing folder while the image decoder is working.
@@ -1583,6 +1546,7 @@ Window {
         formatSupport.prepareDirectoryIndex(u)
 
         const previousImageReady = imageViewport.imageStatus === Image.Ready
+        awaitingReplacementRaster = previousImageReady
         const replacingLoadingImage = replaceCurrent === true
             && notificationCenter.isLoading("image")
         nearbyPreviewTimer.stop()
@@ -1593,9 +1557,9 @@ Window {
         if (hasAssignedImage()) {
             stopMotionPhotoPlaybackForLifecycle()
             if (replaceCurrent === true)
-                windowManager.releasePictureResourcesForNavigation(u)
+                windowManager.releasePictureResourcesForNavigation(u, root)
             else
-                windowManager.releasePictureResources()
+                windowManager.releasePictureResources(root)
         }
 
         notificationCenter.startSession()
@@ -1636,7 +1600,7 @@ Window {
             || currentImageAnimated
             || (replaceCurrent === true && browseAwaitingFrame)
             || replacingLoadingImage
-            || shouldUsePreview()
+            || ImageRequestPolicy.shouldUsePreview(root)
         fullResTimer.stop()
 
         if (!preserveVisibleView) {
@@ -1698,6 +1662,12 @@ Window {
         if (!root.fullScreenMode || root.editPanelOpen || fullscreenSideMenu.panelOpen
                 || !FileUrls.isLocal(root.residentImageUrl) || imageSaveService.busy)
             return
+        if (editorHasAdjustments) {
+            setEditPanelOpen(true)
+            notificationCenter.finish("navigation", "warning", qsTr("Unsaved changes"),
+                                      qsTr("Save or discard your edits before browsing to another image."))
+            return
+        }
         if (browseAwaitingFrame) {
             browsePendingDirection = direction > 0 ? 1 : -1
             browseBurstActive = true
@@ -1788,7 +1758,8 @@ Window {
     }
 
     function requestPhotoAssetProbeIfNeeded() {
-        if (!FileUrls.isLocal(residentImageUrl) || imageViewport.imageStatus !== Image.Ready)
+        if (awaitingReplacementRaster || !FileUrls.isLocal(residentImageUrl)
+                || imageViewport.imageStatus !== Image.Ready)
             return
 
         const key = residentImageUrl.toString()
@@ -1850,14 +1821,16 @@ Window {
             return
         }
 
-        fullscreenZoomAnimation.stop()
-        fullscreenZoomAnchorActive = false
-
-        const oldScale = currentScale
+        // A tick that changes nothing, such as one past the largest scale, must
+        // not cut short the zoom that is under way.
         const newScale = clamp(requestedScale, minScale, maxScale)
         if (Math.abs(newScale - fullscreenTargetScale) < 0.0001)
             return
 
+        fullscreenZoomAnimation.stop()
+        fullscreenZoomAnchorActive = false
+
+        const oldScale = currentScale
         const oldImageX = imageX()
         const oldImageY = imageY()
 
@@ -1892,282 +1865,32 @@ Window {
         zoomByFactor(factor, imageViewport.width * 0.5, imageViewport.height * 0.5)
     }
 
-    readonly property bool fileDialogVisible: Boolean(
-        (openDialogLoader.dialog && openDialogLoader.dialog.visible)
-        || (saveDialogLoader.dialog && saveDialogLoader.dialog.visible)
-        || (frameSaveDialogLoader.dialog && frameSaveDialogLoader.dialog.visible)
-        || (temporalExportCoordinatorLoader.item && temporalExportCoordinatorLoader.item.dialogVisible))
-
-    property bool shortcutsVisible: false
-    property real shortcutsSettingsPosition: 0
     readonly property bool modalInteractionVisible: fileDialogVisible || shortcutsVisible
-    property var shortcutsFocusTarget: null
-
-    function openKeyboardShortcuts() {
-        if (modalInteractionVisible || editorSidePanel.overwriteConfirmationOpen)
-            return
-        shortcutsFocusTarget = activeFocusItem
-        shortcutsSettingsPosition = fullscreenSideMenu.scrollPosition
-        shortcutsVisible = true
-        shortcutsLoader.setSource("qrc:/Licasa/qml/ShortcutsDialog.qml", {
-            backdropSource: viewerScene,
-            smoothMotionEnabled: root.smoothMenuMotionEnabled
-        })
-        shortcutsLoader.active = true
-    }
-
-    function dismissKeyboardShortcuts(restoreFocus) {
-        const target = shortcutsFocusTarget
-        shortcutsFocusTarget = null
-        shortcutsLoader.active = false
-        shortcutsLoader.source = ""
-        shortcutsVisible = false
-        if (restoreFocus) {
-            Qt.callLater(function() {
-                if (root.shortcutsVisible || !root.visible)
-                    return
-                if (target && target.visible && target.enabled)
-                    target.forceActiveFocus(Qt.PopupFocusReason)
-                else if (fullscreenSideMenu.panelOpen)
-                    fullscreenSideMenu.forceActiveFocus(Qt.PopupFocusReason)
-                else
-                    root.contentItem.forceActiveFocus(Qt.PopupFocusReason)
-                if (fullscreenSideMenu.panelOpen)
-                    fullscreenSideMenu.restoreScrollPosition(shortcutsSettingsPosition)
-            })
-        }
-    }
-
-    property var dialogFocusTarget: null
-
-    function rememberDialogFocus() {
-        dialogFocusTarget = activeFocusItem
-    }
+    function openKeyboardShortcuts() { keyboardShortcuts.openKeyboardShortcuts() }
+    function dismissKeyboardShortcuts(restoreFocus) { keyboardShortcuts.dismissKeyboardShortcuts(restoreFocus) }
+    function openFileDialog() { fileActions.openFileDialog() }
+    function openSaveAsDialog(exporting = false) { fileActions.openSaveAsDialog(exporting) }
+    function openFrameSaveAsDialog() { fileActions.openFrameSaveAsDialog() }
+    function saveCurrentImage() { fileActions.saveCurrentImage() }
+    function requestImageOverwrite() { fileActions.requestImageOverwrite() }
+    function saveEditedImage(destinationUrl) { fileActions.saveEditedImage(destinationUrl) }
+    function saveCurrentMotionFrame(destinationUrl) { fileActions.saveCurrentMotionFrame(destinationUrl) }
+    function acceptFrameDestination(destinationUrl) { fileActions.acceptFrameDestination(destinationUrl) }
+    function suggestedSaveAsUrl() { return fileActions.suggestedSaveAsUrl() }
+    function exportPreventsClose() { return fileActions.exportPreventsClose() }
+    function failedDraftPreventsClose() { return fileActions.failedDraftPreventsClose() }
+    function dismissCloseExportFeedback() { fileActions.dismissCloseExportFeedback() }
 
     function scheduleOpenActionFocus() {
         openActionFocusTimer.restart()
-    }
-
-    function restoreDialogFocus() {
-        const target = dialogFocusTarget
-        dialogFocusTarget = null
-        Qt.callLater(function() {
-            if (target && target.visible && target.enabled)
-                target.forceActiveFocus(Qt.OtherFocusReason)
-            else if (!root.hasImage() && imageViewport.focusOpenAction())
-                return
-            else
-                root.contentItem.forceActiveFocus(Qt.OtherFocusReason)
-        })
-    }
-
-    function reportDialogFailure(message) {
-        notificationCenter.finish("dialog", "error", qsTr("File picker unavailable"), message)
-        restoreDialogFocus()
-    }
-
-    function connectFileDialog(dialog, chosen) {
-        dialog.fileChosen.connect(chosen)
-        dialog.openFailed.connect(root.reportDialogFailure)
-        dialog.accepted.connect(root.restoreDialogFocus)
-        dialog.rejected.connect(root.restoreDialogFocus)
-        dialog.openSafely()
-    }
-
-    function resetFailedDialog(loader: Loader) {
-        if (loader.status !== Loader.Error)
-            return
-        reportDialogFailure(qsTr("The file picker could not be loaded. Check the installation and try again."))
-        failedDialogResetTimer.pendingLoaders = failedDialogResetTimer.pendingLoaders.concat([loader])
-        failedDialogResetTimer.restart()
-    }
-
-    Timer {
-        id: failedDialogResetTimer
-        property var pendingLoaders: []
-        interval: 0
-        repeat: false
-        onTriggered: {
-            const failed = pendingLoaders
-            pendingLoaders = []
-            for (let index = 0; index < failed.length; ++index) {
-                const loader = failed[index]
-                if (loader && loader.status === Loader.Error) {
-                    loader.active = false
-                    loader.source = ""
-                }
-            }
-        }
-    }
-
-    function openFileDialog() {
-        if (fileDialogVisible)
-            return
-        rememberDialogFocus()
-        if (openDialogLoader.dialog) {
-            openDialogLoader.dialog.openSafely()
-            return
-        }
-
-        if (!openDialogLoader.active) {
-            openDialogLoader.setSource(
-                "qrc:/Licasa/qml/OpenDialog.qml",
-                { "formatSupport": root.formatSupport }
-            )
-            openDialogLoader.active = true
-        }
-    }
-
-    function suggestedSaveAsUrl() {
-        return FileUrls.suggestedEditedCopy(residentImageUrl, "original",
-                                           formatSupport.saveNameFilters)
-    }
-
-    function suggestedFrameSaveAsUrl() {
-        return FileUrls.suggestedCopy(residentImageUrl, "frame", "png")
-    }
-
-    function saveCurrentMotionFrame(destinationUrl) {
-        if (!FileUrls.isLocal(residentImageUrl)
-                || !FileUrls.isLocal(destinationUrl)
-                || !motionPhotoFrameSaveCoordinator
-                || !motionPhotoFrameSaveCoordinator.canSaveFrame) {
-            return
-        }
-
-        pendingSaveKind = "frame"
-        motionPhotoFrameSaveCoordinator.saveCurrentFrame(
-            residentImageUrl,
-            destinationUrl,
-            { "scale": 1.0, "quality": 95 },
-            root
-        )
-    }
-
-    function openFrameSaveAsDialog() {
-        if (fileDialogVisible || !hasAssignedImage()
-                || imageSaveService.busy
-                || !motionPhotoFrameSaveCoordinator
-                || !motionPhotoFrameSaveCoordinator.canSaveFrame) {
-            return
-        }
-
-        rememberDialogFocus()
-        const suggestion = suggestedFrameSaveAsUrl()
-        if (frameSaveDialogLoader.dialog) {
-            frameSaveDialogLoader.dialog.suggestedFile = suggestion
-            frameSaveDialogLoader.dialog.openSafely()
-            return
-        }
-
-        if (!frameSaveDialogLoader.active) {
-            frameSaveDialogLoader.setSource(
-                "qrc:/Licasa/qml/FrameSaveDialog.qml",
-                {
-                    "formatSupport": root.formatSupport,
-                    "suggestedFile": suggestion
-                }
-            )
-            frameSaveDialogLoader.active = true
-        }
     }
 
     function editorEditValues() {
         return editorSession.editValues()
     }
 
-    function startImageSave(destinationUrl, exportValues) {
-        finishPendingEditorInput(true)
-        if (!editorSourceIsCurrent()) return
-        if (!FileUrls.isLocal(residentImageUrl) || !FileUrls.isLocal(destinationUrl)
-                || editorCropMode || imageSaveService.busy)
-            return
-
-        editorSaveStatus = ""
-        stopMotionPhotoPlaybackForLifecycle()
-        pendingSaveKind = "image"
-        pendingSavedEdits = JSON.stringify(editorEditValues())
-        imageSaveService.save(
-            residentImageUrl,
-            destinationUrl,
-            editorEditValues(),
-            exportValues,
-            root, editorSourceVersion
-        )
-    }
-
-    function saveEditedImage(destinationUrl) {
-        if (!pendingCopyIntent) {
-            startImageSave(destinationUrl, { "format": "original", "scale": 1.0, "quality": 95, "copyOnly": true })
-            return
-        }
-        const intent = pendingCopyIntent
-        pendingCopyIntent = null
-        if (intent.source !== String(residentImageUrl) || intent.revision !== imageRevision) {
-            editorSaveStatus = qsTr("The open image changed. Start the export again.")
-            return
-        }
-        if (imageSaveService.busy || !editorSourceIsCurrent()) return
-        pendingSaveKind = intent.kind
-        pendingSavedEdits = JSON.stringify(intent.edits)
-        imageSaveService.save(residentImageUrl, destinationUrl, intent.edits, intent.options, root, intent.sourceVersion || "")
-    }
-
-    function saveCurrentImage() {
-        finishPendingEditorInput(true)
-        if (editorHasAdjustments)
-            startImageSave(residentImageUrl, {
-                "format": "original",
-                "scale": 1.0,
-                "quality": 95
-            })
-    }
-
-    function requestImageOverwrite() {
-        finishPendingEditorInput(true)
-        if (!editorHasAdjustments || editorCropMode || imageSaveService.busy
-                || !hasAssignedImage() || fullscreenSideMenu.panelVisible)
-            return
-        if (!fullScreenMode)
-            setFullScreenState(true)
-        setEditPanelOpen(true)
-        editorSidePanel.requestSaveConfirmation()
-    }
-
-    function openSaveAsDialog(exporting = false) {
-        finishPendingEditorInput(true)
-        if (!editorSourceIsCurrent()) return
-        if (fileDialogVisible || !hasAssignedImage() || imageSaveService.busy)
-            return
-
-        rememberDialogFocus()
-        const options = exporting ? editorSession.exportValues()
-            : { "format": "original", "scale": 1.0, "quality": 95, "copyOnly": true }
-        pendingCopyIntent = { "source": String(residentImageUrl), "revision": imageRevision,
-            "edits": editorEditValues(), "options": options, "kind": exporting ? "export" : "image",
-            "sourceVersion": editorSourceVersion }
-        const suggestion = FileUrls.suggestedEditedCopy(residentImageUrl, options.format,
-            formatSupport.saveNameFilters)
-        if (saveDialogLoader.dialog) {
-            saveDialogLoader.dialog.title = exporting ? qsTr("Export image") : qsTr("Save as a copy")
-            saveDialogLoader.dialog.fileFormat = exporting && options.format !== "original" ? options.format : ""
-            saveDialogLoader.dialog.suggestedFile = suggestion
-            saveDialogLoader.dialog.openSafely()
-            return
-        }
-
-        if (!saveDialogLoader.active) {
-            saveDialogLoader.setSource(
-                "qrc:/Licasa/qml/SaveDialog.qml",
-                {
-                    "formatSupport": root.formatSupport,
-                    "suggestedFile": suggestion,
-                    "fileFormat": exporting && options.format !== "original" ? options.format : "",
-                    "title": exporting ? qsTr("Export image") : qsTr("Save as a copy")
-                }
-            )
-            saveDialogLoader.active = true
-        }
+    function editorExportValues() {
+        return editorSession.exportValues()
     }
 
     function finishSavedImage(sourceUrl, destinationUrl) {
@@ -2178,7 +1901,7 @@ Window {
 
         stopMotionPhotoPlaybackForLifecycle()
         fullResTimer.stop()
-        windowManager.releasePictureResources()
+        windowManager.releasePictureResources(root)
         residentImageUrl = destinationUrl
         currentImageUrl = destinationUrl
         readImageMetadata(destinationUrl, false)
@@ -2193,13 +1916,15 @@ Window {
         previewPhase = imageLimitedToPreview
             || (rawPreviewFirst && !rawFastPhase)
             || currentImageAnimated
-            || shouldUsePreview()
+            || ImageRequestPolicy.shouldUsePreview(root)
         imageRevision += 1
         refreshEditedPreviewSource()
         editorSaveStatus = qsTr("Saved %1").arg(currentFileName)
     }
 
     function hideToBackground() {
+        if (exportPreventsClose() || failedDraftPreventsClose())
+            return
         if (backgroundModeManager.enabled && persistentShell) {
             clearImageState()
             root.visible = false
@@ -2210,6 +1935,8 @@ Window {
     }
 
     function quitApp() {
+        if (exportPreventsClose() || failedDraftPreventsClose())
+            return
         finishPendingEditorInput(true)
         windowManager.quitApplication()
     }
@@ -2224,6 +1951,29 @@ Window {
         cropSizeEstimateTimer.stop()
         photoAssetProbe.cancel()
         stopMotionPhotoPlaybackForLifecycle()
+    }
+
+    ViewerSaveCoordinator {
+        id: fileActions
+        viewer: root
+        notifications: notificationCenter
+        sidePanel: editorSidePanel
+        settingsMenu: fullscreenSideMenu
+        viewport: imageViewport
+        statusWindow: exportCloseWindow
+    }
+
+    ExportStatusWindow {
+        id: exportCloseWindow
+        hostWindow: root
+        saveParticipated: fileActions.closeSaveParticipated
+        savePending: fileActions.closeSavePending
+        motionPending: fileActions.closeMotionPending
+        animationPending: fileActions.closeAnimationPending
+        savingFrame: fileActions.ownedSaveKind === "frame"
+        results: fileActions.closeExportResults
+        onDismissRequested: fileActions.dismissCloseExportFeedback()
+        onCancelRequested: fileActions.cancelAllOwnedWork()
     }
 
     EditorSession {
@@ -2368,7 +2118,7 @@ Window {
             windowedWheelSensitivity: root.windowedWheelSensitivity
             maxWheelDeltaPerEvent: root.maxWheelDeltaPerEvent
             interactionBlocked: false
-            canOpen: function(u) { return root.formatSupport.canOpen(u) }
+            function acceptsDroppedUrl(url: url): bool { return root.formatSupport.canOpen(url) }
             onZoomRequested: function(factor, px, py) {
                 root.zoomByFactor(factor, px, py)
             }
@@ -2419,6 +2169,10 @@ Window {
     }
 
     onClosing: function(close) {
+        if (exportPreventsClose() || failedDraftPreventsClose()) {
+            close.accepted = false
+            return
+        }
         dismissKeyboardShortcuts(false)
         clearImageState()
         if (backgroundModeManager.enabled && persistentShell) {
@@ -2491,14 +2245,6 @@ Window {
     Connections {
         target: root.imageSaveService
 
-        function onBusyChanged() {
-            if (!root.imageSaveService.busy || root.pendingSaveKind.length === 0)
-                return
-            const frame = root.pendingSaveKind === "frame"
-            notificationCenter.begin("save", frame ? qsTr("Saving frame") : qsTr("Saving image"),
-                                     frame ? qsTr("Writing a PNG copy…") : qsTr("Writing your changes…"))
-        }
-
         function onSizeEstimateReady(sourceUrl, requestId, byteCount, errorMessage, requestOwner) {
             if (requestOwner !== root) return
             if (root.editorSourceChanged) return
@@ -2518,104 +2264,6 @@ Window {
                 return
             root.cropEstimateText = byteCount > 0
                 ? root.formatFileSize(byteCount) : qsTr("size unavailable")
-        }
-
-        function onSaveCompleted(sourceUrl, destinationUrl, requestOwner) {
-            if (requestOwner !== root && String(sourceUrl) === String(root.residentImageUrl)
-                    && String(destinationUrl) === String(sourceUrl)) {
-                root.editorSourceIsCurrent()
-                return
-            }
-            if (requestOwner !== root || (root.pendingSaveKind !== "image" && root.pendingSaveKind !== "export"))
-                return
-            const exported = root.pendingSaveKind === "export"
-            root.pendingSaveKind = ""
-            if (!FileUrls.isLocal(root.residentImageUrl)
-                    || sourceUrl.toString() !== root.residentImageUrl.toString())
-                return
-            if (!exported && root.pendingSavedEdits === JSON.stringify(root.editorEditValues()))
-                root.finishSavedImage(sourceUrl, destinationUrl)
-            else if (String(destinationUrl) === String(sourceUrl))
-                root.editorSourceIsCurrent()
-            notificationCenter.finish("save", "success", qsTr("Image saved"),
-                                      FileUrls.fileName(destinationUrl))
-        }
-
-        function onSaveFailed(sourceUrl, message, requestOwner) {
-            if (requestOwner !== root || (root.pendingSaveKind !== "image" && root.pendingSaveKind !== "export"))
-                return
-            root.pendingSaveKind = ""
-            if (FileUrls.isLocal(root.residentImageUrl)
-                    && sourceUrl.toString() === root.residentImageUrl.toString()) {
-                root.editorSaveStatus = message
-                notificationCenter.finish("save", "error", qsTr("Image could not be saved"), message)
-            }
-        }
-
-        function onFrameSaveCompleted(sourceUrl, destinationUrl, requestOwner) {
-            if (requestOwner !== root || root.pendingSaveKind !== "frame")
-                return
-            root.pendingSaveKind = ""
-            if (FileUrls.isLocal(root.residentImageUrl)
-                    && sourceUrl.toString() === root.residentImageUrl.toString()) {
-                console.info(qsTr("Saved Motion Photo frame:"), destinationUrl.toString())
-                notificationCenter.finish("save", "success", qsTr("Frame saved"),
-                                          FileUrls.fileName(destinationUrl))
-            }
-        }
-
-        function onFrameSaveFailed(sourceUrl, message, requestOwner) {
-            if (requestOwner !== root || root.pendingSaveKind !== "frame")
-                return
-            root.pendingSaveKind = ""
-            if (FileUrls.isLocal(root.residentImageUrl)
-                    && sourceUrl.toString() === root.residentImageUrl.toString()) {
-                console.warn(qsTr("Motion Photo frame save failed:"), message)
-                notificationCenter.finish("save", "error", qsTr("Frame could not be saved"), message)
-            }
-        }
-    }
-
-    Connections {
-        target: root.motionPhotoExportService
-
-        function onBusyChanged() {
-            if (root.motionPhotoExportService.busy)
-                notificationCenter.begin("motion-export", qsTr("Exporting Motion Photo"),
-                                         qsTr("Copying the video…"))
-        }
-
-        function onExportCompleted(sourceUrl, destinationUrl) {
-            if (sourceUrl.toString() === String(root.residentImageUrl))
-                notificationCenter.finish("motion-export", "success", qsTr("Video exported"),
-                                          FileUrls.fileName(destinationUrl))
-        }
-
-        function onExportFailed(sourceUrl, message) {
-            if (sourceUrl.toString() === String(root.residentImageUrl))
-                notificationCenter.finish("motion-export", "error", qsTr("Video export failed"), message)
-        }
-    }
-
-    Connections {
-        target: root.animationExportService
-
-        function onBusyChanged() {
-            if (root.animationExportService.busy)
-                notificationCenter.begin("animation-export", qsTr("Exporting animation"),
-                                         qsTr("Copying the animation…"))
-        }
-
-        function onExportCompleted(sourceUrl, destinationUrl) {
-            if (sourceUrl.toString() === String(root.residentImageUrl))
-                notificationCenter.finish("animation-export", "success", qsTr("Animation exported"),
-                                          FileUrls.fileName(destinationUrl))
-        }
-
-        function onExportFailed(sourceUrl, message) {
-            if (sourceUrl.toString() === String(root.residentImageUrl))
-                notificationCenter.finish("animation-export", "error",
-                                          qsTr("Animation export failed"), message)
         }
     }
 
@@ -2729,252 +2377,6 @@ Window {
             root.scheduleOpenActionFocus()
     }
 
-    Shortcut {
-        objectName: "keyboardShortcutsShortcut"
-        sequence: ShortcutCatalog.sequence("help")
-        enabled: !root.modalInteractionVisible && !editorSidePanel.overwriteConfirmationOpen
-        autoRepeat: false
-        onActivated: root.openKeyboardShortcuts()
-    }
-
-    Shortcut { enabled: !root.modalInteractionVisible; sequence: ShortcutCatalog.sequence("open"); onActivated: root.openFileDialog() }
-    Shortcut {
-        enabled: !root.modalInteractionVisible && !editorSidePanel.panelVisible
-        objectName: "settingsPreferencesShortcut"
-        sequence: ShortcutCatalog.sequence("preferences")
-        onActivated: fullscreenSideMenu.panelOpen = !fullscreenSideMenu.panelOpen
-    }
-    Shortcut {
-        objectName: "overwriteSaveShortcut"
-        enabled: !root.modalInteractionVisible
-        sequence: ShortcutCatalog.sequence("save")
-        onActivated: root.requestImageOverwrite()
-    }
-    Shortcut { enabled: !root.modalInteractionVisible; sequence: ShortcutCatalog.sequence("saveCopy"); onActivated: root.openSaveAsDialog() }
-
-    Shortcut { enabled: !root.modalInteractionVisible;
-        sequence: ShortcutCatalog.sequence("escape")
-        onActivated: {
-            if (editorSidePanel.overwriteConfirmationOpen) {
-                editorSidePanel.cancelSaveConfirmation()
-                return
-            }
-            if (notificationCenter.historyOpen) {
-                notificationCenter.historyOpen = false
-                return
-            }
-            if (root.editorCropMode) {
-                root.cancelCropMode()
-                return
-            }
-
-            if (root.editPanelOpen) {
-                root.setEditPanelOpen(false)
-                return
-            }
-
-            if (fullscreenSideMenu.panelOpen) {
-                fullscreenSideMenu.panelOpen = false
-                return
-            }
-
-            if (root.fullScreenMode) {
-                root.exitFullScreenToImage()
-                return
-            }
-
-            root.hideToBackground()
-        }
-    }
-
-    Shortcut { sequence: ShortcutCatalog.sequence("fit"); enabled: !root.modalInteractionVisible && (!fullscreenSideMenu.panelOpen && !notificationCenter.historyOpen); onActivated: root.fitToWindow() }
-    Shortcut { sequence: ShortcutCatalog.sequence("actualSize"); enabled: !root.modalInteractionVisible && (!fullscreenSideMenu.panelOpen && !notificationCenter.historyOpen); onActivated: root.actualSize() }
-    Shortcut { enabled: !root.modalInteractionVisible;
-        sequence: ShortcutCatalog.sequence("crop")
-        onActivated: {
-            if (root.fullScreenMode && root.editPanelOpen && !root.editorCropMode)
-                root.beginCropMode()
-        }
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("applyCrop")
-        enabled: !root.modalInteractionVisible && (root.editorCropMode)
-        onActivated: {
-            if (root.editorCropMode)
-                root.applyDraftCrop()
-        }
-    }
-    Shortcut { enabled: !root.modalInteractionVisible; sequence: ShortcutCatalog.sequence("quit"); onActivated: root.quitApp() }
-    Shortcut { enabled: !root.modalInteractionVisible;
-        sequence: ShortcutCatalog.sequence("undo")
-        onActivated: {
-            if (root.fullScreenMode && root.editPanelOpen)
-                root.undoEditorChange()
-        }
-    }
-    Shortcut { enabled: !root.modalInteractionVisible;
-        sequence: ShortcutCatalog.sequence("redo")
-        onActivated: {
-            if (root.fullScreenMode && root.editPanelOpen)
-                root.redoEditorChange()
-        }
-    }
-    Shortcut { enabled: !root.modalInteractionVisible; sequence: ShortcutCatalog.sequence("fullscreen"); onActivated: root.toggleFullScreen() }
-    Shortcut { sequence: ShortcutCatalog.sequence("zoomIn"); enabled: !root.modalInteractionVisible && (!fullscreenSideMenu.panelOpen && !notificationCenter.historyOpen); onActivated: root.zoomFromKeyboard(1.15) }
-    Shortcut { sequence: ShortcutCatalog.sequence("zoomInAlias"); enabled: !root.modalInteractionVisible && (!fullscreenSideMenu.panelOpen && !notificationCenter.historyOpen); onActivated: root.zoomFromKeyboard(1.15) }
-    Shortcut { sequence: ShortcutCatalog.sequence("zoomOut"); enabled: !root.modalInteractionVisible && (!fullscreenSideMenu.panelOpen && !notificationCenter.historyOpen); onActivated: root.zoomFromKeyboard(1.0 / 1.15) }
-
-    Shortcut {
-        objectName: "editorShortcut"
-        sequence: ShortcutCatalog.sequence("editor")
-        enabled: !root.modalInteractionVisible && !root.editorCropMode && !fullscreenSideMenu.panelVisible
-        onActivated: {
-            if (root.fullScreenMode && root.hasAssignedImage())
-                root.setEditPanelOpen(!root.editPanelOpen)
-        }
-    }
-    Shortcut {
-        objectName: "settingsShortcut"
-        sequence: ShortcutCatalog.sequence("settings")
-        enabled: !root.modalInteractionVisible && !root.editorCropMode && !editorSidePanel.panelVisible
-        onActivated: {
-            if (root.fullScreenMode) {
-                notificationCenter.historyOpen = false
-                fullscreenSideMenu.panelOpen = !fullscreenSideMenu.panelOpen
-            }
-        }
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("notifications")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && !root.editPanelOpen && !fullscreenSideMenu.panelOpen)
-        onActivated: notificationCenter.historyOpen = !notificationCenter.historyOpen
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("pageDown")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && (root.editPanelOpen || fullscreenSideMenu.panelOpen
-            || notificationCenter.historyOpen))
-        onActivated: {
-            if (notificationCenter.historyOpen)
-                notificationCenter.scrollHistoryByPage(1)
-            else if (fullscreenSideMenu.panelOpen)
-                fullscreenSideMenu.scrollByPage(1)
-            else
-                editorSidePanel.scrollByPage(1)
-        }
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("pageUp")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && (root.editPanelOpen || fullscreenSideMenu.panelOpen
-            || notificationCenter.historyOpen))
-        onActivated: {
-            if (notificationCenter.historyOpen)
-                notificationCenter.scrollHistoryByPage(-1)
-            else if (fullscreenSideMenu.panelOpen)
-                fullscreenSideMenu.scrollByPage(-1)
-            else
-                editorSidePanel.scrollByPage(-1)
-        }
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("adjustTool")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && root.editPanelOpen)
-        onActivated: editorSidePanel.activateTool("adjust")
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("cropTool")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && root.editPanelOpen)
-        onActivated: editorSidePanel.activateTool("crop")
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("looksTool")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && root.editPanelOpen)
-        onActivated: editorSidePanel.activateTool("looks")
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("exportTool")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && root.editPanelOpen)
-        onActivated: editorSidePanel.activateTool("export")
-    }
-
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("previous")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && !root.editPanelOpen && !fullscreenSideMenu.panelOpen
-            && !notificationCenter.historyOpen
-            && !(root.temporalControlsItem && root.temporalControlsItem.keyboardFocusWithin))
-        onActivated: root.browseImage(-1)
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("next")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && !root.editPanelOpen && !fullscreenSideMenu.panelOpen
-            && !notificationCenter.historyOpen
-            && !(root.temporalControlsItem && root.temporalControlsItem.keyboardFocusWithin))
-        onActivated: root.browseImage(1)
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("zoomUp")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && !root.editPanelOpen && !fullscreenSideMenu.panelOpen
-            && !notificationCenter.historyOpen
-            && !(root.temporalControlsItem && root.temporalControlsItem.keyboardFocusWithin))
-        onActivated: root.zoomFromKeyboard(1.15)
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("zoomDown")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && !root.editPanelOpen && !fullscreenSideMenu.panelOpen
-            && !notificationCenter.historyOpen
-            && !(root.temporalControlsItem && root.temporalControlsItem.keyboardFocusWithin))
-        onActivated: root.zoomFromKeyboard(1.0 / 1.15)
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("panLeft")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && !fullscreenSideMenu.panelOpen
-            && !notificationCenter.historyOpen)
-        onActivated: root.moveImage(-48, 0)
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("panRight")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && !fullscreenSideMenu.panelOpen
-            && !notificationCenter.historyOpen)
-        onActivated: root.moveImage(48, 0)
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("panUp")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && !fullscreenSideMenu.panelOpen
-            && !notificationCenter.historyOpen)
-        onActivated: root.moveImage(0, -48)
-    }
-    Shortcut {
-        sequence: ShortcutCatalog.sequence("panDown")
-        enabled: !root.modalInteractionVisible && (root.fullScreenMode && !fullscreenSideMenu.panelOpen
-            && !notificationCenter.historyOpen)
-        onActivated: root.moveImage(0, 48)
-    }
-    Shortcut { sequence: ShortcutCatalog.sequence("cropLeft"); enabled: !root.modalInteractionVisible && (root.editorCropMode); onActivated: cropOverlay.keyboardAdjust(-1, 0, false) }
-    Shortcut { sequence: ShortcutCatalog.sequence("cropRight"); enabled: !root.modalInteractionVisible && (root.editorCropMode); onActivated: cropOverlay.keyboardAdjust(1, 0, false) }
-    Shortcut { sequence: ShortcutCatalog.sequence("cropUp"); enabled: !root.modalInteractionVisible && (root.editorCropMode); onActivated: cropOverlay.keyboardAdjust(0, -1, false) }
-    Shortcut { sequence: ShortcutCatalog.sequence("cropDown"); enabled: !root.modalInteractionVisible && (root.editorCropMode); onActivated: cropOverlay.keyboardAdjust(0, 1, false) }
-    Shortcut { sequence: ShortcutCatalog.sequence("cropResizeLeft"); enabled: !root.modalInteractionVisible && (root.editorCropMode); onActivated: cropOverlay.keyboardAdjust(-1, 0, true) }
-    Shortcut { sequence: ShortcutCatalog.sequence("cropResizeRight"); enabled: !root.modalInteractionVisible && (root.editorCropMode); onActivated: cropOverlay.keyboardAdjust(1, 0, true) }
-    Shortcut { sequence: ShortcutCatalog.sequence("cropResizeUp"); enabled: !root.modalInteractionVisible && (root.editorCropMode); onActivated: cropOverlay.keyboardAdjust(0, -1, true) }
-    Shortcut { sequence: ShortcutCatalog.sequence("cropResizeDown"); enabled: !root.modalInteractionVisible && (root.editorCropMode); onActivated: cropOverlay.keyboardAdjust(0, 1, true) }
-
-    Shortcut { enabled: !root.modalInteractionVisible;
-        sequence: ShortcutCatalog.sequence("reset")
-        onActivated: {
-            if (root.fullScreenMode && root.hasAssignedImage())
-                root.resetEditorAdjustments()
-        }
-    }
-
-    Shortcut { enabled: !root.modalInteractionVisible;
-        sequence: ShortcutCatalog.sequence("compare")
-        onActivated: {
-            if (root.fullScreenMode && root.hasAssignedImage() && !root.editorCropMode) {
-                root.compareOriginal = !root.compareOriginal
-                root.scheduleEditedPreviewRefresh()
-            }
-        }
-    }
-
     Item {
         id: viewerScene
         objectName: "viewerScene"
@@ -3021,7 +2423,7 @@ Window {
                 && !root.imageLimitedToPreview
                 && !root.currentImageAnimated
                 && root.fullResolutionRenderingEnabled
-                && root.parallelOpeningWorthwhile()
+                && ImageRequestPolicy.parallelOpeningWorthwhile(root)
             previewFirstPreloadEnabled: !root.browseBurstActive && !root.browseAwaitingFrame
                 && !root.imageLimitedToPreview && !root.currentImageAnimated
                 && root.fullResolutionRenderingEnabled
@@ -3059,8 +2461,8 @@ Window {
                 || editorSidePanel.pointerInsidePanel
                 || fullscreenSideMenu.pointerInsidePanel
 
-            canOpen: function(u) {
-                return root.formatSupport.canOpen(u)
+            function acceptsDroppedUrl(url: url): bool {
+                return root.formatSupport.canOpen(url)
             }
 
             onPanRequested: function(dx, dy) {
@@ -3073,7 +2475,7 @@ Window {
             }
 
             onPixelSampleRequested: function(viewportX, viewportY, pixelX, pixelY) {
-                const sample = windowManager.sampleDisplayedPixel(root, viewportX, viewportY)
+                const sample = root.windowManager.sampleDisplayedPixel(root, viewportX, viewportY)
                 imageViewport.sampledPixelColor = sample && sample.red !== undefined
                     ? sample : null
                 imageViewport.sampledPixelX = pixelX
@@ -3145,15 +2547,17 @@ Window {
                 const openingImage = root.imageOpenStartedMs >= 0
                     && notificationCenter.isLoading("image")
                 root.imageOpenStartedMs = -1
-                notificationCenter.finish("image", "error",
-                                          openingImage
-                                              ? (previewAvailable ? qsTr("Full resolution could not load")
-                                                                  : qsTr("Image could not be opened"))
-                                              : qsTr("Image update failed"),
-                                          previewAvailable
-                                              ? (openingImage ? qsTr("The preview is still available.")
-                                                              : qsTr("The current image is still available."))
-                                              : root.currentFileName)
+                const retainedPrevious = root.awaitingReplacementRaster && previewAvailable
+                const title = retainedPrevious || (openingImage && !previewAvailable)
+                    ? qsTr("Image could not be opened")
+                    : openingImage ? qsTr("Full resolution could not load")
+                                   : qsTr("Image update failed")
+                const detail = retainedPrevious
+                    ? root.currentFileName + " · " + qsTr("The current image is still available.")
+                    : !previewAvailable ? root.currentFileName
+                    : openingImage ? qsTr("The preview is still available.")
+                                   : qsTr("The current image is still available.")
+                notificationCenter.finish("image", "error", title, detail)
                 if (root.pendingImageReveal)
                     root.revealLoadedImage()
                 if (!previewAvailable)
@@ -3179,6 +2583,7 @@ Window {
             }
 
             onImageReady: {
+                root.awaitingReplacementRaster = false
                 if (root.nearbyPreviewsAwaitingFrame)
                     root.nearbyPreviewsReadyForFrame = true
                 root.decodedFullBaseReady = root.previewPhase
@@ -3328,7 +2733,7 @@ Window {
             // The tray is instantiated only for a live animated-image controller or
             // a validated Motion Photo session. Merely probing motion metadata does
             // not load Qt Multimedia; first playback intent remains the lazy boundary.
-            active: root.fullScreenMode && root.hasImage()
+            active: root.fullScreenMode && root.editorSourceAvailable && root.hasImage()
                 && !root.editPanelOpen
                 && !root.editorHasAdjustments
                 && ((root.currentImageAnimated && root.animationController !== null)
@@ -3375,7 +2780,7 @@ Window {
                 if (!service)
                     return
                 root.motionPhotoExportService = service
-                temporalExportCoordinatorLoader.requestExport("motion")
+                fileActions.requestTemporalExport("motion")
             }
 
             function onExportAnimationAsRequested() {
@@ -3383,58 +2788,7 @@ Window {
                 if (!service)
                     return
                 root.animationExportService = service
-                temporalExportCoordinatorLoader.requestExport("animation")
-            }
-        }
-
-        Loader {
-            id: temporalExportCoordinatorLoader
-
-            // Keep Item 12 export presentation completely cold until the user
-            // explicitly asks to export. Motion Photo capability becoming
-            // available must not compete with first-frame playback startup.
-            active: false
-            asynchronous: true
-            property string pendingExportKind: ""
-
-            function dispatchExport(kind) {
-                if (!item)
-                    return false
-                if (kind === "motion")
-                    item.openMotionExportDialog()
-                else if (kind === "animation")
-                    item.openAnimationExportDialog()
-                else
-                    return false
-                return true
-            }
-
-            function requestExport(kind) {
-                root.rememberDialogFocus()
-                if (dispatchExport(kind))
-                    return
-
-                pendingExportKind = kind
-                if (active)
-                    return
-
-                setSource(Qt.resolvedUrl("TemporalExportCoordinator.qml"), {
-                    sourceUrl: Qt.binding(function() { return root.residentImageUrl }),
-                    imageAnimated: Qt.binding(function() { return root.currentImageAnimated }),
-                    motionExportService: Qt.binding(function() { return root.motionPhotoExportService }),
-                    animationExportService: Qt.binding(function() { return root.animationExportService })
-                })
-                active = true
-            }
-
-            onStatusChanged: root.resetFailedDialog(temporalExportCoordinatorLoader)
-
-            onLoaded: {
-                item.dialogFailed.connect(root.reportDialogFailure)
-                item.dialogClosed.connect(root.restoreDialogFocus)
-                const kind = pendingExportKind
-                pendingExportKind = ""
-                dispatchExport(kind)
+                fileActions.requestTemporalExport("animation")
             }
         }
 
@@ -3468,13 +2822,23 @@ Window {
 
         NotificationCenter {
             id: notificationCenter
-            objectName: "notificationCenter"
-            anchors.fill: parent
-            z: fullscreenSideMenu.panelVisible || editorSidePanel.panelVisible ? 900 : 1600
-            appVisible: root.visible
-            fullScreenMode: root.fullScreenMode
+                objectName: "notificationCenter"
+                anchors.fill: parent
+                z: fullscreenSideMenu.panelVisible || editorSidePanel.panelVisible ? 900 : 1600
+                appVisible: root.visible
+                fullScreenMode: root.fullScreenMode
+                readonly property var windowedFailureKeys: ["save", "save-draft", "motion-export",
+                    "animation-export", "motion-playback"]
+                // Outside fullscreen only failures a person must see appear.
+                visible: appVisible && (fullScreenMode || (toastVisible && (toastOperationKey === "dialog"
+                    || (toastCategory === "error"
+                        && windowedFailureKeys.indexOf(toastOperationKey) >= 0))))
             cornerControlMargin: root.cornerControlMargin
             closeButtonSize: root.fullScreenMode ? root.cornerControlSize : 36
+            onCancelRequested: function(key) {
+                fileActions.cancelOperation(key)
+                root.contentItem.forceActiveFocus(Qt.OtherFocusReason)
+            }
         }
 
         FullscreenSideMenu {
@@ -3601,8 +2965,6 @@ Window {
 
             onColorManagedRenderingChanged: function(enabled) {
                 root.viewerPreferences.colorManagedRenderingEnabled = enabled
-                root.imageRevision += 1
-                root.refreshEditedPreviewSource()
             }
 
             onMaximumImageMemoryMiBRequested: function(value) {
@@ -3620,7 +2982,7 @@ Window {
             anchors.fill: parent
             z: 1100
 
-            hasImage: root.fullScreenMode && root.hasAssignedImage()
+            hasImage: root.fullScreenMode && root.editorSourceAvailable
             panelOpen: root.editPanelOpen
             imageSource: root.residentImageUrl || ""
             smoothMotionEnabled: root.smoothMenuMotionEnabled
@@ -3786,74 +3148,17 @@ Window {
 
     }
 
-    Loader {
-        id: shortcutsLoader
-        objectName: "shortcutsLoader"
+    ViewerShortcuts {
+        id: keyboardShortcuts
         anchors.fill: parent
+        // The reference sheet covers the whole window.
         z: 3000
-        active: false
-        onStatusChanged: {
-            if (status === Loader.Error) {
-                root.dismissKeyboardShortcuts(true)
-                notificationCenter.finish("shortcuts", "error", qsTr("Keyboard shortcuts unavailable"),
-                    qsTr("The shortcut reference could not be opened. Check the installation and try again."))
-            }
-        }
-    }
-    Connections {
-        target: shortcutsLoader.item
-        function onDismissed() { root.dismissKeyboardShortcuts(true) }
-    }
-
-    Loader {
-        id: openDialogLoader
-        objectName: "openDialogLoader"
-        onStatusChanged: root.resetFailedDialog(openDialogLoader)
-
-        readonly property var dialog: item
-
-        active: false
-        asynchronous: true
-
-        onLoaded: {
-            if (dialog) {
-                root.connectFileDialog(dialog, root.loadImageUrl)
-            }
-        }
-    }
-
-    Loader {
-        id: saveDialogLoader
-        objectName: "saveDialogLoader"
-        onStatusChanged: root.resetFailedDialog(saveDialogLoader)
-
-        readonly property var dialog: item
-
-        active: false
-        asynchronous: true
-
-        onLoaded: {
-            if (dialog) {
-                root.connectFileDialog(dialog, root.saveEditedImage)
-            }
-        }
-    }
-
-    Loader {
-        id: frameSaveDialogLoader
-        objectName: "frameSaveDialogLoader"
-        onStatusChanged: root.resetFailedDialog(frameSaveDialogLoader)
-
-        readonly property var dialog: item
-
-        active: false
-        asynchronous: true
-
-        onLoaded: {
-            if (dialog) {
-                root.connectFileDialog(dialog, root.saveCurrentMotionFrame)
-            }
-        }
+        viewer: root
+        notifications: notificationCenter
+        sidePanel: editorSidePanel
+        settingsMenu: fullscreenSideMenu
+        cropBox: cropOverlay
+        backdrop: viewerScene
     }
 
     NumberAnimation {
@@ -4023,13 +3328,22 @@ Window {
         interval: 24
         repeat: false
         onTriggered: {
+            // Replacing a picture which is still decoding would show none of them
+            // during a drag. The newest values follow once it has arrived.
+            if (imageViewport.decodePending && root.previewPhase === root.editRefreshPreviewPhase
+                    && root.renderedProviderSource === root.editRefreshSource) {
+                restart()
+                return
+            }
             const usePreview = root.imageLimitedToPreview || (root.rawPreviewFirst
-                ? !root.rawFullDetailRequested : root.shouldUsePreview())
+                ? !root.rawFullDetailRequested : ImageRequestPolicy.shouldUsePreview(root))
             const alreadyShown = usePreview && root.previewPhase
                 && imageViewport.imageStatus === Image.Ready && !imageViewport.decodePending
             const previousSource = root.renderedProviderSource
             root.previewPhase = usePreview
             root.refreshEditedPreviewSource()
+            root.editRefreshSource = root.renderedProviderSource
+            root.editRefreshPreviewPhase = usePreview
             // Promote only after ImageViewport reports that the edited preview
             // is ready. Starting this timer here can replace a still-decoding
             // preview with a second full-resolution request, retaining two

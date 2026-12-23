@@ -25,6 +25,12 @@ Item {
     property bool canSetCoverFrame: false
     property bool coverFramePreferred: false
     property bool currentIsPreferredCover: false
+    property bool coverRemovesOnPress: currentIsPreferredCover
+    // Timeline position of the stored cover, 0 to 1; negative when unknown.
+    property real coverMarkerPosition: -1.0
+    property bool loading: false
+    // A video that starts at once must not flash a loading state.
+    property bool loadingShown: false
     property bool interactionEnabled: true
     property real position: 0.0
     property int currentFrame: -1
@@ -32,7 +38,8 @@ Item {
     property bool timeBased: false
     property real positionMs: 0.0
     property real durationMs: 0.0
-    property string timeLabel: timeBased && durationMs > 0
+    property string timeLabel: loadingShown ? qsTr("Loading…")
+        : timeBased && durationMs > 0
         ? (formatTimeMs(positionMs) + " / " + formatTimeMs(durationMs))
         : frameCount > 0 && currentFrame >= 0
             ? (Math.min(currentFrame + 1, frameCount) + " / " + frameCount)
@@ -50,6 +57,21 @@ Item {
         || playButton.activeFocus || nextButton.activeFocus || scrubArea.activeFocus
         || exportMotionButton.activeFocus || saveFrameButton.activeFocus
         || coverFrameButton.activeFocus
+
+    onLoadingChanged: {
+        if (loading) {
+            loadingDelay.restart()
+            return
+        }
+        loadingDelay.stop()
+        loadingShown = false
+    }
+
+    Timer {
+        id: loadingDelay
+        interval: 200
+        onTriggered: root.loadingShown = true
+    }
 
     Keys.onPressed: function(event) {
         if (!root.canStep)
@@ -149,7 +171,8 @@ Item {
                 radius: 19
                 activeFocusOnTab: root.enabled
                 Accessible.role: Accessible.Button
-                Accessible.name: root.playing ? qsTr("Pause") : qsTr("Play")
+                Accessible.name: root.loadingShown ? qsTr("Loading video")
+                    : root.playing ? qsTr("Pause") : qsTr("Play")
                 Accessible.focusable: activeFocusOnTab
                 Accessible.focused: activeFocus
                 Accessible.onPressAction: root.togglePlaybackRequested()
@@ -166,10 +189,10 @@ Item {
 
                 Text {
                     anchors.centerIn: parent
-                    anchors.horizontalCenterOffset: root.playing ? 0 : 1
-                    text: root.playing ? "Ⅱ" : "▶"
+                    anchors.horizontalCenterOffset: root.playing || root.loadingShown ? 0 : 1
+                    text: root.loadingShown ? "…" : root.playing ? "Ⅱ" : "▶"
                     color: "#F4FFFFFF"
-                    font.pixelSize: root.playing ? 15 : 14
+                    font.pixelSize: root.playing || root.loadingShown ? 15 : 14
                     font.weight: Font.DemiBold
                     renderType: Text.NativeRendering
                 }
@@ -246,7 +269,10 @@ Item {
             Accessible.onDecreaseAction: root.seekRequested(Math.max(0, root.clampedPosition - 0.02))
             Accessible.role: Accessible.Slider
             Accessible.name: qsTr("Timeline")
-            Accessible.description: qsTr("Position in percent")
+            Accessible.description: root.coverMarkerPosition >= 0
+                ? qsTr("Position in percent. Cover frame at %1 percent.")
+                      .arg(Math.round(root.coverMarkerPosition * 100))
+                : qsTr("Position in percent")
             Accessible.focusable: activeFocusOnTab
             Accessible.focused: activeFocus
             Keys.onPressed: function(event) {
@@ -258,7 +284,10 @@ Item {
                     root.seekRequested(0)
                 else if (event.key === Qt.Key_End)
                     root.seekRequested(1)
-                else return
+                else if (event.key === Qt.Key_Space) {
+                    if (!event.isAutoRepeat)
+                        root.togglePlaybackRequested()
+                } else return
                 event.accepted = true
             }
 
@@ -285,6 +314,18 @@ Item {
                     height: parent.height
                     radius: parent.radius
                     color: "#E8FFFFFF"
+                }
+
+                Rectangle {
+                    objectName: "temporalCoverMarker"
+                    visible: root.coverMarkerPosition >= 0
+                    width: 3
+                    height: 12
+                    radius: 1.5
+                    x: Math.round((parent.width - width)
+                        * Math.max(0.0, Math.min(1.0, root.coverMarkerPosition)))
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: "#9DB7FF"
                 }
 
                 Rectangle {
@@ -428,7 +469,8 @@ Item {
             visible: root.coverFrameVisible
             activeFocusOnTab: root.enabled && root.canSetCoverFrame && visible
             Accessible.role: Accessible.Button
-            Accessible.name: qsTr("Set cover frame")
+            Accessible.name: root.coverRemovesOnPress
+                ? qsTr("Remove cover frame") : qsTr("Set cover frame")
             Accessible.focusable: activeFocusOnTab
             Accessible.focused: activeFocus
             Accessible.onPressAction: root.coverFrameRequested()

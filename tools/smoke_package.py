@@ -31,6 +31,22 @@ VENDOR_SAMPLES = {
 }
 
 
+def run_animation_probe(prefix, sample_path, *, env, timeout, forced_format=None):
+    probe_binary = prefix / "bin/licasa_animation_probe"
+    if not probe_binary.is_file():
+        raise RuntimeError(f"installed animation probe is missing: {probe_binary}")
+
+    command = [str(probe_binary), str(sample_path)]
+    if forced_format is not None:
+        command.append(forced_format)
+    completed = subprocess.run(
+        command, env=env, capture_output=True, text=True, check=True, timeout=timeout
+    )
+    # Read the final line from stdout, falling back only when stdout is blank.
+    output = completed.stdout.strip() or completed.stderr.strip()
+    return json.loads(output.splitlines()[-1])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix", type=Path)
@@ -228,25 +244,9 @@ def main():
                    QT_IMAGEIO_MAXALLOC="0", LIBHEIF_SECURITY_LIMITS="off")
 
         if heif_sequence_path:
-            probe_binary = prefix / "bin/licasa_animation_probe"
-            if not probe_binary.is_file():
-                raise RuntimeError(
-                    f"installed animation probe is missing: {probe_binary}"
-                )
-
-            probe_completed = subprocess.run(
-                [str(probe_binary), str(heif_sequence_path), "heics"],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=120,
+            heif_sequence_probe = run_animation_probe(
+                prefix, heif_sequence_path, env=env, timeout=120, forced_format="heics"
             )
-            probe_text = (
-                probe_completed.stdout.strip()
-                or probe_completed.stderr.strip()
-            )
-            heif_sequence_probe = json.loads(probe_text.splitlines()[-1])
 
             if not (heif_sequence_probe["ok"]):
                 raise AssertionError(heif_sequence_probe)
@@ -333,21 +333,9 @@ def main():
             avif_lazy_png = json.loads(lazy_completed.stdout)
 
             if args.avif_animation:
-                probe_binary = prefix / "bin/licasa_animation_probe"
-                if not probe_binary.is_file():
-                    raise RuntimeError(
-                        f"installed animation probe is missing: {probe_binary}"
-                    )
-                probe_completed = subprocess.run(
-                    [str(probe_binary), str(avif_animation_path)],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    timeout=90,
+                avif_animation_probe = run_animation_probe(
+                    prefix, avif_animation_path, env=env, timeout=90
                 )
-                probe_text = probe_completed.stdout.strip() or probe_completed.stderr.strip()
-                avif_animation_probe = json.loads(probe_text.splitlines()[-1])
 
                 if not (avif_animation_probe["ok"]):
                     raise AssertionError(avif_animation_probe)
@@ -425,25 +413,9 @@ def main():
                 f"{eager_avif_libraries}")
 
         if args.apng:
-            probe_binary = prefix / "bin/licasa_animation_probe"
-            if not probe_binary.is_file():
-                raise RuntimeError(
-                    f"installed animation probe is missing: {probe_binary}"
-                )
-
-            probe_completed = subprocess.run(
-                [str(probe_binary), str(apng_animation_path), "apng"],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=30,
+            apng_animation_probe = run_animation_probe(
+                prefix, apng_animation_path, env=env, timeout=30, forced_format="apng"
             )
-            probe_text = (
-                probe_completed.stdout.strip()
-                or probe_completed.stderr.strip()
-            )
-            apng_animation_probe = json.loads(probe_text.splitlines()[-1])
 
             if not (apng_animation_probe["ok"]):
                 raise AssertionError(apng_animation_probe)

@@ -24,6 +24,10 @@ class MotionPhotoSession final : public QObject {
     Q_PROPERTY(qint64 durationMs READ durationMs NOTIFY durationChanged)
     Q_PROPERTY(bool seekable READ seekable NOTIFY seekableChanged)
     Q_PROPERTY(QString errorString READ errorString NOTIFY errorChanged)
+    // A plain, translated sentence about the last failure, for the person.
+    Q_PROPERTY(QString failureMessage READ failureMessage NOTIFY errorChanged)
+    // Playback was asked for and no frame has arrived yet.
+    Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
 
   public:
     explicit MotionPhotoSession(MotionPhotoResourcePolicy* resourcePolicy = nullptr,
@@ -47,11 +51,15 @@ class MotionPhotoSession final : public QObject {
     qint64 durationMs() const noexcept { return durationMs_; }
     bool seekable() const noexcept { return seekable_; }
     QString errorString() const { return errorString_; }
+    QString failureMessage() const;
+    bool loading() const noexcept { return loading_; }
 
     Q_INVOKABLE void play();
     Q_INVOKABLE void pause();
     Q_INVOKABLE void togglePlayback();
     Q_INVOKABLE void seek(qint64 positionMs);
+    // Pauses and shows the frame before (-1) or after (+1) the one on screen.
+    Q_INVOKABLE void step(int delta);
     Q_INVOKABLE void stop();
 
   signals:
@@ -62,6 +70,7 @@ class MotionPhotoSession final : public QObject {
     void durationChanged();
     void seekableChanged();
     void errorChanged();
+    void loadingChanged();
     void frameChanged();
 
   private:
@@ -70,7 +79,8 @@ class MotionPhotoSession final : public QObject {
     void applyBackendState(const MotionPhotoBackendState& state);
     void resetPlaybackState();
     void setAvailable(bool value);
-    void setErrorString(const QString& value);
+    void setFailure(MotionPhotoFailure failure, const QString& error);
+    void setLoading(bool value);
     void acceptPresentationFrame(MotionPhotoFrameRaster frame);
     void clearPresentationFrame();
 
@@ -86,6 +96,8 @@ class MotionPhotoSession final : public QObject {
     qint64 durationMs_ = 0;
     bool seekable_ = false;
     QString errorString_;
+    MotionPhotoFailure failure_ = MotionPhotoFailure::None;
+    bool loading_ = false;
     std::optional<MotionPhotoFrameRaster> presentationFrame_;
 };
 
