@@ -374,8 +374,9 @@ TestCase {
         viewer.openFrameSaveAsDialog()
         temporal.requestExport("motion")
         verify(!save.active && !frame.active && !temporal.active)
-        // This test harness does not embed OpenDialog.qml; its load failure must
-        // also release the pending slot and permit another picker to open.
+        // The harness's stand-in for OpenDialog.qml fails only when it is created,
+        // after the requests above. That failure must also release the pending
+        // slot and permit another picker to open.
         tryVerify(function() { return !open.active })
         tryVerify(function() { return !viewer.fileDialogVisible })
         viewer.openSaveAsDialog()

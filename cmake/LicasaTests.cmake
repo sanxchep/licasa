@@ -602,6 +602,11 @@ qt_add_resources(licasa_qml_tests "editor_dialog_fixtures"
         qml/DestinationConfirmation.qml
         qml/ShortcutsDialog.qml qml/ShortcutCatalog.js
         qml/components/RoundIconButton.qml qml/components/InteractiveScrollBar.qml)
+set_source_files_properties(tests/support/OpenDialogStandIn.qml
+        PROPERTIES QT_RESOURCE_ALIAS OpenDialog.qml)
+qt_add_resources(licasa_qml_tests "open_dialog_stand_in"
+        PREFIX "/Licasa/qml"
+        FILES tests/support/OpenDialogStandIn.qml)
 qt_add_resources(licasa_qml_tests "shortcut_visual_fixtures"
         PREFIX "/Licasa"
         FILES assets/icons/close.svg assets/shaders/shortcuts-blur.frag.qsb)
@@ -1136,6 +1141,16 @@ if(LICASA_SANITIZER MATCHES "address" AND Qt6_VERSION VERSION_LESS "6.8.0"
         if(TEST ${test_name})
             set_property(TEST ${test_name} APPEND PROPERTY ENVIRONMENT
                     "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan-qt-software.supp:print_suppressions=1")
+        endif()
+    endforeach()
+endif()
+
+# The codec suites decode several times slower under a sanitizer, and a busy
+# runner adds to that: HEIF took 65 s in one ASan run and over 90 s in another.
+if(LICASA_SANITIZER)
+    foreach(test_name licasa_heif_tests licasa_heif_hostile_environment licasa_jxl_tests)
+        if(TEST ${test_name})
+            set_tests_properties(${test_name} PROPERTIES TIMEOUT 240)
         endif()
     endforeach()
 endif()

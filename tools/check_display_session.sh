@@ -139,7 +139,16 @@ if [ ! -S "$x11_socket" ]; then
 fi
 
 if [ "$protocol" = wayland ]; then
-    if weston --help 2>&1 | grep -q -- '--renderer'; then
+    x11_backend=
+    for module in /usr/lib/libweston-*/x11-backend.so /usr/lib64/libweston-*/x11-backend.so \
+        /usr/lib/*/libweston-*/x11-backend.so; do
+        [ ! -e "$module" ] || x11_backend=$module
+    done
+    if [ -z "$x11_backend" ]; then
+        # Newer Weston packages (Arch ships 16.0.93) have no X11 backend. The headless
+        # one with a fake seat still gives clients a pointer, keyboard and focus.
+        set -- --backend=headless --renderer=pixman --fake-seat --width=1280 --height=800
+    elif weston --help 2>&1 | grep -q -- '--renderer'; then
         set -- --backend=x11 --renderer=pixman
     else
         set -- --backend=x11-backend.so --use-pixman

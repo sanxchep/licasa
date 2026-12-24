@@ -204,9 +204,12 @@ class DialogInteractionCheck final : public QObject, public DiagnosticCheck {
     }
     bool imageReady() const
     {
+        // A reload keeps the old frame ready while the new one decodes, and
+        // ignores Save As until it arrives, so also wait for editing to resume.
         auto* viewport = named("imageViewport");
         return viewport && viewport->property("imageStatus").toInt() == 1 &&
-               window_->property("residentImageUrl").toUrl() == sample_;
+               window_->property("residentImageUrl").toUrl() == sample_ &&
+               window_->property("editorSourceAvailable").toBool();
     }
     void poll()
     {
