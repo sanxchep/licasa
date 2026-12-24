@@ -792,10 +792,14 @@ void MotionPhotoPlayback::connectFrameSink(quint64 generation)
                         // Empty when no earlier frame came.
                         answer = std::exchange(previewSeek->candidate, QVideoFrame());
                     } else if (timestamp < previewSeek->targetUs &&
-                               // Frame intervals are half-open: a frame ending
-                               // at the target belongs before it.
+                               // A target is a whole millisecond. A frame that
+                               // starts before it answers only when it lasts
+                               // that millisecond through; otherwise the frame
+                               // starting within it does, as after a cover was
+                               // stored from that frame. Qt 6.8 delivers the
+                               // earlier frame, Qt 6.4 does not.
                                !(previewSeek->endTimes && endTimestamp >= 0 &&
-                                 endTimestamp > previewSeek->targetUs)) {
+                                 endTimestamp >= previewSeek->targetUs + 1000)) {
                         return;
                     }
                     previewSeek->active = false;
@@ -892,9 +896,9 @@ void MotionPhotoPlayback::connectFrameSink(quint64 generation)
                         // QVideoSink's raw frame can still advance underneath.
                         session_->pausedPreviewFrame = raster;
                         if (session_->stepping != 0) {
-                            // Rounded down: Qt drops frames that start before a
-                            // seek position, so a cover stored from this value
-                            // shows the same frame again.
+                            // Rounded down, so that a cover stored from this
+                            // value shows the same frame again: Qt 6.4 drops
+                            // frames that start before a seek position.
                             session_->pausedPreviewPositionMs =
                                 std::max<qint64>(0, pending->timestampUs) / 1000;
                         }
@@ -1201,8 +1205,8 @@ void MotionPhotoPlayback::abandonPreview()
 
 void MotionPhotoPlayback::startStep(qint64 lookBackUs)
 {
-    // Qt drops the frames that start before a seek position and shows the rest
-    // at their own pace, so decode from just before the frame that is wanted.
+    // Qt drops the frames before a seek position and shows the rest at their
+    // own pace, so decode from just before the frame that is wanted.
     const qint64 shown = session_->shownStartUs;
     if (session_->stepping > 0) {
         startPreview(shown / 1000, shown + 1, -1, false);

@@ -3,6 +3,8 @@
 #if defined(Q_OS_UNIX)
 #include "file_size_limit.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -11,6 +13,8 @@
 #include <QTest>
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <limits>
 
 using namespace Licasa;
@@ -108,6 +112,37 @@ class AtomicFileCopyTest final : public QObject {
                  QStringList({"copy", "source"}));
 #else
         QSKIP("Needs a POSIX file size limit.");
+#endif
+    }
+
+    // A save dialog can hand over any name. Looking whether it is the source
+    // must not wait for someone to open the other end of a pipe.
+    void pipeDestinationDoesNotBlock()
+    {
+#if defined(Q_OS_UNIX)
+        QTemporaryDir dir;
+        const QString sourcePath = dir.filePath("source");
+        const QString destination = dir.filePath("pipe");
+        QVERIFY(writeBytes(sourcePath, "payload"));
+        const QByteArray pipe = QFile::encodeName(destination);
+        QCOMPARE(::mkfifo(pipe.constData(), 0600), 0);
+        const auto identity = externalFileIdentityAtPath(sourcePath);
+        QVERIFY(identity);
+        auto check = std::async(std::launch::async, [&] {
+            return destinationAliasesSource(destination, sourcePath, *identity);
+        });
+        const bool answered = check.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        if (!answered) {
+            // Let the waiting open() return, so that the test fails instead of hanging.
+            const int writer = ::open(pipe.constData(), O_WRONLY | O_NONBLOCK);
+            if (writer >= 0) {
+                ::close(writer);
+            }
+        }
+        QVERIFY2(answered, "Looking at a pipe waited for a writer");
+        QVERIFY(!check.get());
+#else
+        QSKIP("Needs POSIX pipes.");
 #endif
     }
 

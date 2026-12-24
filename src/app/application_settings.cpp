@@ -323,7 +323,7 @@ void BackgroundModeManager::setEnabled(bool value)
     if (value && !writeAutostart()) {
         return;
     }
-    if (!value && !removeAutostart(autostartEntryPath(), true)) {
+    if (!value && removeAutostart(autostartEntryPath(), true) == AutostartRemoval::Preserved) {
         reportError(QStringLiteral("Background preference disabled; a modified startup entry was "
                                    "preserved for your review."));
     }
@@ -355,18 +355,19 @@ void BackgroundModeManager::setEnabled(bool value)
     }
 }
 
-bool BackgroundModeManager::removeAutostart(const QString& path, bool includeCurrent)
+BackgroundModeManager::AutostartRemoval BackgroundModeManager::removeAutostart(const QString& path,
+                                                                               bool includeCurrent)
 {
     const QFileInfo info(path);
     if (!info.exists() && !info.isSymLink()) {
-        return true;
+        return AutostartRemoval::Complete;
     }
     if (!info.isFile() || info.isSymLink() || info.size() > maximumAutostartBytes) {
-        return false;
+        return AutostartRemoval::Preserved;
     }
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
-        return false;
+        return AutostartRemoval::Preserved;
     }
     const QByteArray entry = file.read(maximumAutostartBytes + 1);
     const auto fields = desktopEntryFields(entry);
@@ -377,18 +378,18 @@ bool BackgroundModeManager::removeAutostart(const QString& path, bool includeCur
         fields.value("Comment") == "Start Licasa in background at login" &&
         matchesAutostartCommand(fields.value("Exec"));
     if (!(includeCurrent && ownsAutostart(entry)) && !unaskedLegacy) {
-        return false;
+        return AutostartRemoval::Preserved;
     }
     // Preserve user overrides, even on our generated filename.
     if (entry.contains("Hidden=true") || entry.contains("X-GNOME-Autostart-enabled=false")) {
-        return false;
+        return AutostartRemoval::Preserved;
     }
     file.close();
     if (!file.remove()) {
         reportError(QStringLiteral("Failed to remove Licasa autostart file: %1").arg(path));
-        return false;
+        return AutostartRemoval::Failed;
     }
-    return true;
+    return AutostartRemoval::Complete;
 }
 
 bool BackgroundModeManager::writeAutostart()

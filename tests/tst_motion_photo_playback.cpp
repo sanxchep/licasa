@@ -757,10 +757,15 @@ class MotionPhotoPlaybackTest final : public QObject {
         QVERIFY2(playback.error().isEmpty(), qPrintable(playback.error()));
         QVERIFY2(playback.duration() > 3000, qPrintable(QString::number(playback.duration())));
         playback.pause();
-        // Qt shows nothing that starts before the sought time, so stay just
-        // ahead of the last frame, which starts at 1.967 s.
+        // Stay just ahead of the last frame, which starts at 1.967 s. Qt 6.4
+        // shows it for this time, Qt 6.8 the frame still covering the time, one
+        // step before it.
         playback.seek(1950);
         QTRY_VERIFY_WITH_TIMEOUT(frame.timestampUs >= 1800000, 10000);
+        if (frame.timestampUs < 1960000) {
+            playback.step(1);
+            QTRY_VERIFY_WITH_TIMEOUT(frame.timestampUs >= 1960000, 5000);
+        }
         const qint64 last = frame.timestampUs;
         const qint64 position = playback.position();
         playback.step(1);

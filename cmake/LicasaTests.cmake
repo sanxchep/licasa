@@ -586,7 +586,9 @@ set_property(TEST licasa_file_dialog_missing_module APPEND PROPERTY ENVIRONMENT
 add_executable(licasa_qml_tests
         tests/quicktest_main.cpp
         tests/editor_test_support.h
+        tests/settings_error_test_support.h
         src/app/destination_picker.cpp
+        src/app/runtime_error_log.cpp
         src/imaging/codec_plugins.cpp
         src/imaging/image_animation.cpp
         )
@@ -633,6 +635,16 @@ add_test(NAME licasa_qml_tests
         COMMAND licasa_qml_tests -platform offscreen)
 set_tests_properties(licasa_qml_tests PROPERTIES
         ENVIRONMENT "QT_QUICK_BACKEND=software"
+        LABELS "core;qml;fast"
+)
+
+# The custom crop ratio fields must accept the decimal separator of the locale.
+add_test(NAME licasa_qml_locale_tests
+        COMMAND licasa_qml_tests -platform offscreen
+        -input "${CMAKE_CURRENT_SOURCE_DIR}/tests/tst_editor_workflows.qml"
+        EditorWorkflows::test_customCropRatioThroughFields)
+set_tests_properties(licasa_qml_locale_tests PROPERTIES
+        ENVIRONMENT "QT_QUICK_BACKEND=software;LICASA_TEST_NUMERIC_LOCALE=de_DE"
         LABELS "core;qml;fast"
 )
 
@@ -1117,7 +1129,7 @@ endif()
 # existing, narrowly scoped suppression to every test that launches it.
 if(LICASA_SANITIZER MATCHES "address" AND Qt6_VERSION VERSION_LESS "6.8.0"
         AND NOT LICASA_QT_QUICK_BACKPORT_LIBRARY)
-    foreach(test_name licasa_qml_tests licasa_navigation_transition
+    foreach(test_name licasa_qml_tests licasa_qml_locale_tests licasa_navigation_transition
             licasa_navigation_burst licasa_viewer_lifecycle
             licasa_language_tests licasa_file_dialog_runtime licasa_window_manager_tests
             licasa_qml_startup_cache licasa_raw_viewer_behavior licasa_lifecycle_process_tests)

@@ -38,15 +38,15 @@ QImage orient(QImage image, int flip)
     case 2:
         return image.mirrored(false, true);
     case 3:
-        return image.transformed(QTransform().rotate(180));
+        return Contract::turnedKeepingColors(image, QTransform().rotate(180));
     case 4:
-        return image.transformed(QTransform().rotate(90)).mirrored(true, false);
+        return Contract::turnedKeepingColors(image, QTransform().rotate(90)).mirrored(true, false);
     case 5:
-        return image.transformed(QTransform().rotate(270));
+        return Contract::turnedKeepingColors(image, QTransform().rotate(270));
     case 6:
-        return image.transformed(QTransform().rotate(90));
+        return Contract::turnedKeepingColors(image, QTransform().rotate(90));
     case 7:
-        return image.transformed(QTransform().rotate(90)).mirrored(false, true);
+        return Contract::turnedKeepingColors(image, QTransform().rotate(90)).mirrored(false, true);
     default:
         return image;
     }
@@ -547,7 +547,7 @@ class RawHandler final : public QImageIOHandler {
                 (declared.width() > target.width() || declared.height() > target.height())) {
                 reader.setScaledSize(declared.scaled(target, Qt::KeepAspectRatio));
             }
-            image = reader.read();
+            image = Contract::readRaster(reader);
             if (!Contract::allows(image.size(), maximumPixels_)) {
                 return {};
             }

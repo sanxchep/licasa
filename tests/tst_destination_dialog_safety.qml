@@ -258,6 +258,40 @@ TestCase {
         verify(String(p.dialog.currentFolder) !== String(folder))
         mouseClick(p.buttons.standardButton(Controls.DialogButtonBox.Cancel))
     }
+    // Escape closes the picker while the name field still has focus. Qt 6.8 then commits
+    // the old name as the next photo's selection while the picker reopens.
+    function test_escapedNameStaysWithItsPhoto() {
+        const first = testEditor.image("dialog-escape/first.png")
+        const second = testEditor.image("dialog-escape/second.png", 83, 53)
+        const viewer = createTemporaryObject(viewerComponent, test, {realFiles: true})
+        viewer.width = 900; viewer.height = 650
+        viewer.show(); viewer.requestActivate()
+        tryCompare(viewer, "active", true)
+        function openPicker() {
+            viewer.openSaveAsDialog()
+            const loader = findChild(viewer, "saveDialogLoader")
+            tryVerify(function() { return loader && loader.item && loader.item.visible })
+            let picker
+            tryVerify(function() { picker = testEditor.visibleFilePicker(viewer); return picker && picker.opened })
+            tryCompare(findChild(picker, "fileDialogListView").model, "status", FolderListModel.Ready)
+            return {dialog: loader.item, field: findChild(picker, "fileNameTextField")}
+        }
+        viewer.loadImageUrl(first, true)
+        tryCompare(findChild(viewer, "infoOverlays"), "currentFileName", "first.png")
+        let p = openPicker()
+        p.field.forceActiveFocus()
+        testEditor.key(p.field.Window.window, Qt.Key_A, Qt.ControlModifier)
+        testEditor.text(p.field.Window.window, "renamed.png")
+        testEditor.key(p.field.Window.window, Qt.Key_Escape)
+        tryCompare(p.dialog, "visible", false)
+        viewer.loadImageUrl(second, true)
+        tryCompare(findChild(viewer, "infoOverlays"), "currentFileName", "second.png")
+        p = openPicker()
+        compare(p.field.text, "second-edited.png")
+        verify(String(p.dialog.selectedFile).endsWith("/second-edited.png"),
+               String(p.dialog.selectedFile))
+        p.dialog.close()
+    }
     function test_retry_data() {
         return [{tag: "frame", kind: "frame", suffix: "png"},
                 {tag: "motion", kind: "motion", suffix: "mp4"},

@@ -47,8 +47,8 @@ class EditorTestSupport final : public QObject {
     {
         return QUrl::fromLocalFile(directory_.filePath(name));
     }
-    Q_INVOKABLE QUrl image(const QString& name, int width = 97, int height = 61,
-                           bool alpha = false) const
+    Q_INVOKABLE QUrl image(const QString& name, int width = 97, int height = 61, bool alpha = false,
+                           const QColor& fill = {}) const
     {
         QImage pixels(width, height, QImage::Format_ARGB32);
         for (int y = 0; y < height; ++y) {
@@ -58,12 +58,23 @@ class EditorTestSupport final : public QObject {
                                       alpha ? (x * 29 + y * 13) % 256 : 255));
             }
         }
+        if (fill.isValid()) {
+            pixels.fill(fill);
+        }
         pixels.setColorSpace(QColorSpace::SRgb);
         pixels.setDotsPerMeterX(11811);
         pixels.setDotsPerMeterY(11811);
         const auto url = destination(name);
         QDir().mkpath(QFileInfo(url.toLocalFile()).absolutePath());
         return pixels.save(url.toLocalFile()) ? url : QUrl();
+    }
+    Q_INVOKABLE QUrl damagedImage(const QString& name) const
+    {
+        const auto url = destination(name);
+        QFile file(url.toLocalFile());
+        const QByteArray header = QByteArray::fromHex("89504e470d0a1a0a");
+        return file.open(QIODevice::WriteOnly) && file.write(header) == header.size() ? url
+                                                                                      : QUrl();
     }
     Q_INVOKABLE QVariantMap inspect(const QUrl& url) const
     {
@@ -200,6 +211,12 @@ class EditorTestSupport final : public QObject {
         const QImage a(first.toLocalFile()), b(second.toLocalFile());
         return !a.isNull() && a.convertToFormat(QImage::Format_RGBA8888) ==
                                   b.convertToFormat(QImage::Format_RGBA8888);
+    }
+    Q_INVOKABLE QColor windowPixel(QQuickWindow* window, const QPointF& point) const
+    {
+        const QImage frame = window->grabWindow();
+        const QPoint pixel = (point * frame.devicePixelRatio()).toPoint();
+        return frame.rect().contains(pixel) ? frame.pixelColor(pixel) : QColor();
     }
     Q_INVOKABLE void key(QQuickWindow* window, int code, int modifiers = 0) const
     {

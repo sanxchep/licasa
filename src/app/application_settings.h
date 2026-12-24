@@ -30,6 +30,8 @@ class BackgroundModeManager final : public QObject {
     void enabledChanged();
 
   private:
+    enum class AutostartRemoval { Complete, Preserved, Failed };
+
     static QString quoteDesktopExecArgument(QString argument);
     QString preferenceKey() const;
     QString autostartCommand() const;
@@ -39,7 +41,7 @@ class BackgroundModeManager final : public QObject {
     QString autostartEntryPath() const;
     void reportError(const QString& message);
     bool writeAutostart();
-    bool removeAutostart(const QString& path, bool includeCurrent);
+    AutostartRemoval removeAutostart(const QString& path, bool includeCurrent);
 
     QSettings backgroundSettings_;
 };

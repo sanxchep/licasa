@@ -7,6 +7,7 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QSignalSpy>
 #include <QStandardPaths>
@@ -195,6 +196,32 @@ class BackgroundModeTests final : public QObject {
         QVERIFY(!manager.enabled());
         QVERIFY(!QFileInfo::exists(path));
         QCOMPARE(changed.size(), 2);
+    }
+
+    void deniedUnlinkReportsOneFailure()
+    {
+        Licasa::BackgroundModeManager manager;
+        manager.setEnabled(true);
+        QVERIFY(manager.enabled());
+        const QString path = entryPath();
+        const QByteArray previous = readFile(path);
+        QVERIFY(!previous.isEmpty());
+
+        const QString directory = QFileInfo(path).absolutePath();
+        const auto permissions = QFile::permissions(directory);
+        QVERIFY(QFile::setPermissions(directory, QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+        const auto restore = qScopeGuard([&] { QFile::setPermissions(directory, permissions); });
+        if (QFileInfo(directory).isWritable()) {
+            QSKIP("The test process can bypass the autostart directory permissions.");
+        }
+
+        QSignalSpy errors(&manager, &Licasa::BackgroundModeManager::errorOccurred);
+        manager.setEnabled(false);
+        QVERIFY(!manager.enabled());
+        QCOMPARE(readFile(path), previous);
+        QCOMPARE(errors.size(), 1);
+        QVERIFY(errors.first().first().toString().startsWith(
+            "Failed to remove Licasa autostart file: "));
     }
 
     void unsavedChoiceLeavesSettingAndStartupEntryAsBefore_data()

@@ -7,11 +7,13 @@
 #include "imaging/format_support.h"
 #include "imaging/image_animation.h"
 #include "imaging/image_resource_policy.h"
+#include "settings_error_test_support.h"
 #include <QAnimationDriver>
 #include <QColor>
 #include <QCoreApplication>
 #include <QDragEnterEvent>
 #include <QEvent>
+#include <QLocale>
 #include <QMimeData>
 #include <QMutexLocker>
 #include <QPointer>
@@ -82,6 +84,7 @@ struct PreviewRequestState {
         QPointer<QQuickImageResponse> response;
         bool cancelled = false;
         bool finished = false;
+        bool holdAfterCancel = false;
     };
     QMutex mutex;
     QList<Request> requests;
@@ -110,6 +113,9 @@ class ControlledPreviewResponse final : public QQuickImageResponse {
             for (auto& request : state_->requests) {
                 if (request.id == id_) {
                     request.cancelled = true;
+                    if (request.holdAfterCancel) {
+                        return;
+                    }
                 }
             }
         }
@@ -171,20 +177,42 @@ class PreviewRequestController final : public QObject {
     Q_INVOKABLE void reset()
     {
         QMutexLocker lock(&state->mutex);
+        for (const auto& request : state->requests) {
+            if (request.holdAfterCancel && request.cancelled && !request.finished) {
+                publish(request.response, true);
+            }
+        }
         state->requests.clear();
+    }
+    Q_INVOKABLE bool holdAfterCancel(int id)
+    {
+        QMutexLocker lock(&state->mutex);
+        for (auto& request : state->requests) {
+            if (request.id == id && !request.cancelled && !request.finished) {
+                request.holdAfterCancel = true;
+                return true;
+            }
+        }
+        return false;
     }
     Q_INVOKABLE bool release(int id, bool fail)
     {
-        QPointer<QQuickImageResponse> response;
         // Finish/cancel records are written before the response can be deleted.
         // Keep that lock through queued delivery so a late test release cannot
         // race deletion of a response which was already cancelled.
         QMutexLocker lock(&state->mutex);
         for (const auto& request : state->requests) {
-            if (request.id == id && !request.cancelled && !request.finished) {
-                response = request.response;
+            if (request.id == id && !request.finished &&
+                (!request.cancelled || request.holdAfterCancel)) {
+                return publish(request.response, fail);
             }
         }
+        return false;
+    }
+
+  private:
+    static bool publish(const QPointer<QQuickImageResponse>& response, bool fail)
+    {
         if (!response) {
             return false;
         }
@@ -238,7 +266,14 @@ class TestDrop final : public QObject {
 class LicasaQuickSetup final : public QObject {
     Q_OBJECT
   public:
-    LicasaQuickSetup() { Licasa::ImageResourcePolicy::initializeDecoderEnvironment(); }
+    LicasaQuickSetup()
+    {
+        const QString numericLocale = qEnvironmentVariable("LICASA_TEST_NUMERIC_LOCALE");
+        if (!numericLocale.isEmpty()) {
+            QLocale::setDefault(QLocale(numericLocale));
+        }
+        Licasa::ImageResourcePolicy::initializeDecoderEnvironment();
+    }
   public slots:
     void qmlEngineAvailable(QQmlEngine* engine)
     {
@@ -265,6 +300,7 @@ class LicasaQuickSetup final : public QObject {
         engine->rootContext()->setContextProperty("testAnimationService", animations_.get());
         engine->rootContext()->setContextProperty("testPreviewRequests", &previewRequests_);
         engine->rootContext()->setContextProperty("testEditor", &editorSupport_);
+        engine->rootContext()->setContextProperty("testSettingsErrors", &settingsErrorSupport_);
         engine->rootContext()->setContextProperty("testImageSaveService", saveService_.get());
         engine->rootContext()->setContextProperty("testAnimationClock", &animationClock_);
         engine->rootContext()->setContextProperty("testDrop", &drop_);
@@ -279,6 +315,7 @@ class LicasaQuickSetup final : public QObject {
     std::unique_ptr<Licasa::ImageAnimationService> animations_;
     PreviewRequestController previewRequests_;
     EditorTestSupport editorSupport_;
+    SettingsErrorTestSupport settingsErrorSupport_;
     TestAnimationClock animationClock_;
     TestDrop drop_;
     std::unique_ptr<Licasa::ImageSaveService> saveService_;

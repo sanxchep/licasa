@@ -773,6 +773,15 @@ Window {
         panY = 0
     }
 
+    function refitToViewport() {
+        if (!hasImage() || !root.fullScreenMode || !fitMode)
+            return
+        currentScale = fitScaleFor(fitPadding)
+        fullscreenTargetScale = currentScale
+        panX = 0
+        panY = 0
+    }
+
     function defaultFullscreenFitPadding() {
         return editPanelOpen ? editorFitPadding : openFitPadding
     }
@@ -2203,7 +2212,6 @@ Window {
         target: root.backgroundModeManager
 
         function onErrorOccurred(message) {
-            console.warn(message)
             notificationCenter.finish("background", "error", qsTr("Background process error"), message)
         }
     }
@@ -2212,7 +2220,6 @@ Window {
         target: root.viewerPreferences
 
         function onErrorOccurred(message) {
-            console.warn(message)
             notificationCenter.finish("settings", "error", qsTr("Settings could not be saved"), message)
         }
 
@@ -2390,6 +2397,11 @@ Window {
             anchors.fill: parent
             onImageStatusChanged: root.nativeWindowOps.traceZoom(
                 "exact-image-status-" + imageStatus, windowedZoom.scale)
+            // The fit is computed from this item's size. A window that already
+            // has its final size when it is first shown (nested KWin) sizes
+            // the viewport after the photo is ready, without a window resize.
+            onWidthChanged: root.refitToViewport()
+            onHeightChanged: root.refitToViewport()
 
             fullScreenMode: root.fullScreenMode
             fullscreenBackdropOpacity: root.fullscreenBackdropOpacity

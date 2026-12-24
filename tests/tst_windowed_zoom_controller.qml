@@ -69,6 +69,7 @@ Item {
         property rect inputRectangle: Qt.rect(0, 0, 0, 0)
         property int swapCount: 0
         property int requestedFrames: 0
+        property bool rejectGeometry: false
 
         function currentScreenGeometry() {
             return screenGeometry;
@@ -119,6 +120,11 @@ Item {
         }
 
         function setWindowGeometry(window, targetX, targetY, targetWidth, targetHeight) {
+            if (rejectGeometry) {
+                setGeometryCount += 1;
+                Qt.callLater(function() { controller.captureGeometry(); });
+                return true;
+            }
             nativeGeometry = Qt.rect(targetX, targetY, targetWidth, targetHeight);
             geometrySamples.push({
                 "x": targetX,
@@ -214,6 +220,7 @@ Item {
             nativeOps.inputRectangle = Qt.rect(0, 0, 0, 0);
             nativeOps.swapCount = 0;
             nativeOps.requestedFrames = 0;
+            nativeOps.rejectGeometry = false;
             controller.restoreGeometry = nativeOps.nativeGeometry;
             controller.restoreGeometryValid = true;
             controller.scale = 1.0;
@@ -442,6 +449,65 @@ Item {
 
             compare(nativeOps.nativeGeometry, Qt.rect(350, 325, 300, 150));
             compare(controller.restoreGeometry, Qt.rect(350, 325, 300, 150));
+        }
+
+        function test_lateWindowedConfigureRetainsImageSizedBounds_data() {
+            return [{tag: "during-capture-suppression", delay: 40},
+                    {tag: "after-capture-suppression", delay: 290}];
+        }
+
+        function test_lateWindowedConfigureRetainsImageSizedBounds(data) {
+            controller.reset();
+            controller.restore();
+            const initial = nativeOps.nativeGeometry;
+            const expected = Qt.rect(initial.x, initial.y, initial.width, initial.height);
+            const scale = controller.scale;
+            wait(data.delay);
+            // A Wayland compositor can acknowledge the old fullscreen extent
+            // after the viewer has already requested its floating image bounds.
+            nativeOps.nativeGeometry = Qt.rect(expected.x, expected.y, 1000, 800);
+            host.width = 1000;
+            host.height = 800;
+            controller.captureGeometry();
+            tryCompare(host, "width", expected.width);
+            tryCompare(host, "height", expected.height);
+            compare(nativeOps.nativeGeometry, expected);
+            compare(controller.restoreGeometry, expected);
+            compare(controller.scale, scale);
+        }
+
+        function test_refusedRestoreHasABoundedRetryCount() {
+            controller.reset();
+            controller.restore();
+            wait(30);
+            nativeOps.nativeGeometry = Qt.rect(0, 0, 1000, 800);
+            host.width = 1000;
+            host.height = 800;
+            nativeOps.rejectGeometry = true;
+            const before = nativeOps.setGeometryCount;
+            controller.captureGeometry();
+            wait(150);
+            const after = nativeOps.setGeometryCount;
+            verify(after > before);
+            verify(after - before <= 4);
+            wait(100);
+            compare(nativeOps.setGeometryCount, after);
+        }
+
+        function test_laterNativeResizeCanBeCaptured() {
+            controller.reset();
+            controller.restore();
+            tryCompare(controller, "restoreGeometryRetries", 0, 1500);
+            const resized = Qt.rect(50, 60, 600, 300);
+            nativeOps.nativeGeometry = resized;
+            host.width = resized.width;
+            host.height = resized.height;
+            const before = nativeOps.setGeometryCount;
+            controller.captureGeometry();
+            wait(50);
+            compare(controller.restoreGeometry, resized);
+            compare(nativeOps.nativeGeometry, resized);
+            compare(nativeOps.setGeometryCount, before);
         }
 
         function test_idleImageWindowCanSitAtStaggeredMonitorTopEdge() {

@@ -64,11 +64,13 @@ class DestinationPicker final : public QObject {
 
     Q_INVOKABLE void syncFileName(QObject* dialog, const QUrl& selection) const
     {
-        // Qt 6.10's fallback updates selectedFile when it opens, but only
-        // updates the text field if the target already exists. The field can
-        // therefore still contain a previous session's typed name.
-        if (!dialog || !dialog->property("visible").toBool() || !selection.isLocalFile() ||
-            !dialog->property("popupType").isValid()) {
+        // Qt's fallback picker (seen with 6.8 and 6.10) updates selectedFile
+        // when it opens, but only updates the text field if the target already
+        // exists. The field can therefore still contain a previous session's
+        // typed name. A name left focused when Escape closed the picker is also
+        // committed while it reopens, replacing this selection, so the picker
+        // cannot be recognised by its selected file.
+        if (!dialog || !dialog->property("visible").toBool() || !selection.isLocalFile()) {
             return;
         }
         const auto& backends = dialog->children();
@@ -92,8 +94,7 @@ class DestinationPicker final : public QObject {
         QObject* picker = nullptr;
         for (auto* child : window->children()) {
             if (child->inherits("QQuickFileDialogImpl") && child->property("visible").toBool() &&
-                child->property("title") == title &&
-                child->property("selectedFile").toUrl() == selection) {
+                child->property("title") == title) {
                 if (picker) {
                     return;
                 }
@@ -103,6 +104,7 @@ class DestinationPicker final : public QObject {
         if (picker) {
             auto* field = picker->findChild<QQuickItem*>(QStringLiteral("fileNameTextField"));
             if (field && field->isVisible()) {
+                picker->setProperty("selectedFile", selection);
                 field->setProperty("text", selection.fileName());
             }
         }

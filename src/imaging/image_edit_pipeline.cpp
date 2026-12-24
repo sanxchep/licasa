@@ -895,7 +895,7 @@ bool applyImageEdits(QImage& image, const ImageEditParameters& parameters,
             flipHorizontal = false;
             flipVertical = false;
         } else {
-            image = image.transformed(transform, Qt::FastTransformation);
+            image = ImageDecodeContract::turnedKeepingColors(image, transform);
         }
         if (image.isNull()) {
             return false;

@@ -126,6 +126,43 @@ bool setNclx(QByteArray* data, quint16 primaries, quint16 transfer)
     return true;
 }
 
+// Gives the fixture's one picture an irot property: quarter turns anticlockwise. The
+// pixel data moves back by the ten bytes which the property and its association add.
+bool addIrot(QByteArray* data, quint8 angle)
+{
+    const auto box = [data](const char* type) { return data->indexOf(type) - 4; };
+    const qsizetype meta = box("meta"), iloc = box("iloc"), iprp = box("iprp"), ipco = box("ipco"),
+                    ipma = box("ipma");
+    if (meta < 0 || iloc < 0 || iprp < 0 || ipco < 0 || ipma < ipco) {
+        return false;
+    }
+    const auto grow = [data](qsizetype at, quint32 bytes) {
+        auto* field = reinterpret_cast<uchar*>(data->data() + at);
+        qToBigEndian<quint32>(qFromBigEndian<quint32>(field) + bytes, field);
+    };
+    const auto boxSize = [data](qsizetype at) {
+        return qsizetype(
+            qFromBigEndian<quint32>(reinterpret_cast<const uchar*>(data->constData() + at)));
+    };
+    int properties = 0;
+    for (qsizetype at = ipco + 8; at < ipco + boxSize(ipco); at += boxSize(at)) {
+        ++properties;
+    }
+    // One item's associations: count at byte 18, and an essential one for the new property.
+    const qsizetype ipmaEnd = ipma + boxSize(ipma), ipcoEnd = ipco + boxSize(ipco);
+    grow(iloc + 20, 10); // the item's base offset
+    grow(meta, 10);
+    grow(iprp, 10);
+    grow(ipma, 1);
+    grow(ipco, 9);
+    (*data)[ipma + 18] = char(data->at(ipma + 18) + 1);
+    data->insert(ipmaEnd, char(0x80 | (properties + 1)));
+    QByteArray irot = QByteArray::fromHex("0000000969726f7400");
+    irot[8] = char(angle);
+    data->insert(ipcoEnd, irot);
+    return true;
+}
+
 QImage decodeBytes(QByteArray data, quint64 pixelLimit, QString* error = nullptr)
 {
     QBuffer buffer(&data);
@@ -368,6 +405,13 @@ class AvifPluginTest final : public QObject {
         const QImage p3 = decodeBytes(p3Bytes, policy_->maximumImagePixels());
         QVERIFY(!p3.isNull());
         QCOMPARE(p3.colorSpace(), QColorSpace(QColorSpace::DisplayP3));
+
+        // A picture which the file asks to turn keeps its colours.
+        QByteArray turnedBytes = p3Bytes;
+        QVERIFY(addIrot(&turnedBytes, 1));
+        const QImage turned = decodeBytes(turnedBytes, policy_->maximumImagePixels());
+        QCOMPARE(turned.size(), p3.size().transposed());
+        QCOMPARE(turned.colorSpace(), QColorSpace(QColorSpace::DisplayP3));
 
         QByteArray pqBytes = original;
         QVERIFY(setNclx(&pqBytes, 12, 16)); // PQ must not be mislabeled as SDR Display P3.
