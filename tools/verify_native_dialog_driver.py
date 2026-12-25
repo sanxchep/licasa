@@ -198,6 +198,31 @@ def main() -> int:
                 action(selected)
         wait("native GTK chooser acceptance", lambda: picker() is None)
 
+    def destination_question(question):
+        node = find(question)
+        while node:
+            buttons = {}
+            for child in nodes(node):
+                try:
+                    if showing(child) and child.getRole() == pyatspi.ROLE_PUSH_BUTTON:
+                        buttons[child.name] = child
+                except Exception:
+                    continue
+            if {"Save", "Cancel"} <= buttons.keys():
+                return buttons
+            node = node.parent
+        return None
+
+    def confirm_destination(question, scenario, unwritten):
+        # Licasa asks once more before it writes the path the chooser returned.
+        buttons = wait(f"destination question {question!r}", lambda: destination_question(question))
+        if not unwritten():
+            raise RuntimeError("The destination was written before its confirmation")
+        snapshot("destination confirmation")
+        action(buttons["Save"])
+        wait("destination confirmation closes", lambda: destination_question(question) is None)
+        record(scenario)
+
     try:
         if (os.environ.get("QT_QPA_PLATFORMTHEME") != "gtk3"
                 and not (args.bundle_root and not os.environ.get("QT_QPA_PLATFORMTHEME"))
@@ -263,6 +288,8 @@ def main() -> int:
         key("ctrl+shift+s")
         confirm_native()
         enter_path(args.destination.absolute(), "Save")
+        confirm_destination("Save to this file?", "native_destination_confirmed",
+                            lambda: not args.destination.exists())
         wait("native Save As output", lambda: args.destination.is_file() and args.destination.stat().st_size)
         with Image.open(args.destination) as saved, Image.open(args.sample) as original:
             saved.load()
@@ -293,6 +320,8 @@ def main() -> int:
             key("ctrl+shift+s")
             confirm_native()
             enter_path(overwrite_destination.absolute(), "Save", overwrite=True)
+            confirm_destination("Replace this file?", "native_replacement_confirmed",
+                lambda: hashlib.sha256(overwrite_destination.read_bytes()).hexdigest() == previous_digest)
             wait("overwritten edited output", lambda: hashlib.sha256(overwrite_destination.read_bytes()).hexdigest() != previous_digest)
             with Image.open(overwrite_destination) as saved, Image.open(args.sample) as original:
                 saved.load()

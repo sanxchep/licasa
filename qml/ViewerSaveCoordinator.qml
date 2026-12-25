@@ -695,7 +695,7 @@ Item {
 
     Connections {
         target: saveDialogLoader.dialog ? saveDialogLoader.dialog.confirmation : null
-        function onRejected() { coordinator.pendingCopyIntent = null }
+        function onDeclined() { coordinator.pendingCopyIntent = null }
     }
 
     Loader {

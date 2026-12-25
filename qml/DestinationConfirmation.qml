@@ -9,6 +9,22 @@ MessageDialog {
     required property url destination
     readonly property bool replaces: String(destination).length > 0
         && DialogRuntime.destinationExists(destination)
+    property bool saveClicked: false
+
+    // Only a click on Save is consent, so callers listen for these two signals.
+    // From Qt 6.8 the fallback reports Escape and reject() as the last button
+    // clicked: after one Save it emits accepted().
+    signal confirmed()
+    signal declined()
+
+    function answer() {
+        const save = saveClicked
+        saveClicked = false
+        if (save)
+            confirmed()
+        else
+            declined()
+    }
 
     objectName: "destinationConfirmation"
     title: qsTr("Confirm destination")
@@ -19,4 +35,8 @@ MessageDialog {
                      .arg(FileUrls.localPath(destination))
     // Qt 6.4's type data omits this enum from MessageDialog.
     buttons: MessageDialog.Save | MessageDialog.Cancel // qmllint disable type
+    // Qt emits this before it closes the dialog and reports the answer.
+    onButtonClicked: function(button) { saveClicked = button === MessageDialog.Save } // qmllint disable type
+    onAccepted: answer()
+    onRejected: answer()
 }

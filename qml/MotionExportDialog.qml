@@ -18,15 +18,15 @@ FileDialog {
     property url pendingDestination: ""
     property var retrySelection: null
     readonly property bool confirmationPending: String(pendingDestination).length > 0
-    property MessageDialog confirmation: DestinationConfirmation {
+    property DestinationConfirmation confirmation: DestinationConfirmation {
         parentWindow: dialog.parentWindow
         destination: dialog.pendingDestination
-        onAccepted: {
+        onConfirmed: {
             const destination = dialog.pendingDestination
             dialog.pendingDestination = ""
             dialog.fileChosen(destination)
         }
-        onRejected: dialog.pendingDestination = ""
+        onDeclined: dialog.pendingDestination = ""
     }
 
     signal fileChosen(url fileUrl)

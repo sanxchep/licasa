@@ -199,6 +199,9 @@ TestCase {
     function navigateToOther(picker, folder) {
         const list = findChild(picker, "fileDialogListView")
         if (String(list.model.folder) === String(folder)) return
+        // The picker's header can get its height one frame after the picker opens, which
+        // moves the list. A click aimed before that lands on the folder breadcrumbs.
+        waitForRendering(list)
         let index = -1
         tryVerify(function() {
             for (let i = 0; i < list.model.count; ++i)
@@ -322,6 +325,46 @@ TestCase {
                                              { destination: testEditor.destination("names/new.png") })
         compare(adding.text, "Save to this file?")
         verify(adding.informativeText.indexOf("new file") >= 0)
+    }
+
+    Component { id: bareWindowComponent; Window { width: 640; height: 480 } }
+    function test_onlyAClickOnSaveConsents() {
+        // A bare window: the viewer's own Escape shortcut would take the key here.
+        const viewer = createTemporaryObject(bareWindowComponent, test)
+        viewer.show(); viewer.requestActivate()
+        tryCompare(viewer, "active", true)
+        const question = createTemporaryObject(confirmationComponent, test,
+            { parentWindow: viewer, destination: testEditor.destination("consent.png") })
+        let confirmed = 0
+        let declined = 0
+        question.confirmed.connect(function() { ++confirmed })
+        question.declined.connect(function() { ++declined })
+        question.open()
+        respondToConfirmation(viewer, {confirmation: question}, true)
+        compare(confirmed, 1)
+        compare(declined, 0)
+
+        // Qt 6.8 reports the next Escape as accepted() after that click.
+        question.open()
+        tryCompare(question, "visible", true)
+        let popup
+        tryVerify(function() { popup = testEditor.visibleMessagePicker(viewer); return popup && popup.opened && popup.activeFocus })
+        testEditor.key(popup.contentItem.Window.window, Qt.Key_Escape)
+        tryCompare(question, "visible", false)
+        compare(confirmed, 1)
+        compare(declined, 1)
+
+        // The same report, on the Qt these tests run with: no click, no consent.
+        question.open()
+        tryCompare(question, "visible", true)
+        question.accepted()
+        question.close()
+        compare(confirmed, 1)
+        verify(declined >= 2)
+
+        question.open()
+        respondToConfirmation(viewer, {confirmation: question}, false)
+        compare(confirmed, 1)
     }
 
     function test_coordinatorLoadRetainsSourceSession() {

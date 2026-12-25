@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as Controls
 import QtTest
 import "../qml"
 import "support"
@@ -270,8 +271,12 @@ Item {
             dialog.selectedFile = destination
             dialog.accepted()
             verify(dialog.confirmationPending)
-            dialog.confirmation.accepted()
-            dialog.confirmation.close()
+            tryCompare(dialog.confirmation, "visible", true)
+            let question
+            tryVerify(function() { question = testEditor.visibleMessagePicker(main); return question })
+            const save = testEditor.filePickerButtonBox(question).standardButton(Controls.DialogButtonBox.Save)
+            verify(testEditor.activateDialogButton(save))
+            tryCompare(dialog.confirmation, "visible", false)
             dialog.close()
         }
         function test_everyAdjustmentReachesTheCorrectModelAndSave_data() {

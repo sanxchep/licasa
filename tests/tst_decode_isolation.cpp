@@ -250,6 +250,15 @@ QList<pid_t> decoderWorkers()
     return workers;
 }
 
+// A killed worker shows 'Z' in /proc while its other threads are still exiting, and cannot be
+// reaped until they are gone. This asks the kernel what Licasa asks, without reaping it.
+bool reapable(pid_t process)
+{
+    siginfo_t info{};
+    return waitid(P_PID, static_cast<id_t>(process), &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+           info.si_pid == process;
+}
+
 Isolation::Reply pictureReply()
 {
     Isolation::Reply reply;
@@ -334,7 +343,7 @@ class DecodeIsolationTest final : public QObject {
             QCOMPARE(kill(worker, SIGKILL), 0);
         }
         for (const pid_t worker : workers) {
-            QTRY_VERIFY_WITH_TIMEOUT(statusField(worker, "State").startsWith('Z'), 30'000);
+            QTRY_VERIFY_WITH_TIMEOUT(reapable(worker), 30'000);
         }
         QVERIFY(reader.read().isNull());
         QCOMPARE(errorOf(reader), QStringLiteral("The RAW decoder stopped unexpectedly."));

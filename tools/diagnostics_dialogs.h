@@ -167,14 +167,51 @@ class DialogInteractionCheck final : public QObject, public DiagnosticCheck {
     }
     void click(QQuickItem* item)
     {
+        // Qt 6.8 can show a question in its own popup window.
+        const QPointer<QQuickWindow> target = item->window();
+        // A popup reports opened before its buttons are laid out, and a click computed
+        // then can land on Cancel. Render first, so this clicks what a person would see.
+        target->grabWindow();
         const QPointF local = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
-        const QPointF global = window_->mapToGlobal(local.toPoint());
+        const QPointF global = target->mapToGlobal(local.toPoint());
         QMouseEvent press(QEvent::MouseButtonPress, local, global, Qt::LeftButton, Qt::LeftButton,
                           Qt::NoModifier);
-        QCoreApplication::sendEvent(window_, &press);
-        QMouseEvent release(QEvent::MouseButtonRelease, local, global, Qt::LeftButton, Qt::NoButton,
-                            Qt::NoModifier);
-        QCoreApplication::sendEvent(window_, &release);
+        QCoreApplication::sendEvent(target, &press);
+        if (target) {
+            QMouseEvent release(QEvent::MouseButtonRelease, local, global, Qt::LeftButton,
+                                Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(target, &release);
+        }
+    }
+    static QQuickItem* buttonIn(QQuickItem* item, const QString& text)
+    {
+        if (item->inherits("QQuickAbstractButton") && item->isVisible() &&
+            item->property("text").toString().remove('&') == text) {
+            return item;
+        }
+        for (auto* child : item->childItems()) {
+            if (auto* button = buttonIn(child, text)) {
+                return button;
+            }
+        }
+        return nullptr;
+    }
+    QQuickItem* messageButton(const QString& text) const
+    {
+        for (auto* object : window_->findChildren<QObject*>()) {
+            if (!object->inherits("QQuickMessageDialogImpl") ||
+                !object->property("opened").toBool()) {
+                continue;
+            }
+            auto* content =
+                qobject_cast<QQuickItem*>(object->property("contentItem").value<QObject*>());
+            // The buttons are beside the content, inside the popup's own item.
+            if (content && content->parentItem() && content->window() &&
+                content->window()->isExposed()) {
+                return buttonIn(content->parentItem(), text);
+            }
+        }
+        return nullptr;
     }
     bool choose(QObject* picker, const QUrl& url)
     {
@@ -352,7 +389,11 @@ class DialogInteractionCheck final : public QObject, public DiagnosticCheck {
                 auto* confirmation =
                     picker ? picker->property("confirmation").value<QObject*>() : nullptr;
                 if (visible(confirmation)) {
-                    destinationConfirmed_ = QMetaObject::invokeMethod(confirmation, "accept");
+                    // Press Save as a person does: only a click is consent.
+                    if (auto* save = messageButton(QStringLiteral("Save"))) {
+                        click(save);
+                        destinationConfirmed_ = true;
+                    }
                 }
                 return;
             }
