@@ -64,6 +64,7 @@ Item {
         property int setPositionCount: 0
         property int startSystemMoveCount: 0
         property bool systemMoveSupported: false
+        property bool nativeWayland: false
         property bool leftButtonPressed: false
         property bool gestureSupported: false
         property rect inputRectangle: Qt.rect(0, 0, 0, 0)
@@ -208,6 +209,7 @@ Item {
             nativeOps.setPositionCount = 0;
             nativeOps.startSystemMoveCount = 0;
             nativeOps.systemMoveSupported = false;
+            nativeOps.nativeWayland = false;
             nativeOps.leftButtonPressed = false;
             moveController.cancel();
             controller.reset();
@@ -523,6 +525,19 @@ Item {
             compare(nativeOps.nativeGeometry, Qt.rect(2500, 392, 400, 200));
             compare(controller.imageY(), 0);
             compare(controller.maximumScale(), 3.84);
+        }
+
+        function test_waylandSystemMoveLeavesNothingToFollow() {
+            nativeOps.systemMoveSupported = true;
+            nativeOps.nativeWayland = true;
+            // Qt 6.4 goes on reporting the button after the compositor takes it.
+            nativeOps.leftButtonPressed = true;
+
+            verify(moveController.begin());
+            compare(moveController.active, false);
+            // The next drag must not be refused as a second, simultaneous one.
+            verify(moveController.begin());
+            compare(nativeOps.startSystemMoveCount, 2);
         }
 
         function test_systemMoveRetainsAnExactImageSizedWindow() {

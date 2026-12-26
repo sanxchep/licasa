@@ -235,19 +235,9 @@
             <translation>Ersätta den här filen?</translation>
         </message>
         <message>
-            <source>Save to this file?</source>
-            <translation>Spara i den här filen?</translation>
-        </message>
-        <message>
             <source>This file already exists and will be replaced:
 %1</source>
             <translation>Filen finns redan och kommer att ersättas:
-%1</translation>
-        </message>
-        <message>
-            <source>A new file will be created:
-%1</source>
-            <translation>En ny fil skapas:
 %1</translation>
         </message>
     </context>

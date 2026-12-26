@@ -26,6 +26,19 @@ QString shortened(QString stem, qsizetype bytes)
     return stem;
 }
 
+// The window a dialog belongs to. Its parentWindow is set only if QML set it or
+// while it is open, so fall back to the item that declares it.
+QWindow* hostWindow(const QObject* dialog)
+{
+    auto* window = dialog->property("parentWindow").value<QWindow*>();
+    for (auto* parent = dialog->parent(); !window && parent; parent = parent->parent()) {
+        if (const auto* item = qobject_cast<QQuickItem*>(parent)) {
+            window = item->window();
+        }
+    }
+    return window;
+}
+
 class DestinationPicker final : public QObject {
     Q_OBJECT
 
@@ -62,6 +75,13 @@ class DestinationPicker final : public QObject {
         return destination.isLocalFile() && (info.exists() || info.isSymLink());
     }
 
+    // Where Licasa shows its own question about a picker's destination.
+    Q_INVOKABLE QQuickItem* hostItem(QObject* dialog) const
+    {
+        const auto* window = dialog ? qobject_cast<QQuickWindow*>(hostWindow(dialog)) : nullptr;
+        return window ? window->contentItem() : nullptr;
+    }
+
     Q_INVOKABLE void syncFileName(QObject* dialog, const QUrl& selection) const
     {
         // Qt's fallback picker (seen with 6.8 and 6.10) updates selectedFile
@@ -80,12 +100,7 @@ class DestinationPicker final : public QObject {
             return;
         }
 
-        auto* window = dialog->property("parentWindow").value<QWindow*>();
-        for (auto* parent = dialog->parent(); !window && parent; parent = parent->parent()) {
-            if (const auto* item = qobject_cast<QQuickItem*>(parent)) {
-                window = item->window();
-            }
-        }
+        const auto* window = hostWindow(dialog);
         if (!window) {
             return;
         }

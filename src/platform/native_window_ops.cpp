@@ -1,9 +1,11 @@
 #include "platform/native_window_ops.h"
+#include "platform/wayland_resize_guard.h"
 
 #include <QCursor>
 #include <QEvent>
 #include <QGuiApplication>
 #include <QPointer>
+#include <QQuickItem>
 #include <QQuickWindow>
 #include <QScreen>
 #include <QStringList>
@@ -83,6 +85,9 @@ NativeWindowOps::NativeWindowOps(QObject* parent)
                      [this](QScreen*) { emit screensChanged(); });
     QObject::connect(qGuiApp, &QGuiApplication::primaryScreenChanged, this,
                      [this](QScreen*) { emit screensChanged(); });
+    if (nativeWayland()) {
+        qGuiApp->installEventFilter(new WaylandResizeGuard(this));
+    }
 }
 
 void NativeWindowOps::watchScreen(QScreen* screen)
@@ -117,7 +122,23 @@ bool NativeWindowOps::gnomeWayland() const
 bool NativeWindowOps::startSystemMove(QObject* windowObject) const
 {
     auto* window = qobject_cast<QQuickWindow*>(windowObject);
-    return window && window->startSystemMove();
+    if (!window || !window->startSystemMove()) {
+        return false;
+    }
+    if (nativeWayland()) {
+        // The compositor keeps the button release, and Qt 6.4 does not make one up,
+        // so the item being dragged would stay pressed and swallow the next press.
+        // Queued because the event that started the drag is still being delivered.
+        QMetaObject::invokeMethod(
+            window,
+            [window] {
+                if (auto* item = window->mouseGrabberItem()) {
+                    item->ungrabMouse();
+                }
+            },
+            Qt::QueuedConnection);
+    }
+    return true;
 }
 
 bool NativeWindowOps::showWindow(QObject* windowObject, bool fullScreen, bool showGnomeTopBar)

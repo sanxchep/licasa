@@ -152,16 +152,6 @@ class EditorTestSupport final : public QObject {
         }
         return nullptr;
     }
-    Q_INVOKABLE QObject* visibleMessagePicker(QQuickWindow* window) const
-    {
-        for (QObject* object : window->findChildren<QObject*>()) {
-            if (object->inherits("QQuickMessageDialogImpl") &&
-                object->property("visible").toBool()) {
-                return object;
-            }
-        }
-        return nullptr;
-    }
     Q_INVOKABLE QQuickItem* filePickerButtonBox(QObject* picker) const
     {
         for (QQuickItem* item : picker->findChildren<QQuickItem*>()) {

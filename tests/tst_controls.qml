@@ -2304,6 +2304,55 @@ Item {
         fuzzyCompare(newImage.height * viewport.currentScale, 80, 0.01)
     }
 
+    function test_outgoingRasterOfTheSameFrameMovesWithTheStage_data() {
+        return [
+            { tag: "warm-up reload", revision: 1, query: "r=0&cw=1.000000&ew=1", moves: true },
+            { tag: "full detail", revision: 1, query: "r=0&cw=1.000000&ew=0&licasa_stage=full",
+              moves: true },
+            { tag: "another crop", revision: 1, query: "r=0&cw=0.500000&ew=0", moves: false },
+            { tag: "rotated", revision: 1, query: "r=1&cw=1.000000&ew=0", moves: false },
+            { tag: "reloaded file", revision: 2, query: "r=0&cw=1.000000&ew=0", moves: false }
+        ]
+    }
+
+    // A panel opening or a zoom moves the stage while a reload fades in.
+    // The same picture in the same frame must not stay behind as a double.
+    function test_outgoingRasterOfTheSameFrameMovesWithTheStage(data) {
+        const viewport = createTemporaryObject(imageViewportComponent, visualRoot, {
+            "providerSource": "",
+            "fullScreenMode": true,
+            "imageX": 80,
+            "imageY": 40,
+            "imageWidth": 1000,
+            "imageHeight": 600,
+            "currentScale": 0.2
+        })
+        verify(viewport)
+        const oldImage = findChild(viewport, "staticImageA")
+        const newImage = findChild(viewport, "staticImageB")
+        wait(0)
+        const file = String(Qt.resolvedUrl("../assets/licasa.png")).replace("file://", "")
+        const path = "/" + encodeURIComponent(file) + "?"
+        oldImage.source = "image://licasa/1" + path + "r=0&cw=1.000000&ew=0"
+        newImage.source = "image://licasa/" + data.revision + path + data.query
+        tryCompare(oldImage, "status", Image.Ready, 5000)
+        tryCompare(newImage, "status", Image.Ready, 5000)
+
+        viewport.activeImageSlot = 0
+        viewport.pendingImageSlot = 1
+        viewport.completeImageRequest(1)
+        compare(viewport.fadingImageSlot, 0)
+        viewport.imageX = 200
+        viewport.imageY = 90
+        viewport.currentScale = 0.15
+
+        const oldPosition = oldImage.mapToItem(viewport, 0, 0)
+        fuzzyCompare(oldPosition.x, data.moves ? 200 : 80, 0.01)
+        fuzzyCompare(oldPosition.y, data.moves ? 90 : 40, 0.01)
+        fuzzyCompare(oldImage.width * viewport.currentScale, data.moves ? 150 : 200, 0.01)
+        fuzzyCompare(oldImage.height * viewport.currentScale, data.moves ? 90 : 120, 0.01)
+    }
+
     function test_rapidReplacementKeepsTheCurrentImageVisible() {
         const viewport = createTemporaryObject(imageViewportComponent, visualRoot, {
             "providerSource": ""
@@ -2474,6 +2523,35 @@ Item {
         mouseClick(viewport, 100, 100, Qt.LeftButton)
         wait(Qt.styleHints.mouseDoubleClickInterval + 50)
         compare(toggle.count, 0)
+    }
+
+    function test_windowMoveStartsOnlyOnceThePictureIsDragged() {
+        const viewport = createControl(imageViewportComponent)
+        tryCompare(viewport, "imageStatus", Image.Ready, 5000)
+        const move = createSpy(viewport, "windowMoveStarted")
+        const fullscreen = createSpy(viewport, "enterFullscreenRequested")
+        // Where the release comes back, the move still starts with the press.
+        mousePress(viewport, 80, 80, Qt.LeftButton)
+        compare(move.count, 1)
+        mouseRelease(viewport, 80, 80, Qt.LeftButton)
+
+        // Wayland keeps the release, so only a real drag may start one there.
+        viewport.windowMoveStartsOnDrag = true
+        move.clear()
+        wait(Qt.styleHints.mouseDoubleClickInterval + 50)
+        mouseClick(viewport, 100, 100, Qt.LeftButton)
+        wait(Qt.styleHints.mouseDoubleClickInterval + 50)
+        mouseDoubleClickSequence(viewport, 100, 100, Qt.LeftButton)
+        compare(fullscreen.count, 1)
+        compare(move.count, 0)
+        mouseDrag(viewport, 80, 80, 60, 20, Qt.LeftButton)
+        compare(move.count, 1)
+
+        // Pixel inspection pans the picture, motion photos included.
+        viewport.windowedInspectionMode = true
+        viewport.floatingPlaybackEnabled = true
+        mouseDrag(viewport, 80, 80, 60, 20, Qt.LeftButton)
+        compare(move.count, 1)
     }
 
     function test_rawFastStageUsesBoundedProgressiveRequest() {

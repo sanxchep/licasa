@@ -135,6 +135,30 @@ Item {
             waitForRendering(grid)
             verify(testEditor.screenshot(main, data.tag + "-crop-active"))
         }
+        // Opening the panel reloads the photo to warm up the GPU while it moves.
+        // The copy that fades out must move along, not stay behind as a double.
+        function test_openingEditorKeepsTheReloadOnTheStage() {
+            const main = window(true)
+            main.editPanelOpen = false
+            main.loadImageUrl(testEditor.image("panel-motion.png", 1600, 1200), true)
+            const viewport = findChild(main, "imageViewport")
+            tryCompare(viewport, "imageStatus", Image.Ready, 10000)
+            tryCompare(viewport, "fadingImageSlot", -1)
+            tryCompare(main, "editorSourceAvailable", true)
+            main.smoothMenuMotionEnabled = true
+            main.setEditPanelOpen(true)
+            tryVerify(function() { return viewport.fadingImageSlot >= 0 }, 5000)
+            const stage = findChild(viewport, "imageStage")
+            const outgoing = findChild(viewport, "staticImage" + "ABC"[viewport.fadingImageSlot])
+            main.panX += 40
+            const expected = stage.mapToItem(viewport, 0, 0)
+            const actual = outgoing.mapToItem(viewport, 0, 0)
+            fuzzyCompare(actual.x, expected.x, 0.01)
+            fuzzyCompare(actual.y, expected.y, 0.01)
+            fuzzyCompare(outgoing.width, stage.width, 0.01)
+            fuzzyCompare(outgoing.height, stage.height, 0.01)
+        }
+
         function test_cropFooterCommitsOrCancelsDraft_data() {
             const rows = []
             for (const key of [0, Qt.Key_Return, Qt.Key_Space])
@@ -268,15 +292,17 @@ Item {
             tryVerify(function() { return loader.item !== null }, 5000)
             const dialog = loader.item
             verify(dialog.visible)
+            // Only a file that would be replaced is asked about.
+            const replaces = testEditor.exists(destination)
             dialog.selectedFile = destination
             dialog.accepted()
-            verify(dialog.confirmationPending)
-            tryCompare(dialog.confirmation, "visible", true)
-            let question
-            tryVerify(function() { question = testEditor.visibleMessagePicker(main); return question })
-            const save = testEditor.filePickerButtonBox(question).standardButton(Controls.DialogButtonBox.Save)
-            verify(testEditor.activateDialogButton(save))
-            tryCompare(dialog.confirmation, "visible", false)
+            compare(dialog.confirmationPending, replaces)
+            if (replaces) {
+                tryCompare(dialog.confirmation, "visible", true)
+                tryCompare(dialog.confirmation, "opened", true)
+                verify(testEditor.press(dialog.confirmation.standardButton(Controls.Dialog.Save)))
+                tryCompare(dialog.confirmation, "visible", false)
+            }
             dialog.close()
         }
         function test_everyAdjustmentReachesTheCorrectModelAndSave_data() {

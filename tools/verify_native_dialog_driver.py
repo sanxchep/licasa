@@ -169,7 +169,7 @@ def main() -> int:
             args.output.stem + f".picker-{len(report['native_confirmations'])}.png"))], check=True, timeout=8)
         return chooser
 
-    def enter_path(path, button, *, overwrite=False):
+    def enter_path(path, button):
         key("ctrl+l")
         # GTK Save As can select only the stem, leaving its existing extension.
         # Replace the complete entry so the automation cannot append it twice.
@@ -183,11 +183,8 @@ def main() -> int:
         if not entry.queryEditableText().setTextContents(str(path)):
             raise RuntimeError("Native path entry rejected its accessible text input")
         key("Return")
-        if overwrite:
-            replace = wait("native overwrite confirmation", lambda: find("Replace", pyatspi.ROLE_PUSH_BUTTON))
-            snapshot("overwrite confirmation")
-            action(replace)
-            record("native_overwrite_confirmation")
+        # An existing path gets no GTK "Replace?" prompt: it would keep the chooser
+        # open and fail the wait below. Licasa asks the only overwrite question.
         # GTK sometimes validates the location before enabling the response.
         deadline = time.monotonic() + 3
         while picker() and time.monotonic() < deadline:
@@ -214,7 +211,7 @@ def main() -> int:
         return None
 
     def confirm_destination(question, scenario, unwritten):
-        # Licasa asks once more before it writes the path the chooser returned.
+        # Licasa asks before it replaces a file the chooser returned.
         buttons = wait(f"destination question {question!r}", lambda: destination_question(question))
         if not unwritten():
             raise RuntimeError("The destination was written before its confirmation")
@@ -288,9 +285,14 @@ def main() -> int:
         key("ctrl+shift+s")
         confirm_native()
         enter_path(args.destination.absolute(), "Save")
-        confirm_destination("Save to this file?", "native_destination_confirmed",
-                            lambda: not args.destination.exists())
-        wait("native Save As output", lambda: args.destination.is_file() and args.destination.stat().st_size)
+
+        def written_without_question():
+            if find("Confirm destination"):
+                raise RuntimeError("Licasa asked before saving a new file")
+            return args.destination.is_file() and args.destination.stat().st_size
+
+        wait("native Save As output", written_without_question)
+        record("native_new_file_not_asked")
         with Image.open(args.destination) as saved, Image.open(args.sample) as original:
             saved.load()
             if saved.size != original.size or saved.convert("RGB").tobytes() == original.convert("RGB").tobytes():
@@ -319,7 +321,7 @@ def main() -> int:
                 "after": find("Exposure", pyatspi.ROLE_SLIDER).queryValue().currentValue}
             key("ctrl+shift+s")
             confirm_native()
-            enter_path(overwrite_destination.absolute(), "Save", overwrite=True)
+            enter_path(overwrite_destination.absolute(), "Save")
             confirm_destination("Replace this file?", "native_replacement_confirmed",
                 lambda: hashlib.sha256(overwrite_destination.read_bytes()).hexdigest() == previous_digest)
             wait("overwritten edited output", lambda: hashlib.sha256(overwrite_destination.read_bytes()).hexdigest() != previous_digest)

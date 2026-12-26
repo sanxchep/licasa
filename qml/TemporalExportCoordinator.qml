@@ -256,8 +256,7 @@ TemporalExportEndpoint {
                     if (!dialog.confirmationPending) coordinator.dialogClosed()
                 })
                 dialog.rejected.connect(coordinator.dialogClosed)
-                dialog.confirmation.accepted.connect(coordinator.dialogClosed)
-                dialog.confirmation.rejected.connect(coordinator.dialogClosed)
+                dialog.confirmation.closed.connect(coordinator.dialogClosed)
                 if (String(coordinator.sourceUrl) === String(coordinator.motionSourceAtOpen)
                         && coordinator.sourceGeneration === coordinator.motionGenerationAtOpen
                         && coordinator.motionExportService === coordinator.motionServiceAtOpen)
@@ -287,8 +286,7 @@ TemporalExportEndpoint {
                     if (!dialog.confirmationPending) coordinator.dialogClosed()
                 })
                 dialog.rejected.connect(coordinator.dialogClosed)
-                dialog.confirmation.accepted.connect(coordinator.dialogClosed)
-                dialog.confirmation.rejected.connect(coordinator.dialogClosed)
+                dialog.confirmation.closed.connect(coordinator.dialogClosed)
                 if (String(coordinator.sourceUrl) === String(coordinator.animationSourceAtOpen)
                         && coordinator.sourceGeneration === coordinator.animationGenerationAtOpen
                         && coordinator.animationExportService === coordinator.animationServiceAtOpen)

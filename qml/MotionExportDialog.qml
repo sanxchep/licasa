@@ -19,7 +19,6 @@ FileDialog {
     property var retrySelection: null
     readonly property bool confirmationPending: String(pendingDestination).length > 0
     property DestinationConfirmation confirmation: DestinationConfirmation {
-        parentWindow: dialog.parentWindow
         destination: dialog.pendingDestination
         onConfirmed: {
             const destination = dialog.pendingDestination
@@ -39,6 +38,9 @@ FileDialog {
 
     title: qsTr("Export motion as")
     fileMode: FileDialog.SaveFile
+    // DestinationConfirmation asks before a file is replaced; the picker must not ask too.
+    // Qt 6.4's type data omits these options.
+    options: FileDialog.DontConfirmOverwrite // qmllint disable type property
     nameFilters: suggestedSuffix.toLowerCase() === "mov"
         ? [qsTr("QuickTime movie (*.mov)")]
         : [qsTr("MPEG-4 video (*.mp4)")]

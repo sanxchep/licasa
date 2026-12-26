@@ -112,10 +112,8 @@ Item {
                 coordinator.restoreDialogFocus()
         })
         dialog.rejected.connect(coordinator.restoreDialogFocus)
-        if (dialog.confirmation !== undefined) {
-            dialog.confirmation.accepted.connect(coordinator.restoreDialogFocus)
-            dialog.confirmation.rejected.connect(coordinator.restoreDialogFocus)
-        }
+        if (dialog.confirmation !== undefined)
+            dialog.confirmation.closed.connect(coordinator.restoreDialogFocus)
         if (openNow)
             dialog.openSafely()
     }

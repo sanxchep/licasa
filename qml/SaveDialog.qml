@@ -21,7 +21,6 @@ FileDialog {
     property var retrySelection: null
     readonly property bool confirmationPending: String(pendingDestination).length > 0
     property DestinationConfirmation confirmation: DestinationConfirmation {
-        parentWindow: dialog.parentWindow
         destination: dialog.pendingDestination
         onConfirmed: {
             const destination = dialog.pendingDestination
@@ -51,6 +50,9 @@ FileDialog {
 
     title: qsTr("Save as a copy")
     fileMode: FileDialog.SaveFile
+    // DestinationConfirmation asks before a file is replaced; the picker must not ask too.
+    // Qt 6.4's type data omits these options.
+    options: FileDialog.DontConfirmOverwrite // qmllint disable type property
     nameFilters: fileFormat.length > 0
         ? formatSupport.saveNameFilters.filter(function(filter) {
             return String(filter).indexOf("*." + FileUrls.parts(suggestedFile).suffix) >= 0

@@ -2418,6 +2418,7 @@ Window {
             imageHeight: root.imageHeight()
             currentScale: root.currentScale
             windowedInspectionMode: !root.fullScreenMode && windowedZoom.inspectionMode
+            windowMoveStartsOnDrag: root.nativeWindowOps.nativeWayland === true
             rasterPixelZoomEnabled: root.rasterPixelZoomEnabled
 
             providerSource: root.renderedProviderSource

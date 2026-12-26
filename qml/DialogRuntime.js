@@ -23,7 +23,13 @@ function acceptExplicitDestination(dialog) {
         return
     }
     dialog.retrySelection = null
+    // Only a replacement is asked about: a new file is written as soon as it is chosen.
+    if (!destinationExists(destination)) {
+        dialog.fileChosen(destination)
+        return
+    }
     dialog.pendingDestination = destination
+    dialog.confirmation.parent = DialogSupport.DestinationPicker.hostItem(dialog)
     dialog.confirmation.open()
 }
 

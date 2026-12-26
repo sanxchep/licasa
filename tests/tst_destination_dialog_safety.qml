@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls as Controls
+import QtQuick.Dialogs
 import QtTest
 import Qt.labs.folderlistmodel
 import Licasa.DialogSupport 1.0
@@ -15,15 +16,14 @@ TestCase {
     Component { id: saveDialogComponent; SaveDialog {} }
     Component { id: confirmationComponent; DestinationConfirmation {} }
     function respondToConfirmation(viewer, dialog, accept) {
-        tryCompare(dialog.confirmation, "visible", true)
-        let picker
-        tryVerify(function() { picker = testEditor.visibleMessagePicker(viewer); return picker })
-        const box = testEditor.filePickerButtonBox(picker)
-        verify(box)
-        const button = box.standardButton(accept ? Controls.DialogButtonBox.Save : Controls.DialogButtonBox.Cancel)
+        const question = dialog.confirmation
+        tryCompare(question, "opened", true)
+        compare(question.parent, viewer.contentItem)
+        const button = question.standardButton(accept ? Controls.Dialog.Save : Controls.Dialog.Cancel)
         verify(button && button.enabled)
-        verify(testEditor.activateDialogButton(button))
-        tryCompare(dialog.confirmation, "visible", false)
+        // The accessibility action itself, which is all a screen reader can use.
+        verify(testEditor.press(button))
+        tryCompare(question, "visible", false)
     }
     Component {
         id: receiverComponent
@@ -149,6 +149,7 @@ TestCase {
         const dialog = createTemporaryObject(saveDialogComponent, viewer, {
             formatSupport: viewer.formatSupport, suggestedFile: source, parentWindow: viewer
         })
+        verify(dialog.options & FileDialog.DontConfirmOverwrite)
         let selected = ""
         let rejection = ""
         dialog.fileChosen.connect(function(url) { selected = String(url) })
@@ -186,11 +187,8 @@ TestCase {
             testEditor.key(name.Window.window, Qt.Key_Tab)
             const buttons = testEditor.filePickerButtonBox(picker)
             mouseClick(buttons.standardButton(Controls.DialogButtonBox.Save) || buttons.standardButton(Controls.DialogButtonBox.Open))
-            const nativeConfirmation = findChild(picker, "confirmationDialog")
-            if (nativeConfirmation && nativeConfirmation.visible) {
-                const nativeButtons = testEditor.filePickerButtonBox(nativeConfirmation)
-                mouseClick(nativeButtons.standardButton(Controls.DialogButtonBox.Yes))
-            }
+            const pickerConfirmation = findChild(picker, "confirmationDialog")
+            verify(!pickerConfirmation || !pickerConfirmation.visible)
             respondToConfirmation(viewer, dialog, accept)
             compare(selected, accept ? String(destination) : "")
             compare(testEditor.digest(destination), digest)
@@ -317,14 +315,10 @@ TestCase {
         compare(name.length, 248)
         verify(name.endsWith(".png"))
 
-        // The question before writing says whether a file would be replaced.
+        // The question about a file that exists says it will be replaced.
         const replacing = createTemporaryObject(confirmationComponent, test, { destination: first })
         compare(replacing.text, "Replace this file?")
         verify(replacing.informativeText.indexOf("will be replaced") >= 0)
-        const adding = createTemporaryObject(confirmationComponent, test,
-                                             { destination: testEditor.destination("names/new.png") })
-        compare(adding.text, "Save to this file?")
-        verify(adding.informativeText.indexOf("new file") >= 0)
     }
 
     Component { id: bareWindowComponent; Window { width: 640; height: 480 } }
@@ -334,7 +328,7 @@ TestCase {
         viewer.show(); viewer.requestActivate()
         tryCompare(viewer, "active", true)
         const question = createTemporaryObject(confirmationComponent, test,
-            { parentWindow: viewer, destination: testEditor.destination("consent.png") })
+            { parent: viewer.contentItem, destination: testEditor.destination("consent.png") })
         let confirmed = 0
         let declined = 0
         question.confirmed.connect(function() { ++confirmed })
@@ -344,27 +338,102 @@ TestCase {
         compare(confirmed, 1)
         compare(declined, 0)
 
-        // Qt 6.8 reports the next Escape as accepted() after that click.
+        // An earlier click on Save must not count for the next question.
         question.open()
-        tryCompare(question, "visible", true)
-        let popup
-        tryVerify(function() { popup = testEditor.visibleMessagePicker(viewer); return popup && popup.opened && popup.activeFocus })
-        testEditor.key(popup.contentItem.Window.window, Qt.Key_Escape)
+        tryCompare(question, "opened", true)
+        testEditor.key(viewer, Qt.Key_Escape)
         tryCompare(question, "visible", false)
         compare(confirmed, 1)
         compare(declined, 1)
 
-        // The same report, on the Qt these tests run with: no click, no consent.
+        question.open()
+        tryCompare(question, "opened", true)
+        mouseClick(viewer.contentItem, 5, 5)
+        tryCompare(question, "visible", false)
+        compare(confirmed, 1)
+        compare(declined, 2)
+
+        // accepted() without a click is not consent either.
         question.open()
         tryCompare(question, "visible", true)
         question.accepted()
         question.close()
         compare(confirmed, 1)
-        verify(declined >= 2)
+        compare(declined, 3)
 
         question.open()
         respondToConfirmation(viewer, {confirmation: question}, false)
         compare(confirmed, 1)
+    }
+
+    // The button used last must not keep the focus: one more Space or Enter would
+    // then replace a file that nobody confirmed.
+    function test_everyQuestionStartsOnCancel() {
+        const viewer = createTemporaryObject(bareWindowComponent, test)
+        viewer.show(); viewer.requestActivate()
+        tryCompare(viewer, "active", true)
+        const question = createTemporaryObject(confirmationComponent, test,
+            { parent: viewer.contentItem, destination: testEditor.destination("focus.png") })
+        let confirmed = 0
+        let declined = 0
+        question.confirmed.connect(function() { ++confirmed })
+        question.declined.connect(function() { ++declined })
+        const save = question.standardButton(Controls.Dialog.Save)
+        const cancel = question.standardButton(Controls.Dialog.Cancel)
+
+        function openOnCancel() {
+            question.open()
+            tryCompare(question, "opened", true)
+            compare(cancel.activeFocus, true)
+            compare(cancel.visualFocus, true)
+            // The ring survives a window activation, as after the file picker closes.
+            cancel.focusReason = Qt.ActiveWindowFocusReason
+            compare(cancel.visualFocus, true)
+        }
+        function confirmFromKeyboard() {
+            for (let i = 0; i < 3 && !save.activeFocus; ++i)
+                testEditor.key(viewer, Qt.Key_Tab)
+            compare(save.activeFocus, true)
+            testEditor.key(viewer, Qt.Key_Space)
+            tryCompare(question, "visible", false)
+        }
+
+        openOnCancel()
+        confirmFromKeyboard()
+        compare(confirmed, 1)
+
+        openOnCancel()
+        testEditor.key(viewer, Qt.Key_Space)
+        tryCompare(question, "visible", false)
+        compare(confirmed, 1)
+        compare(declined, 1)
+
+        // Cancel was used last; it still shows the focus.
+        openOnCancel()
+        mouseClick(save)
+        tryCompare(question, "visible", false)
+        compare(confirmed, 2)
+        openOnCancel()
+        testEditor.key(viewer, Qt.Key_Space)
+        tryCompare(question, "visible", false)
+        compare(declined, 2)
+
+        // A style may animate the dialog in: a key pressed meanwhile reaches Cancel.
+        openOnCancel()
+        confirmFromKeyboard()
+        compare(confirmed, 3)
+        question.enter = slowEnter.createObject(question)
+        question.open()
+        compare(question.opened, false)
+        testEditor.key(viewer, Qt.Key_Space)
+        tryCompare(question, "visible", false)
+        compare(confirmed, 3)
+        compare(declined, 3)
+    }
+
+    Component {
+        id: slowEnter
+        Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 300 } }
     }
 
     function test_coordinatorLoadRetainsSourceSession() {
@@ -555,29 +624,15 @@ TestCase {
             verify(notice.visible && findChild(notice, "notificationToast").visible)
             verify(notice.toastDetail.indexOf("extension") >= 0)
         } else verify(rejection.indexOf("extension") >= 0)
+        // Only DestinationConfirmation asks: newer Qt pickers have an overwrite
+        // prompt of their own, which every save picker turns off.
         picker = openPicker()
+        verify(picker.dialog.options & FileDialog.DontConfirmOverwrite)
         compare(String(picker.dialog.currentFolder), String(retryFolder))
         compare(picker.field.text, name)
         choose(picker, name + "." + data.suffix)
         let confirmation = findChild(picker.picker, "confirmationDialog")
-        if (confirmation && confirmation.visible) {
-            let box = testEditor.filePickerButtonBox(confirmation)
-            verify(box)
-            mouseClick(box.standardButton(Controls.DialogButtonBox.No))
-            tryCompare(confirmation, "visible", false)
-            compare(receiver.requests.length, 0)
-            compare(testEditor.digest(destination), before)
-            mouseClick(picker.buttons.standardButton(Controls.DialogButtonBox.Cancel))
-            tryCompare(picker.dialog, "visible", false)
-            picker = openPicker()
-            navigateToOther(picker.picker, retryFolder)
-            choose(picker, name + "." + data.suffix)
-            confirmation = findChild(picker.picker, "confirmationDialog")
-            tryCompare(confirmation, "visible", true)
-            box = testEditor.filePickerButtonBox(confirmation)
-            verify(box)
-            mouseClick(box.standardButton(Controls.DialogButtonBox.Yes))
-        }
+        verify(!confirmation || !confirmation.visible)
         respondToConfirmation(viewer, picker.dialog, false)
         compare(receiver.requests.length, 0)
         compare(testEditor.digest(destination), before)
@@ -585,11 +640,7 @@ TestCase {
         navigateToOther(picker.picker, retryFolder)
         choose(picker, name + "." + data.suffix)
         confirmation = findChild(picker.picker, "confirmationDialog")
-        if (confirmation && confirmation.visible) {
-            const box = testEditor.filePickerButtonBox(confirmation)
-            verify(box)
-            mouseClick(box.standardButton(Controls.DialogButtonBox.Yes))
-        }
+        verify(!confirmation || !confirmation.visible)
         respondToConfirmation(viewer, picker.dialog, true)
         tryVerify(function() { return receiver.requests.length === 1 })
         compare(String(receiver.requests[0].source), String(source))
@@ -598,26 +649,40 @@ TestCase {
         if (data.kind === "frame") verify(testEditor.samePixels(destination, source))
         else compare(testEditor.digest(destination), sourceDigest)
         compare(testEditor.digest(source), sourceDigest)
+        // A new image session at the same URL cannot consume an old picker result:
+        // not for a new name chosen in a picker opened before it, and not for a
+        // replacement still being asked about. The picker reopens in `folder` here.
+        const staleName = "stale-" + data.kind + "." + data.suffix
+        const stale = testEditor.destination(folder + "/" + staleName)
+        function newSession() {
+            if (data.kind === "frame") viewer.imageSessionGeneration += 1
+            else coordinator.sourceGeneration += 1
+        }
         picker = openPicker()
-        choose(picker, "stale-" + data.kind + "." + data.suffix)
+        newSession()
+        choose(picker, staleName)
+        tryCompare(picker.dialog, "visible", false)
+        compare(receiver.requests.length, 1)
+        verify(!testEditor.exists(stale))
+        verify(testEditor.writeDialogOutput(sentinel, stale))
+        picker = openPicker()
+        choose(picker, staleName)
         tryCompare(picker.dialog.confirmation, "visible", true)
         verify(data.kind === "frame" ? viewer.fileDialogVisible : coordinator.dialogVisible)
-        if (data.kind === "frame") viewer.imageSessionGeneration += 1
-        else coordinator.sourceGeneration += 1
+        newSession()
         respondToConfirmation(viewer, picker.dialog, true)
         tryCompare(picker.dialog, "visible", false)
         compare(receiver.requests.length, 1)
+        compare(testEditor.digest(stale), before)
         picker = openPicker()
         navigateToOther(picker.picker, retryFolder)
         choose(picker, "abandoned")
         tryCompare(picker.dialog, "visible", false)
-        if (data.kind === "frame") viewer.imageSessionGeneration += 1
-        else coordinator.sourceGeneration += 1
+        newSession()
         picker = openPicker()
         verify(picker.field.text !== "abandoned")
         verify(String(picker.dialog.currentFolder) !== String(retryFolder))
         mouseClick(picker.buttons.standardButton(Controls.DialogButtonBox.Cancel))
-        verify(!testEditor.exists(testEditor.destination("stale-" + data.kind + "." + data.suffix)))
     }
 
     function test_clearingCancelsTemporalExport_data() {

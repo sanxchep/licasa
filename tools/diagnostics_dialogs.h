@@ -10,7 +10,6 @@
 #include <QJSValue>
 #include <QJsonArray>
 #include <QKeyEvent>
-#include <QMouseEvent>
 #include <QPointer>
 #include <QQmlComponent>
 #include <QQmlEngine>
@@ -164,54 +163,6 @@ class DialogInteractionCheck final : public QObject, public DiagnosticCheck {
         if (!finished_) {
             timer_.start();
         }
-    }
-    void click(QQuickItem* item)
-    {
-        // Qt 6.8 can show a question in its own popup window.
-        const QPointer<QQuickWindow> target = item->window();
-        // A popup reports opened before its buttons are laid out, and a click computed
-        // then can land on Cancel. Render first, so this clicks what a person would see.
-        target->grabWindow();
-        const QPointF local = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
-        const QPointF global = target->mapToGlobal(local.toPoint());
-        QMouseEvent press(QEvent::MouseButtonPress, local, global, Qt::LeftButton, Qt::LeftButton,
-                          Qt::NoModifier);
-        QCoreApplication::sendEvent(target, &press);
-        if (target) {
-            QMouseEvent release(QEvent::MouseButtonRelease, local, global, Qt::LeftButton,
-                                Qt::NoButton, Qt::NoModifier);
-            QCoreApplication::sendEvent(target, &release);
-        }
-    }
-    static QQuickItem* buttonIn(QQuickItem* item, const QString& text)
-    {
-        if (item->inherits("QQuickAbstractButton") && item->isVisible() &&
-            item->property("text").toString().remove('&') == text) {
-            return item;
-        }
-        for (auto* child : item->childItems()) {
-            if (auto* button = buttonIn(child, text)) {
-                return button;
-            }
-        }
-        return nullptr;
-    }
-    QQuickItem* messageButton(const QString& text) const
-    {
-        for (auto* object : window_->findChildren<QObject*>()) {
-            if (!object->inherits("QQuickMessageDialogImpl") ||
-                !object->property("opened").toBool()) {
-                continue;
-            }
-            auto* content =
-                qobject_cast<QQuickItem*>(object->property("contentItem").value<QObject*>());
-            // The buttons are beside the content, inside the popup's own item.
-            if (content && content->parentItem() && content->window() &&
-                content->window()->isExposed()) {
-                return buttonIn(content->parentItem(), text);
-            }
-        }
-        return nullptr;
     }
     bool choose(QObject* picker, const QUrl& url)
     {
@@ -379,22 +330,10 @@ class DialogInteractionCheck final : public QObject, public DiagnosticCheck {
         }
         case 8: {
             const QString output = outputDirectory_ + "/saved.png";
-            if (!destinationConfirmed_) {
-                // Save As asks before it writes, so nothing may exist yet.
-                if (QFileInfo::exists(output)) {
-                    finish("Saved without asking to confirm the destination");
-                    return;
-                }
-                auto* picker = dialog("saveDialogLoader");
-                auto* confirmation =
-                    picker ? picker->property("confirmation").value<QObject*>() : nullptr;
-                if (visible(confirmation)) {
-                    // Press Save as a person does: only a click is consent.
-                    if (auto* save = messageButton(QStringLiteral("Save"))) {
-                        click(save);
-                        destinationConfirmed_ = true;
-                    }
-                }
+            // A new file is written without a question.
+            auto* picker = dialog("saveDialogLoader");
+            if (picker && visible(picker->property("confirmation").value<QObject*>())) {
+                finish("Asked before saving a new file");
                 return;
             }
             if (!QFileInfo::exists(output)) {
@@ -513,7 +452,6 @@ class DialogInteractionCheck final : public QObject, public DiagnosticCheck {
     QString pendingLazyName_;
     bool unavailable_ = false;
     bool preservedEdits_ = false;
-    bool destinationConfirmed_ = false;
     bool finished_ = false;
     int stage_ = 0;
     int lastLoggedStage_ = -1;
