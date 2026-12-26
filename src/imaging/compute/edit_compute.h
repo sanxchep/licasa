@@ -33,6 +33,13 @@ bool warmGpuImageEdits(ImageEditExecution& execution);
 void releaseGpuImageEditBuffers();
 size_t retainedGpuImageEditBytes();
 
+#ifdef LICASA_TEST_COMPUTE_CLOCK
+// Test target only; the application always uses the steady clock.
+bool advanceGpuEditTestClock(int milliseconds);
+void placeGpuEditTestClockAtLimit();
+bool gpuEditTestFreshSlotBeforeEpoch();
+#endif
+
 bool tryGpuImageEdits(QImage& image, const ImageEditParameters& parameters, bool color,
                       bool sharpen, const std::atomic_bool* cancelled,
                       ImageEditExecution& execution);

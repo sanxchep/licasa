@@ -1,9 +1,12 @@
 #pragma once
 
 #include <QHash>
+#include <QList>
 #include <QObject>
 #include <QPointer>
 #include <QQmlComponent>
+#include <QSet>
+#include <QString>
 #include <QUrl>
 #include <QVariantMap>
 
@@ -76,8 +79,11 @@ class WindowManager final : public QObject {
     Q_INVOKABLE QObject* ensureMotionPhotoExportService(QObject* windowObject);
     Q_INVOKABLE QObject* ensureAnimationExportService(QObject* windowObject);
     Q_INVOKABLE QObject* ensurePreferredCoverFrameCoordinator(QObject* windowObject);
-    Q_INVOKABLE void releasePictureResources();
-    Q_INVOKABLE void releasePictureResourcesForNavigation(const QUrl& nextImage);
+    // releasing is the window that gives up its picture; readers for the other windows' files
+    // keep running. Without it, as for a lifecycle stop, every reader is cancelled.
+    Q_INVOKABLE void releasePictureResources(QObject* releasing = nullptr);
+    Q_INVOKABLE void releasePictureResourcesForNavigation(const QUrl& nextImage,
+                                                          QObject* releasing = nullptr);
     Q_INVOKABLE bool hasDecodedFullBase(const QUrl& url) const;
     Q_INVOKABLE void prepareNearbyPreviews(const QList<QUrl>& urls, const QSize& requestedSize,
                                            int maximumImageMemoryMiB);
@@ -88,6 +94,9 @@ class WindowManager final : public QObject {
     Q_INVOKABLE void quitApplication();
 
     void showAnyWindow();
+    // Opens each in a window of its own, one per event-loop turn, so that the windows already
+    // made can paint and the running copy keeps answering.
+    void openInNewWindows(QList<QUrl> urls);
 
   signals:
     void navigationKeyReleased(QObject* window, int direction);
@@ -102,6 +111,7 @@ class WindowManager final : public QObject {
   private:
     void registerWindow(QQuickWindow* window);
     void pruneDeadWindows();
+    QSet<QString> picturesShownBesides(const QObject* releasing) const;
 
     QQmlApplicationEngine* engine_ = nullptr;
     QQmlComponent component_;

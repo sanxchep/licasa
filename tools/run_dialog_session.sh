@@ -51,7 +51,15 @@ case "$protocol" in
     wayland)
         export WAYLAND_DISPLAY=wayland-dialog-test QT_QPA_PLATFORM=wayland
         (
-            if weston --help 2>&1 | grep -q -- '--renderer'; then
+            x11_backend=
+            for module in /usr/lib/libweston-*/x11-backend.so /usr/lib64/libweston-*/x11-backend.so \
+                /usr/lib/*/libweston-*/x11-backend.so; do
+                [ ! -e "$module" ] || x11_backend=$module
+            done
+            if [ -z "$x11_backend" ]; then
+                # As in check_display_session.sh: no X11 backend in newer Weston packages.
+                set -- --backend=headless --renderer=pixman --fake-seat --width=1280 --height=800
+            elif weston --help 2>&1 | grep -q -- '--renderer'; then
                 set -- --backend=x11 --renderer=pixman
             else
                 set -- --backend=x11-backend.so --use-pixman

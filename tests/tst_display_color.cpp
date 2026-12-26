@@ -1,11 +1,15 @@
 #include "app/application_settings.h"
 #include "imaging/async_image_provider.h"
 #include "imaging/display_color.h"
+#include "imaging/image_decode_contract.h"
 #include "imaging/image_resource_policy.h"
 
+#include <QBuffer>
 #include <QColorSpace>
 #include <QCoreApplication>
+#include <QFile>
 #include <QImage>
+#include <QImageReader>
 #include <QImageWriter>
 #include <QQuickTextureFactory>
 #include <QSettings>
@@ -58,6 +62,31 @@ class DisplayColorTest final : public QObject {
         QImage image = source.convertToFormat(format);
         image.setColorSpace(space(colors));
         return image;
+    }
+
+    // A JPEG as a phone stores a turned photo: with an EXIF orientation.
+    static QByteArray jpeg(const QImage& image, int orientation)
+    {
+        QByteArray bytes;
+        QBuffer buffer(&bytes);
+        if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "jpeg", 100)) {
+            return {};
+        }
+        QByteArray exif = QByteArray::fromHex("ffe10022457869660000"
+                                              "4d4d002a000000080001"
+                                              "011200030000000100000000"
+                                              "00000000");
+        exif[29] = char(orientation);
+        return bytes.insert(2, exif);
+    }
+
+    static QImage turnedByReader(QByteArray bytes, bool ours)
+    {
+        QBuffer buffer(&bytes);
+        buffer.open(QIODevice::ReadOnly);
+        QImageReader reader(&buffer, "jpeg");
+        reader.setAutoTransform(true);
+        return ours ? Licasa::ImageDecodeContract::readRaster(reader) : reader.read();
     }
 
   private slots:
@@ -174,6 +203,61 @@ class DisplayColorTest final : public QObject {
             QCOMPARE(decode(provider, "?cm=0" + full, QSize()), expectedUnmanaged);
         }
         QVERIFY(provider.decodedBaseCacheHitCount() >= 3);
+    }
+
+    // Turning a photo must not lose its colours, and Qt 6.4's reader does.
+    void turnedPhotoKeepsItsColors_data()
+    {
+        QTest::addColumn<int>("orientation");
+        for (int orientation = 1; orientation <= 8; ++orientation) {
+            QTest::addRow("exif-%d", orientation) << orientation;
+        }
+    }
+
+    void turnedPhotoKeepsItsColors()
+    {
+        QFETCH(int, orientation);
+        // Four colours in whole JPEG blocks show where each corner went.
+        const QRgb corners[] = {qRgb(200, 100, 50), qRgb(60, 180, 90), qRgb(70, 90, 190),
+                                qRgb(120, 120, 120)};
+        QImage stored(96, 64, QImage::Format_RGB32);
+        for (int y = 0; y < stored.height(); ++y) {
+            for (int x = 0; x < stored.width(); ++x) {
+                stored.setPixel(x, y, corners[(x >= 48) + 2 * (y >= 32)]);
+            }
+        }
+        // Qt's own turn of the untagged picture says where the pixels belong.
+        QImage expected = turnedByReader(jpeg(stored, orientation), false);
+        QCOMPARE(expected.size(), orientation > 4 ? QSize(64, 96) : QSize(96, 64));
+        stored.setColorSpace(QColorSpace::DisplayP3);
+        const QByteArray bytes = jpeg(stored, orientation);
+        QImage read = turnedByReader(bytes, true);
+        QCOMPARE(read.colorSpace(), QColorSpace(QColorSpace::DisplayP3));
+        read.setColorSpace(QColorSpace());
+        expected.setColorSpace(QColorSpace());
+        QCOMPARE(read, expected);
+
+        // The viewer converts it from its own colours to the display's.
+        QTemporaryDir settings, images;
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings.path());
+        Licasa::ViewerPreferences preferences;
+        Licasa::ImageResourcePolicy policy(preferences);
+        const QString path = images.filePath("photo.jpg");
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size());
+        file.close();
+        expected.setColorSpace(QColorSpace::DisplayP3);
+        Licasa::convertToDisplayColorSpace(expected);
+        Licasa::AsyncImageProvider provider(policy);
+        std::unique_ptr<QQuickImageResponse> response(provider.requestImageResponse(
+            "1/" + QString::fromLatin1(QUrl::toPercentEncoding(path)) + "?cm=1&licasa_stage=full",
+            {}));
+        provider.waitForPendingWork();
+        std::unique_ptr<QQuickTextureFactory> texture(response->textureFactory());
+        QVERIFY(texture);
+        QCOMPARE(texture->image().convertToFormat(QImage::Format_RGB32),
+                 expected.convertToFormat(QImage::Format_RGB32));
     }
 
     // A 16-bit neighbour does not fit its slot. One in display colours needs only

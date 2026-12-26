@@ -30,6 +30,7 @@ class MotionPhotoBackendImpl final : public MotionPhotoBackend {
     void pause() override { playback_.pause(); }
     void resume() override { playback_.resume(); }
     void seek(qint64 positionMs) override { playback_.seek(positionMs); }
+    void step(int direction) override { playback_.step(direction); }
     std::optional<MotionPhotoFrameRaster> captureCurrentFrame() const override
     {
         return playback_.captureCurrentFrame();
@@ -39,8 +40,8 @@ class MotionPhotoBackendImpl final : public MotionPhotoBackend {
     MotionPhotoBackendState state() const
     {
         return MotionPhotoBackendState{
-            playback_.active(),   playback_.playing(),  playback_.position(),
-            playback_.duration(), playback_.seekable(), playback_.error(),
+            playback_.active(),   playback_.playing(), playback_.position(), playback_.duration(),
+            playback_.seekable(), playback_.error(),   playback_.failure(),
         };
     }
 

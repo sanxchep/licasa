@@ -38,7 +38,33 @@ Item {
             windowedWheelSensitivity: 1.0009
             maxWheelDeltaPerEvent: 120
             interactionBlocked: false
-            canOpen: function() { return true }
+        }
+    }
+
+    Component {
+        id: exportServiceComponent
+        QtObject {
+            property bool busy: false
+            property int progress: 0
+            signal exportCompleted(url sourceUrl, url destinationUrl)
+            signal exportFailed(url sourceUrl, string message)
+            signal exportCancelled(url sourceUrl)
+            property int cancelRequests: 0
+            function cancel() {
+                if (!busy)
+                    return false
+                cancelRequests += 1
+                return true
+            }
+            function cancelled(source) {
+                busy = false
+                exportCancelled(source)
+            }
+            function complete(source, destination, error) {
+                busy = false
+                if (error) exportFailed(source, error)
+                else exportCompleted(source, destination)
+            }
         }
     }
 
@@ -94,10 +120,28 @@ Item {
                 signal sizeEstimateReady(url sourceUrl, int requestId, int byteCount, string errorMessage, QtObject requestOwner)
                 signal saveCompleted(url sourceUrl, url destinationUrl, QtObject requestOwner)
                 signal saveFailed(url sourceUrl, string message, QtObject requestOwner)
+                signal saveCancelled(url sourceUrl, QtObject requestOwner)
+                signal frameSaveCancelled(url sourceUrl, QtObject requestOwner)
                 signal frameSaveCompleted(url sourceUrl, url destinationUrl, QtObject requestOwner)
                 signal frameSaveFailed(url sourceUrl, string message, QtObject requestOwner)
                 property var pending: null
                 property bool rejectImmediately: false
+                property int cancelRequests: 0
+                function cancelSave(requestOwner) {
+                    if (!busy || !pending || pending.owner !== requestOwner)
+                        return false
+                    cancelRequests += 1
+                    return true
+                }
+                function cancelled() {
+                    const request = pending
+                    pending = null
+                    busy = false
+                    if (request.frame)
+                        frameSaveCancelled(request.source, request.owner)
+                    else
+                        saveCancelled(request.source, request.owner)
+                }
                 function save(source, destination, edits, options, requestOwner) {
                     if (busy || rejectImmediately) {
                         saveFailed(source, "Save refused", requestOwner || null)
@@ -108,11 +152,24 @@ Item {
                     busy = true
                     return true
                 }
+                function saveFrame(source, destination, requestOwner) {
+                    if (rejectImmediately) {
+                        frameSaveFailed(source, "Save refused", requestOwner || null)
+                        return false
+                    }
+                    pending = { source: source, destination: destination, owner: requestOwner, frame: true }
+                    busy = true
+                    return true
+                }
                 function complete(error) {
                     const request = pending
                     pending = null
                     busy = false
-                    if (error)
+                    if (request.frame && error)
+                        frameSaveFailed(request.source, error, request.owner)
+                    else if (request.frame)
+                        frameSaveCompleted(request.source, request.destination, request.owner)
+                    else if (error)
                         saveFailed(request.source, error, request.owner)
                     else
                         saveCompleted(request.source, request.destination, request.owner)
@@ -181,6 +238,17 @@ Item {
         }
     }
 
+    Component {
+        id: frameCoordinatorStub
+        QtObject {
+            property bool canSaveFrame: true
+            property var service
+            function saveCurrentFrame(source, destination, options, owner) {
+                return service.saveFrame(source, destination, owner)
+            }
+        }
+    }
+
     TestCase {
         name: "ImagePreload"
         function test_webpSerialHandoffRequiresNativeEligibility() {
@@ -198,13 +266,25 @@ Item {
 
         function init() { testPreviewRequests.reset() }
         function cleanup() {
+            for (const main of [otherMainWindow, mainWindow]) {
+                if (!main)
+                    continue
+                main.clearImageState()
+                // A test's source override outlives clearImageState(), so the request timer
+                // would ask for it again and that answer is never released.
+                const image = findChild(main, "imageViewport")
+                if (image)
+                    image.sourceOverride = ""
+            }
+            // Deliver queued window events while the windows are still whole: one handed to
+            // destroy() keeps receiving them, and its bindings then read null.
+            if (mainWindow || otherMainWindow)
+                wait(0)
             if (otherMainWindow) {
-                otherMainWindow.clearImageState()
                 otherMainWindow.destroy()
                 otherMainWindow = null
             }
             if (mainWindow) {
-                mainWindow.clearImageState()
                 mainWindow.destroy()
                 mainWindow = null
             }
@@ -238,6 +318,325 @@ Item {
                 }
             }
             return mainWindow
+        }
+
+        function test_failedSaveAfterUndo_data() {
+            return [{ tag: "direct", intent: false }, { tag: "captured-intent", intent: true }]
+        }
+
+        function test_failedSaveAfterUndo(data) {
+            const main = makeMain()
+            main.backgroundModeManager.enabled = true
+            main.residentImageUrl = "file:///original.png"
+            main.currentImageUrl = "file:///original.png"
+            main.show()
+            main.beginEditorInteraction()
+            main.editorExposure = 0.5
+            main.finishEditorInteraction()
+            if (data.intent) {
+                main.pendingCopyIntent = { source: String(main.residentImageUrl), revision: main.imageRevision,
+                    edits: main.editorEditValues(), options: { copyOnly: true }, kind: "image",
+                    hasAdjustments: main.editorHasAdjustments }
+                main.undoEditorChange()
+            }
+            main.saveEditedImage("file:///copy.png")
+            verify(main.imageSaveService.busy)
+            if (!data.intent)
+                main.undoEditorChange()
+            compare(main.editorExposure, 0)
+            main.imageSaveService.complete("Write failed")
+            verify(main.failedSaveHasDraft)
+            main.redoEditorChange()
+            compare(main.editorExposure, 0.5)
+            main.hideToBackground()
+            verify(main.visible)
+            verify(main.editPanelOpen)
+        }
+
+        function test_failedUneditedSaveDoesNotMarkNewDraft() {
+            const main = makeMain()
+            main.residentImageUrl = "file:///original.png"
+            main.currentImageUrl = "file:///original.png"
+            main.saveEditedImage("file:///copy.png")
+            main.imageSaveService.complete("Write failed")
+            verify(!main.failedSaveHasDraft)
+            main.editorExposure = 0.5
+            verify(!main.failedSaveHasDraft)
+        }
+
+        function test_saveDialogCapturesAdjustedDraft() {
+            const main = makeMain()
+            main.residentImageUrl = "file:///original.png"
+            main.currentImageUrl = "file:///original.png"
+            main.editorExposure = 0.5
+            main.openSaveAsDialog(false)
+            verify(main.pendingCopyIntent !== null)
+            verify(main.pendingCopyIntent.hasAdjustments)
+            compare(main.pendingCopyIntent.edits.exposure, 0.5)
+        }
+
+        function test_failedSaveUndoRedoRestoresCloseGuard() {
+            const main = makeMain()
+            main.backgroundModeManager.enabled = true
+            main.residentImageUrl = "file:///original.png"
+            main.currentImageUrl = "file:///original.png"
+            main.show()
+            main.beginEditorInteraction()
+            main.editorExposure = 0.5
+            main.finishEditorInteraction()
+            main.saveEditedImage("file:///copy.png")
+            main.imageSaveService.complete("Write failed")
+            main.undoEditorChange()
+            compare(main.editorExposure, 0)
+            verify(main.failedSaveHasDraft)
+            main.redoEditorChange()
+            compare(main.editorExposure, 0.5)
+            main.hideToBackground()
+            verify(main.visible)
+            verify(main.editPanelOpen)
+            main.clearEditorSessionState(false, false)
+            verify(!main.failedSaveHasDraft)
+        }
+
+        function test_failedSaveRecoveryClosesSettings() {
+            const main = makeMain()
+            main.residentImageUrl = "file:///original.png"
+            main.currentImageUrl = "file:///original.png"
+            main.show()
+            main.editorExposure = 0.5
+            main.saveEditedImage("file:///copy.png")
+            main.imageSaveService.complete("Write failed")
+            const settings = findChild(main, "settingsMenuButton").parent
+            settings.panelOpen = true
+            verify(settings.panelVisible)
+            main.setEditPanelOpen(true)
+            verify(!main.editPanelOpen)
+            main.close()
+            verify(main.visible)
+            verify(!settings.panelOpen)
+            verify(main.editPanelOpen)
+        }
+
+        function test_peerQuitRecoversFailedSaveOwner() {
+            const main = makeMain()
+            otherMainWindow = mainComponent.createObject(null)
+            verify(otherMainWindow)
+            otherMainWindow.windowManager = main.windowManager
+            main.residentImageUrl = "file:///original.png"
+            main.currentImageUrl = "file:///original.png"
+            main.show()
+            otherMainWindow.show()
+            main.editorExposure = 0.5
+            main.saveEditedImage("file:///copy.png")
+            main.imageSaveService.complete("Write failed")
+            main.fullScreenMode = false
+            main.windowManager.quitBlocked("unsaved-edits")
+            verify(main.fullScreenMode)
+            verify(main.editPanelOpen)
+            compare(main.editorExposure, 0.5)
+            verify(!otherMainWindow.editPanelOpen)
+        }
+
+        function test_exportCloseGuard_data() {
+            const rows = []
+            for (const kind of ["motion", "animation"])
+                for (const path of ["native", "background"])
+                    for (const fullscreen of [true, false])
+                        for (const failure of [false, true])
+                            rows.push({tag: kind + "-" + path + "-" + fullscreen + "-" + failure,
+                                       kind: kind, path: path, fullscreen: fullscreen, failure: failure})
+            return rows
+        }
+        function test_exportCloseGuard(data) {
+            const main = makeMain()
+            const service = createTemporaryObject(exportServiceComponent, main)
+            if (data.kind === "motion") main.motionPhotoExportService = service
+            else main.animationExportService = service
+            main.backgroundModeManager.enabled = true
+            main.residentImageUrl = "file:///original.gif"
+            main.currentImageUrl = "file:///original.gif"
+            // Wait for the owner's activation before showing its transient status window.
+            main.show(); main.requestActivate()
+            tryCompare(main, "active", true)
+            verify(!main.fileDialogVisible)
+            main.fullScreenMode = data.fullscreen
+            service.busy = true
+            if (data.path === "native") main.close()
+            else main.hideToBackground()
+            wait(20)
+            verify(main.visible)
+            compare(String(main.residentImageUrl), "file:///original.gif")
+            const dialog = findChild(main, "exportCloseWindow")
+            verify(dialog.visible)
+            compare(main.fullScreenMode, data.fullscreen)
+            dialog.close()
+            verify(dialog.visible)
+            main.residentImageUrl = "file:///other.gif"
+            service.complete("file:///original.gif", "file:///output.gif", data.failure ? "Write failed" : "")
+            compare(main.closeExportResults.length, 1)
+            compare(main.closeExportResults[0].detail, data.failure ? "Write failed" : "output.gif")
+            verify(dialog.visible)
+            dialog.close()
+            verify(!dialog.visible)
+            verify(!main.exportCloseFeedbackActive)
+            main.close()
+            tryCompare(main, "visible", false)
+        }
+        function test_closeWaitsForBothWindowExports() {
+            const main = makeMain()
+            const motion = createTemporaryObject(exportServiceComponent, main)
+            const animation = createTemporaryObject(exportServiceComponent, main)
+            main.motionPhotoExportService = motion
+            main.animationExportService = animation
+            main.backgroundModeManager.enabled = true
+            main.show(); main.requestActivate()
+            tryCompare(main, "active", true)
+            motion.busy = true; animation.busy = true
+            main.hideToBackground()
+            verify(main.closeMotionPending && main.closeAnimationPending)
+            motion.complete("file:///a", "file:///a.mp4", "")
+            main.dismissCloseExportFeedback()
+            verify(main.exportCloseFeedbackActive)
+            animation.complete("file:///b", "file:///b.gif", "Write failed")
+            compare(main.closeExportResults.length, 2)
+            compare(main.closeExportResults[0].detail, "a.mp4")
+            compare(main.closeExportResults[1].detail, "Write failed")
+            wait(2100)
+            verify(findChild(main, "exportCloseWindow").visible)
+            main.dismissCloseExportFeedback()
+            verify(!main.exportCloseFeedbackActive)
+        }
+        function test_exportFeedbackLongResultCanScrollWithKeyboard() {
+            const main = makeMain()
+            const service = createTemporaryObject(exportServiceComponent, main)
+            main.animationExportService = service
+            main.show(); main.requestActivate()
+            tryCompare(main, "active", true)
+            service.busy = true
+            main.close()
+            service.complete("file:///a", "file:///a.gif", "Long error ".repeat(150))
+            const dialog = findChild(main, "exportCloseWindow")
+            const results = findChild(dialog, "exportCloseResults")
+            tryVerify(function() { return results.contentHeight > results.height })
+            dialog.requestActivate()
+            results.forceActiveFocus()
+            tryVerify(function() { return results.activeFocus })
+            keyClick(Qt.Key_PageDown)
+            verify(results.contentY > 0)
+            dialog.close()
+            verify(!main.exportCloseFeedbackActive)
+        }
+
+        function test_exportAfterNavigation_data() {
+            return [ { tag: "motion-success", motion: true, error: "" },
+                     { tag: "motion-failure", motion: true, error: "Write failed" },
+                     { tag: "animation-success", motion: false, error: "" },
+                     { tag: "animation-failure", motion: false, error: "Write failed" } ]
+        }
+
+        function test_exportAfterNavigation(data) {
+            const main = makeMain()
+            const service = createTemporaryObject(exportServiceComponent, main)
+            if (data.motion) main.motionPhotoExportService = service
+            else main.animationExportService = service
+            main.show()
+            main.residentImageUrl = "file:///original.gif"
+            main.currentImageUrl = "file:///original.gif"
+            service.busy = true
+            main.loadImageUrl("file:///next.png", true)
+            service.complete("file:///original.gif", "file:///output.gif", data.error)
+            const dialog = findChild(main, "exportCloseWindow")
+            verify(dialog.visible)
+            compare(main.closeExportResults.length, 1)
+            compare(main.closeExportResults[0].detail, data.error || "output.gif")
+            main.close()
+            verify(main.visible)
+            main.dismissCloseExportFeedback()
+        }
+
+        function test_saveCloseGuard_data() {
+            return [ { tag: "success", error: "" }, { tag: "failure", error: "Write failed" } ]
+        }
+
+        function test_saveCloseGuard(data) {
+            const main = makeMain()
+            main.show()
+            main.residentImageUrl = "file:///original.png"
+            main.currentImageUrl = "file:///original.png"
+            main.editorExposure = 0.5
+            main.saveEditedImage("file:///copy.png")
+            compare(main.ownedSaveKind, "image")
+            main.close()
+            verify(main.visible)
+            const dialog = findChild(main, "exportCloseWindow")
+            verify(dialog.visible)
+            main.imageSaveService.complete(data.error)
+            compare(main.closeExportResults.length, 1)
+            compare(main.closeExportResults[0].detail, data.error || "copy.png")
+            verify(dialog.visible)
+            main.dismissCloseExportFeedback()
+            if (data.error) {
+                main.close()
+                verify(main.visible)
+                compare(main.editorExposure, 0.5)
+                verify(main.fullScreenMode)
+                verify(main.editPanelOpen)
+            }
+        }
+
+        function test_ownedSaveNavigation_data() {
+            const rows = []
+            for (const kind of ["image", "frame"])
+                for (const error of ["", "Write failed"])
+                    rows.push({ tag: kind + (error ? "-failure" : "-success"), kind: kind, error: error })
+            return rows
+        }
+
+        function test_ownedSaveNavigation(data) {
+            const windows = makeSaveWindows()
+            const owner = windows[0]
+            const peer = windows[1]
+            owner.show()
+            if (data.kind === "image") owner.saveEditedImage("file:///saved-copy.png")
+            else {
+                owner.motionPhotoFrameSaveCoordinator = createTemporaryObject(frameCoordinatorStub, owner,
+                                                                               { service: owner.imageSaveService })
+                owner.saveCurrentMotionFrame("file:///saved-copy.png")
+            }
+            compare(owner.ownedSaveKind, data.kind)
+            owner.loadImageUrl("file:///new-photo.png", true)
+            compare(owner.pendingSaveKind, "")
+            owner.imageSaveService.complete(data.error)
+            const dialog = findChild(owner, "exportCloseWindow")
+            verify(dialog.visible)
+            compare(owner.closeExportResults.length, 1)
+            compare(owner.closeExportResults[0].detail, data.error || "saved-copy.png")
+            verify(!findChild(peer, "exportCloseWindow").visible)
+            const center = findChild(owner, "notificationCenter")
+            verify(!center.toastVisible || center.toastOperationKey !== "save")
+            owner.close()
+            verify(owner.visible)
+            owner.dismissCloseExportFeedback()
+        }
+
+        function test_multipleExportsWaitForBoth() {
+            const main = makeMain()
+            const motion = createTemporaryObject(exportServiceComponent, main)
+            const animation = createTemporaryObject(exportServiceComponent, main)
+            main.motionPhotoExportService = motion
+            main.animationExportService = animation
+            main.show()
+            motion.busy = true
+            animation.busy = true
+            main.close()
+            verify(main.closeMotionPending && main.closeAnimationPending)
+            motion.complete("file:///a", "file:///a.mp4", "")
+            main.dismissCloseExportFeedback()
+            verify(main.exportCloseFeedbackActive)
+            animation.complete("file:///b", "file:///b.gif", "Write failed")
+            compare(main.closeExportResults.length, 2)
+            main.dismissCloseExportFeedback()
+            verify(!main.exportCloseFeedbackActive)
         }
 
         function test_sourceResetDiscardsPendingNumericEntry_data() {
@@ -323,6 +722,64 @@ Item {
             compare(peer.editorExposure, 0)
             peer.redoEditorChange()
             compare(peer.editorExposure, 0.7)
+        }
+
+        function test_cancelledWorkSaysNothingChanged_data() {
+            return [{ tag: "image", kind: "image" }, { tag: "frame", kind: "frame" },
+                    { tag: "motion", kind: "motion" }, { tag: "animation", kind: "animation" }]
+        }
+
+        // The toast's Cancel reaches the service this window started, and the result
+        // says that nothing was changed. A cancelled save keeps the edits.
+        function test_cancelledWorkSaysNothingChanged(data) {
+            const saving = data.kind === "image" || data.kind === "frame"
+            const main = saving ? makeSaveWindows()[0] : makeMain()
+            const service = saving ? main.imageSaveService
+                                   : createTemporaryObject(exportServiceComponent, main)
+            if (data.kind === "motion")
+                main.motionPhotoExportService = service
+            else if (data.kind === "animation")
+                main.animationExportService = service
+            if (!saving) {
+                main.residentImageUrl = "file:///original.gif"
+                main.currentImageUrl = "file:///original.gif"
+            }
+            main.fullScreenMode = true
+            main.show()
+            if (data.kind === "image") {
+                main.saveEditedImage("file:///saved-copy.png")
+            } else if (data.kind === "frame") {
+                main.motionPhotoFrameSaveCoordinator = createTemporaryObject(frameCoordinatorStub, main,
+                                                                             { service: service })
+                main.saveCurrentMotionFrame("file:///saved-copy.png")
+            } else {
+                service.busy = true
+            }
+            const key = saving ? "save" : data.kind + "-export"
+            const center = findChild(main, "notificationCenter")
+            verify(center.isLoading(key))
+            const chip = findChild(center, "notificationCancel")
+            tryCompare(chip, "visible", true)
+            mouseClick(chip)
+            compare(service.cancelRequests, 1)
+            compare(center.toastTitle, "Cancelling…")
+            verify(!chip.visible)
+            if (saving)
+                service.cancelled()
+            else
+                service.cancelled("file:///original.gif")
+            verify(!center.isLoading(key))
+            const entries = center.notifications.filter(function(entry) { return entry.operationKey === key })
+            compare(entries.length, 1)
+            compare(entries[0].category, "info")
+            compare(entries[0].title, saving ? "Save cancelled" : "Export cancelled")
+            compare(entries[0].detail, "No file was changed.")
+            if (saving) {
+                compare(main.pendingSaveKind, "")
+                compare(main.ownedSaveKind, "")
+                compare(main.editorExposure, 0.1)
+                compare(main.editorSaveStatus, "")
+            }
         }
 
         function test_multiwindowSavePreservesPeerEdits_data() {
@@ -1292,6 +1749,32 @@ Item {
             compare(edited(), "preview")
             settle(main)
             compare(edited(), "preview full")
+        }
+
+        // A drag changes the edit faster than a refresh waits, and faster than
+        // some previews decode. It must still show previews before it rests.
+        function test_mainEditDragShowsPreviews() {
+            const main = openDirect("drag.avif")
+            settle(main)
+            const unedited = requestsFor("drag.avif")[0].source.split("&licasa_stage")[0]
+            const edited = function() {
+                return requestsFor("drag.avif").filter(function(request) {
+                    return request.source.split("&licasa_stage")[0] !== unedited
+                })
+            }
+            for (let step = 1; step <= 20; ++step) {
+                main.editorExposure = step / 40
+                main.scheduleEditedPreviewRefresh()
+                wait(8)
+            }
+            // Asked for during the drag, and not replaced while it decodes.
+            compare(edited().map(stage).join(" "), "preview")
+            compare(edited()[0].cancelled, false)
+            verify(Number(FileUrls.queryValue(edited()[0].source, "b")) < .5)
+            release(edited()[0])
+            // The newest value follows.
+            tryVerify(function() { return edited().length > 1 }, 5000)
+            compare(Number(FileUrls.queryValue(edited()[1].source, "b")), .5)
         }
 
         function test_mainUnchangedEditRefreshDoesNotPromoteInABurst() {

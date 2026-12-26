@@ -1,5 +1,6 @@
 #include "imaging/image_decode_contract.h"
 #include "imaging/parallel_rgb_to_argb.h"
+#include "raw_errors.h"
 #include "raw_stream.h"
 
 #include <QBuffer>
@@ -19,6 +20,7 @@
 #include <memory>
 
 namespace Contract = Licasa::ImageDecodeContract;
+namespace Errors = Licasa::RawErrors;
 namespace {
 constexpr quint64 metadataReadLimit = 8 * 1024 * 1024;
 constexpr quint64 scalableJpegInputLimit = 32 * 1024 * 1024;
@@ -36,15 +38,15 @@ QImage orient(QImage image, int flip)
     case 2:
         return image.mirrored(false, true);
     case 3:
-        return image.transformed(QTransform().rotate(180));
+        return Contract::turnedKeepingColors(image, QTransform().rotate(180));
     case 4:
-        return image.transformed(QTransform().rotate(90)).mirrored(true, false);
+        return Contract::turnedKeepingColors(image, QTransform().rotate(90)).mirrored(true, false);
     case 5:
-        return image.transformed(QTransform().rotate(270));
+        return Contract::turnedKeepingColors(image, QTransform().rotate(270));
     case 6:
-        return image.transformed(QTransform().rotate(90));
+        return Contract::turnedKeepingColors(image, QTransform().rotate(90));
     case 7:
-        return image.transformed(QTransform().rotate(90)).mirrored(false, true);
+        return Contract::turnedKeepingColors(image, QTransform().rotate(90)).mirrored(false, true);
     default:
         return image;
     }
@@ -143,11 +145,9 @@ class RawHandler final : public QImageIOHandler {
                 image = preview();
             }
         } catch (const std::bad_alloc&) {
-            fail(QCoreApplication::translate("RawHandler",
-                                             "There is not enough memory to read this RAW image."));
+            fail(Errors::outOfMemory);
         } catch (...) {
-            fail(QCoreApplication::translate("RawHandler",
-                                             "The RAW image is damaged or reading was cancelled."));
+            fail(Errors::damaged);
         }
         native_.reset();
         if (image.isNull() || Contract::cancelled(device())) {
@@ -161,9 +161,7 @@ class RawHandler final : public QImageIOHandler {
             convertTimer.start();
             QImage converted = Licasa::parallelRgbToArgb(image);
             if (converted.isNull()) {
-                return fail(QCoreApplication::translate(
-                    "RawHandler",
-                    "There is not enough memory to prepare the interactive RAW raster."));
+                return fail(Errors::noInteractiveMemory);
             }
             image = std::move(converted);
             if (traceRawDevelopment()) {
@@ -199,30 +197,28 @@ class RawHandler final : public QImageIOHandler {
     }
 
   private:
-    bool fail(const QString& error)
+    // The message and its argument are recorded apart as well, for a decoder worker to report.
+    bool fail(const char* message, const QString& argument = {})
     {
         if (device()) {
-            device()->setProperty(Contract::errorProperty, error);
+            QString error = QCoreApplication::translate("RawHandler", message);
+            device()->setProperty(Contract::errorProperty,
+                                  argument.isNull() ? error : error.arg(argument));
+            device()->setProperty(Contract::errorSourceProperty, QByteArray(message));
+            device()->setProperty(Contract::errorArgumentProperty, argument);
         }
         return false;
     }
-    bool limitFailure()
-    {
-        return fail(QCoreApplication::translate("RawHandler",
-                                                "The RAW image exceeds the selected image limit."));
-    }
+    bool limitFailure() { return fail(Errors::overLimit); }
     bool nativeFailure(int code)
     {
         if (Contract::cancelled(device())) {
-            return fail(QCoreApplication::translate("RawHandler", "RAW reading was cancelled."));
+            return fail(Errors::cancelled);
         }
         if (native_ && native_->stream.limitReached()) {
-            return fail(QCoreApplication::translate(
-                "RawHandler", "The RAW image exceeds the bounded metadata or input allowance."));
+            return fail(Errors::overAllowance);
         }
-        return fail(
-            QCoreApplication::translate("RawHandler", "The RAW image could not be read: %1.")
-                .arg(QString::fromLatin1(libraw_strerror(code))));
+        return fail(Errors::unreadable, QString::fromLatin1(libraw_strerror(code)));
     }
     bool openNative(bool preferMappedInput = false)
     {
@@ -329,8 +325,7 @@ class RawHandler final : public QImageIOHandler {
             sensorSize_ = QSize(s.raw_width, s.raw_height);
             if (w <= 0 || h <= 0 || !sensorSize_.isValid() || !raw.imgdata.idata.raw_count) {
                 native_.reset();
-                return fail(QCoreApplication::translate(
-                    "RawHandler", "The RAW decoder cannot report valid image dimensions."));
+                return fail(Errors::noDimensions);
             }
             size_ = QSize(w, h); // LibRaw reports and produces oriented pixels.
             device()->setProperty(Contract::previewFirstProperty, true);
@@ -402,8 +397,7 @@ class RawHandler final : public QImageIOHandler {
             return true;
         } catch (...) {
             native_.reset();
-            return fail(QCoreApplication::translate(
-                "RawHandler", "The RAW metadata is damaged or reading was cancelled."));
+            return fail(Errors::damagedMetadata);
         }
     }
     bool admissible(const libraw_thumbnail_item_t& thumb) const
@@ -553,7 +547,7 @@ class RawHandler final : public QImageIOHandler {
                 (declared.width() > target.width() || declared.height() > target.height())) {
                 reader.setScaledSize(declared.scaled(target, Qt::KeepAspectRatio));
             }
-            image = reader.read();
+            image = Contract::readRaster(reader);
             if (!Contract::allows(image.size(), maximumPixels_)) {
                 return {};
             }
@@ -651,8 +645,7 @@ class RawHandler final : public QImageIOHandler {
             }
         }
 
-        fail(QStringLiteral(
-            "No usable embedded preview is available; full RAW development is required."));
+        fail(Errors::noPreview);
         return {};
     }
     QImage develop()
@@ -677,8 +670,11 @@ class RawHandler final : public QImageIOHandler {
         // declines or fails, and export continues to use native unpacking.
         constexpr unsigned rawspeedCapabilities = LIBRAW_CAPS_RAWSPEED3 | LIBRAW_CAPS_RAWSPEED_BITS;
         const auto* localFile = qobject_cast<QFile*>(device());
-        const QString suffix =
-            localFile ? QFileInfo(localFile->fileName()).suffix().toLower() : QString();
+        // A decoder worker reads a descriptor without a name and passes the suffix along.
+        QString suffix = device()->property(Contract::sourceSuffixProperty).toString();
+        if (suffix.isEmpty() && localFile) {
+            suffix = QFileInfo(localFile->fileName()).suffix().toLower();
+        }
         const char* decoder = native_->raw.unpack_function_name();
         const bool qualifiedDecoder = (suffix == QStringLiteral("dng") && decoder &&
                                        std::strcmp(decoder, "lossless_dng_load_raw()") == 0) ||

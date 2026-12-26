@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import lifecycle_update as lifecycle
 from deploy_local import desktop_exec_argument
-from process_fixture import FixtureError, start_fixture, stop_fixture, wait_for_message
+from process_fixture import (FixtureError, install_idle_executable, start_fixture, stop_fixture,
+                             wait_for_message)
 
 
 RECEIPT_SERVER = """
@@ -155,8 +156,8 @@ class LifecycleUpdateTests(unittest.TestCase):
                 pass
 
     def test_legacy_running_process_is_never_sent_quit_or_replaced(self):
-        shutil.copy2("/bin/sleep", self.binary)
-        process = start_fixture(self, [str(self.binary), "60"])
+        process = start_fixture(self, install_idle_executable(self.binary))
+        wait_for_message(process)
         old_hash = lifecycle.generation(self.binary)
         with lifecycle.InstallationGate(self.root) as gate:
             with mock.patch.object(lifecycle, "control", return_value={"result": "absent"}):
@@ -169,8 +170,8 @@ class LifecycleUpdateTests(unittest.TestCase):
         process.wait(timeout=5)
 
     def test_deleted_executable_is_still_discovered(self):
-        shutil.copy2("/bin/sleep", self.binary)
-        process = start_fixture(self, [str(self.binary), "60"])
+        process = start_fixture(self, install_idle_executable(self.binary))
+        wait_for_message(process)
         self.binary.unlink()
         self.assertIn(process.pid, lifecycle.owned_processes(self.binary))
         process.terminate()
@@ -256,8 +257,8 @@ time.sleep(60)
         root = self.work / "licasa-appimage"
         binary = root / "usr/bin/licasa"
         binary.parent.mkdir(parents=True)
-        shutil.copy2("/bin/sleep", binary)
-        process = start_fixture(self, [str(binary), "60"], env=dict(os.environ, APPDIR=str(root)))
+        process = start_fixture(self, install_idle_executable(binary), env=dict(os.environ, APPDIR=str(root)))
+        wait_for_message(process)
         backup = self.work / ".licasa-appimage.historical/previous-app"
         backup.parent.mkdir()
         os.replace(root, backup)
@@ -372,6 +373,20 @@ time.sleep(60)
             self.assertEqual(desktop.read_text(), "old desktop")
             self.assertEqual(gate.read()["state"], "verified")
         self.assertFalse(recovery.exists())
+
+    def test_interruption_before_replacement_needs_no_work_directory(self):
+        # Nothing has been replaced yet, and an interrupted installer may
+        # already have removed the directory its journal names.
+        for prefix, recover in ((".licasa-appimage.", lifecycle.recover_appimage),
+                                (".licasa-local.", lifecycle.recover_overlay)):
+            for state in ("preflight", "prepared", "stopped"):
+                for recovery in (str(self.work / (prefix + "removed")), ""):
+                    with self.subTest(prefix=prefix, state=state, recovery=recovery), \
+                            lifecycle.InstallationGate(self.root) as gate:
+                        gate.write(state, recoveryRoot=recovery)
+                        recover(gate)
+                        self.assertEqual(gate.read()["state"], "verified")
+                        self.assertEqual(self.binary.read_bytes(), b"old viewer")
 
     def test_completed_transaction_cleanup_after_crash_does_not_accumulate_backups(self):
         for prefix, recover in ((".licasa-appimage.", lifecycle.recover_appimage),

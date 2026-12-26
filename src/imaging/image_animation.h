@@ -57,6 +57,7 @@ class ImageAnimation final : public QObject {
     void setActive(bool active);
     void setPlaying(bool playing);
     void setSpeed(qreal speed);
+    // Shows that frame. The current picture stays until it has been decoded.
     Q_INVOKABLE void seekFrame(int number);
   signals:
     void sourceChanged();
@@ -85,6 +86,9 @@ class ImageAnimation final : public QObject {
     QString error_;
     quint64 revision_ = 0;
     int currentFrame_ = -1;
+    // Frame asked for by seekFrame() and not shown yet, otherwise -1.
+    int targetFrame_ = -1;
+    bool restartLoops_ = false;
     int frameCount_ = 0;
     int repeatsLeft_ = 0;
     int delayMs_ = 100;

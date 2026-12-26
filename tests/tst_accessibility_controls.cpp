@@ -1,4 +1,5 @@
 #include "platform/native_window_ops.h"
+#include "platform/wayland_resize_guard.h"
 
 #include <QAccessible>
 #include <QGuiApplication>
@@ -6,9 +7,20 @@
 #include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QSemaphore>
 #include <QSignalSpy>
+#include <QThread>
 #include <QtTest>
+#include <atomic>
 #include <memory>
+#include <optional>
+
+// Stands in for Qt's private window class, which the resize guard knows by name.
+namespace QtWaylandClient {
+class QWaylandWindow : public QObject {
+    Q_OBJECT
+};
+} // namespace QtWaylandClient
 
 class AccessibilityControlsTest final : public QObject {
     Q_OBJECT
@@ -111,6 +123,44 @@ class AccessibilityControlsTest final : public QObject {
         QFETCH(QString, desktop);
         QFETCH(int, platform);
         QCOMPARE(int(NativeWindowOps::fullscreenPlatform(qpa, desktop)), platform);
+    }
+
+    void waylandResizeWaitsForTheFrameBeingDrawn_data()
+    {
+        QTest::addColumn<bool>("finishes");
+        QTest::newRow("frame finishes") << true;
+        QTest::newRow("frame is stuck") << false;
+    }
+    void waylandResizeWaitsForTheFrameBeingDrawn()
+    {
+        QFETCH(bool, finishes);
+        QQuickWindow window;
+        WaylandResizeGuard guard;
+        qApp->installEventFilter(&guard);
+        QExposeEvent exposed{QRegion()};
+        QCoreApplication::sendEvent(&window, &exposed);
+
+        QSemaphore drawing;
+        std::atomic<bool> finished = false;
+        std::unique_ptr<QThread> renderer(QThread::create([&] {
+            emit window.beforeFrameBegin();
+            drawing.release();
+            if (finishes) {
+                QThread::msleep(20);
+                finished = true;
+                emit window.afterFrameEnd();
+            }
+        }));
+        renderer->start();
+        drawing.acquire();
+        QtWaylandClient::QWaylandWindow surface;
+        std::optional<bool> ranAfterFrame;
+        QMetaObject::invokeMethod(
+            &surface, [&] { ranAfterFrame = finished.load(); }, Qt::QueuedConnection);
+        QCoreApplication::processEvents();
+        QVERIFY(renderer->wait());
+        // A stuck frame must delay the resize only briefly, never block it.
+        QCOMPARE(ranAfterFrame, std::optional<bool>(finishes));
     }
 
     void disabledSettingsSliderRejectsAccessibleEdits()

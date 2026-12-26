@@ -242,9 +242,10 @@ class ImageEditPipelineTest final : public QObject {
                             rotation.rotate(turns * 90.0);
                             QImage expected =
                                 source.transformed(rotation).mirrored(horizontal, vertical);
-                            if (!expected.colorSpace().isValid()) {
-                                expected.setColorSpace(QColorSpace::SRgb);
-                            }
+                            // Turning keeps the colours; Qt 6.4's transformed() drops them.
+                            expected.setColorSpace(source.colorSpace().isValid()
+                                                       ? source.colorSpace()
+                                                       : QColorSpace(QColorSpace::SRgb));
                             Licasa::ImageEditParameters edit;
                             edit.quarterTurns = turns;
                             edit.flipHorizontal = horizontal;

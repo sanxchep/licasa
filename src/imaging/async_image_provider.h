@@ -2,6 +2,7 @@
 
 #include <QMutex>
 #include <QQuickAsyncImageProvider>
+#include <QSet>
 #include <QThreadPool>
 #include <QUrl>
 #include <atomic>
@@ -26,7 +27,10 @@ class AsyncImageProvider final : public QQuickAsyncImageProvider {
                                               const QSize& requestedSize) override;
     // Timed image frames use the same single decode worker as still images.
     void enqueueWork(std::function<void()> work);
-    void releasePictureResources(bool retainNearbyPreviews = false, const QUrl& nextImage = QUrl());
+    // Cancels readers that nothing waits for any more. Those for keptPaths, the files other
+    // windows show or are loading, keep running: a cancelled request is not made again.
+    void releasePictureResources(bool retainNearbyPreviews = false, const QUrl& nextImage = QUrl(),
+                                 const QSet<QString>& keptPaths = {});
     void prepareNearbyPreviews(const QList<QUrl>& urls, const QSize& requestedSize,
                                int maximumImageMemoryMiB);
     qsizetype nearbyPreviewCount() const;
@@ -54,7 +58,11 @@ class AsyncImageProvider final : public QQuickAsyncImageProvider {
     std::shared_ptr<NearbyPreviewCache> nearbyPreviewCache_;
     std::unique_ptr<ParallelDecodePairRegistry> pendingPairs_;
     QMutex requestsMutex_;
-    std::vector<std::weak_ptr<std::atomic_bool>> activeRequests_;
+    struct ActiveRequest {
+        QString path;
+        std::weak_ptr<std::atomic_bool> cancelled;
+    };
+    std::vector<ActiveRequest> activeRequests_;
     bool nextNavigationPreview_ = false;
     QString nextNavigationPath_;
     std::shared_ptr<EarlyDecode> earlyDecode_;

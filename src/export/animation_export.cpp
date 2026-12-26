@@ -13,13 +13,17 @@
 #include <QThreadPool>
 
 #include <algorithm>
+#include <mutex>
 
 namespace Licasa {
 namespace {
 
 AnimationExportResult failure(const QString& message) { return AnimationExportResult{{}, message}; }
 
-bool validateAnimatedSource(ImageResourcePolicy& resourcePolicy, QFile& source, QString* error)
+bool isSet(const std::atomic_bool* flag) { return flag && flag->load(std::memory_order_relaxed); }
+
+bool validateAnimatedSource(ImageResourcePolicy& resourcePolicy, QFile& source,
+                            const std::atomic_bool* cancelled, QString* error)
 {
     if (!source.seek(0)) {
         if (error) {
@@ -29,7 +33,20 @@ bool validateAnimatedSource(ImageResourcePolicy& resourcePolicy, QFile& source, 
         return false;
     }
 
-    QMutexLocker gate(&resourcePolicy.processingMutex());
+    // Another decode may hold the gate for a while; a cancelled export must not wait.
+    QMutex& mutex = resourcePolicy.processingMutex();
+    std::unique_lock<QMutex> gate;
+    while (!gate) {
+        if (isSet(cancelled)) {
+            if (error) {
+                *error = QCoreApplication::translate("AtomicFileCopy", "The export was cancelled.");
+            }
+            return false;
+        }
+        if (mutex.tryLock(50)) {
+            gate = std::unique_lock<QMutex>(mutex, std::adopt_lock);
+        }
+    }
     const int megapixels = resourcePolicy.prepareForProcessing();
     const quint64 pixelBudget = quint64(std::max(1, megapixels)) * 1000000ULL;
 
@@ -59,7 +76,7 @@ bool validateAnimatedSource(ImageResourcePolicy& resourcePolicy, QFile& source, 
 } // namespace
 
 AnimationExportResult copyAnimationFile(ImageResourcePolicy& resourcePolicy, const QUrl& sourceUrl,
-                                        const QUrl& destinationUrl)
+                                        const QUrl& destinationUrl, const CopyControl& control)
 {
     if (!sourceUrl.isValid() || !sourceUrl.isLocalFile()) {
         return failure(QCoreApplication::translate("AnimationExport",
@@ -96,7 +113,7 @@ AnimationExportResult copyAnimationFile(ImageResourcePolicy& resourcePolicy, con
     }
 
     QString validationError;
-    if (!validateAnimatedSource(resourcePolicy, source, &validationError)) {
+    if (!validateAnimatedSource(resourcePolicy, source, control.cancelled, &validationError)) {
         return failure(validationError);
     }
 
@@ -105,8 +122,9 @@ AnimationExportResult copyAnimationFile(ImageResourcePolicy& resourcePolicy, con
         return failure(QCoreApplication::translate(
             "AnimationExport", "The animation source changed during export validation."));
     }
-    const QString copyError = copyFileRangeAtomically(
-        source, *identityBefore, CheckedByteRange{0, identityBefore->size}, destinationPath);
+    const QString copyError =
+        copyFileRangeAtomically(source, *identityBefore, CheckedByteRange{0, identityBefore->size},
+                                destinationPath, control);
     if (!copyError.isEmpty()) {
         return failure(copyError);
     }
@@ -157,12 +175,24 @@ bool AnimationExportService::exportCopy(const QUrl& sourceUrl, const QUrl& desti
         return false;
     }
 
+    setProgress(0);
+    cancel_ = std::make_shared<std::atomic_bool>(false);
+    const auto cancel = cancel_;
     busy_ = true;
     emit busyChanged();
 
-    workerPool().start([this, sourceUrl, destinationUrl]() {
+    workerPool().start([this, sourceUrl, destinationUrl, cancel]() {
+        const CopyControl control{
+            cancel.get(), [this, last = 0](quint64 copied, quint64 total) mutable {
+                const int percent = total > 0 ? int(copied * 100 / total) : 100;
+                if (percent != last) {
+                    last = percent;
+                    QMetaObject::invokeMethod(
+                        this, [this, percent]() { setProgress(percent); }, Qt::QueuedConnection);
+                }
+            }};
         const AnimationExportResult result =
-            copyAnimationFile(resourcePolicy_, sourceUrl, destinationUrl);
+            copyAnimationFile(resourcePolicy_, sourceUrl, destinationUrl, control);
         QMetaObject::invokeMethod(
             this, [this, sourceUrl, result]() { finishExport(sourceUrl, result); },
             Qt::QueuedConnection);
@@ -170,11 +200,34 @@ bool AnimationExportService::exportCopy(const QUrl& sourceUrl, const QUrl& desti
     return true;
 }
 
+bool AnimationExportService::cancel()
+{
+    if (!busy_ || !cancel_) {
+        return false;
+    }
+    cancel_->store(true);
+    return true;
+}
+
+void AnimationExportService::setProgress(int percent)
+{
+    if (progress_ != percent) {
+        progress_ = percent;
+        emit progressChanged();
+    }
+}
+
 void AnimationExportService::finishExport(const QUrl& sourceUrl,
                                           const AnimationExportResult& result)
 {
+    const bool cancelled = cancel_ && cancel_->load() && !result.errorMessage.isEmpty();
+    cancel_.reset();
     busy_ = false;
     emit busyChanged();
+    if (cancelled) {
+        emit exportCancelled(sourceUrl);
+        return;
+    }
     if (!result.errorMessage.isEmpty()) {
         emit exportFailed(sourceUrl, result.errorMessage);
         return;

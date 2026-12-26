@@ -19,6 +19,7 @@ class FormatNavigationTest final : public QObject {
     void pendingIndexFollowsTheFolder();
     void pendingIndexOfAMixedFolder();
     void pendingIndexOfAVanishedPhoto();
+    void listsUppercaseAndAlternativeNames();
 };
 
 void FormatNavigationTest::browsesReadableImagesInFilenameOrder()
@@ -223,6 +224,30 @@ void FormatNavigationTest::pendingIndexOfAVanishedPhoto()
     QTest::qWait(50);
     QVERIFY(!formats.directoryIndexPending(url("a.png")));
     QCOMPARE(formats.adjacentImage(url("a.png"), 1), QUrl());
+}
+
+// Qt's own dialog compares patterns case by case, and cameras write IMG_0001.JPG.
+void FormatNavigationTest::listsUppercaseAndAlternativeNames()
+{
+    const Licasa::FormatSupport formats;
+    const QString filter = formats.nameFilters().value(0);
+    const qsizetype open = filter.lastIndexOf(QLatin1Char('('));
+    QVERIFY(open >= 0 && filter.endsWith(QLatin1Char(')')));
+    const QStringList patterns = filter.mid(open + 1).chopped(1).split(QLatin1Char(' '));
+    for (const char* pattern : {"*.png", "*.PNG", "*.jpg", "*.JPG", "*.jfif", "*.JFIF"}) {
+        QVERIFY2(patterns.contains(QLatin1String(pattern)), pattern);
+    }
+
+    QTemporaryDir directory;
+    const QDir folder(directory.path());
+    for (const char* name : {"a.png", "b.jfif", "c.JPE", "d.png"}) {
+        QVERIFY(QFile(folder.filePath(QString::fromLatin1(name))).open(QIODevice::WriteOnly));
+    }
+    const auto url = [&](const char* name) {
+        return QUrl::fromLocalFile(folder.filePath(QString::fromLatin1(name)));
+    };
+    QCOMPARE(formats.adjacentImage(url("a.png"), 1), url("b.jfif"));
+    QCOMPARE(formats.adjacentImage(url("b.jfif"), 1), url("c.JPE"));
 }
 
 QTEST_GUILESS_MAIN(FormatNavigationTest)

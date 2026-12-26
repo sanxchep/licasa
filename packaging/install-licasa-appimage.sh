@@ -190,14 +190,39 @@ licasa_diagnose() (
   return "$findings"
 )
 
+# The log is kept only where nobody else can swap it. Like protected_ancestry() in
+# tools/lifecycle_update.py: no symlinks on the way, every parent belongs to root or
+# this user, and others can write a parent only if it is sticky or lies inside this
+# user's own private directory. The log directory itself is writable by its owner only.
+licasa_trusted_directory() {
+  local part parts parent=/ path= owner mode system shielded=0
+  system=$(stat -c %u -- /) || return 1
+  IFS=/ read -r -a parts <<< "${1#/}"
+  for part in "${parts[@]}"; do
+    [[ -n $part && $part != . ]] || continue
+    path+=/$part
+    [[ $part != .. && -d $path && ! -L $path ]] || return 1
+    read -r owner mode < <(stat -c '%u %a' -- "$parent") || return 1
+    [[ $owner == 0 || $owner == "$EUID" || $owner == "$system" ]] || return 1
+    if (( (8#$mode & 8#022) && !shielded )); then
+      (( 8#$mode & 8#1000 )) || return 1
+      [[ $(stat -c %u -- "$path") =~ ^(0|$EUID|$system)$ ]] || return 1
+    fi
+    if (( owner == EUID && !(8#$mode & 8#011) )); then shielded=1; fi
+    parent=$path
+  done
+  read -r owner mode < <(stat -c '%u %a' -- "$parent") || return 1
+  (( owner == EUID && !(8#$mode & 8#022) ))
+}
+
 licasa_setup_logging() {
   local state=${XDG_STATE_HOME:-${HOME:-}/.local/state} log bytes
   [[ $state == /* && $state != *$'\n'* && $state != *$'\r'* ]] || return 1
-  for log in mkdir chmod tee; do command -v "$log" >/dev/null 2>&1 || return 1; done
+  for log in mkdir chmod stat tee; do command -v "$log" >/dev/null 2>&1 || return 1; done
   state="$state/licasa"
   [[ ! -L $state ]] || return 1
   (umask 077; mkdir -p -- "$state") || return 1
-  [[ -O $state ]] || return 1
+  licasa_trusted_directory "$state" || return 1
   log="$state/installation.log"
   [[ ! -L $log && ( ! -e $log || ( -f $log && -O $log ) ) ]] || return 1
   if [[ -f $log ]] && command -v wc >/dev/null 2>&1; then
@@ -335,12 +360,13 @@ quote_exec() {
   printf '"%s"' "$value"
 }
 write_desktop() {
-  local mime prefix='bash ' label=Licasa
+  local mime prefix='bash ' label=Licasa files=%F
   # Icon is a desktop string, not an Exec argument. Escape literal backslashes.
   local icon_value="${icon//\\/\\\\}"
   icon_value="${icon_value//$'\t'/\\t}"
   if [[ ${2:-} == legacy ]]; then
     prefix=''
+    files=%f # 0.7.1 wrote a single-file entry, and removal compares against it.
     label='Licasa (AppImage)'
     icon_value=licasa-appimage
   fi
@@ -355,7 +381,7 @@ Version=1.0
 Type=Application
 Name=$label
 Comment=Image viewer
-Exec=$prefix$(quote_exec "$target/AppRun" "${2:-}") %f
+Exec=$prefix$(quote_exec "$target/AppRun" "${2:-}") $files
 Terminal=false
 Categories=Graphics;Viewer;
 MimeType=$mime
@@ -746,6 +772,8 @@ integration_changed[1]=1
 mv -fT -- "$icon_new" "$icon"
 integration_changed[0]=1
 mv -fT -- "$desktop_new" "$desktop"
+# The old runtime is deleted once the new one verifies; have the new one on disk first.
+sync -f -- "$target"
 lifecycle mark --state committed
 lifecycle verify "${identity_check[@]}"
 lifecycle_committed=1

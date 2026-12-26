@@ -12,7 +12,8 @@ var bindings = {
     cropLeft: "Alt+Left", cropRight: "Alt+Right", cropUp: "Alt+Up", cropDown: "Alt+Down",
     cropResizeLeft: "Alt+Shift+Left", cropResizeRight: "Alt+Shift+Right",
     cropResizeUp: "Alt+Shift+Up", cropResizeDown: "Alt+Shift+Down",
-    pageUp: "PgUp", pageDown: "PgDown"
+    pageUp: "PgUp", pageDown: "PgDown",
+    playPause: "Space", previousFrame: ",", nextFrame: "."
 }
 
 function sequence(id) {
@@ -33,7 +34,9 @@ function spokenKey(sequence) {
         Left: qsTranslate("KeyboardShortcuts", "Left arrow"),
         Right: qsTranslate("KeyboardShortcuts", "Right arrow"),
         Up: qsTranslate("KeyboardShortcuts", "Up arrow"),
-        Down: qsTranslate("KeyboardShortcuts", "Down arrow")
+        Down: qsTranslate("KeyboardShortcuts", "Down arrow"),
+        ",": qsTranslate("KeyboardShortcuts", "Comma"),
+        ".": qsTranslate("KeyboardShortcuts", "Full stop")
     }
     var parts = sequence.split("+")
     var name = names[parts[parts.length - 1]]
@@ -76,6 +79,8 @@ function groups() {
             { action: qsTranslate("KeyboardShortcuts", "Resize crop frame"), keys: [sequence("cropResizeLeft"), sequence("cropResizeRight"), sequence("cropResizeUp"), sequence("cropResizeDown")], note: "" }
         ] },
         { title: qsTranslate("KeyboardShortcuts", "Playback and controls"), rows: [
+            { action: qsTranslate("KeyboardShortcuts", "Play or pause"), keys: [sequence("playPause")], note: qsTranslate("KeyboardShortcuts", "Animations: fullscreen only.") },
+            { action: qsTranslate("KeyboardShortcuts", "Previous / next frame"), keys: [sequence("previousFrame"), sequence("nextFrame")], note: qsTranslate("KeyboardShortcuts", "Fullscreen only.") },
             { action: qsTranslate("KeyboardShortcuts", "Activate a focused button"), keys: ["Space", "Return"], note: "" },
             { action: qsTranslate("KeyboardShortcuts", "Adjust a focused timeline"), keys: ["Left", "Right", "Home", "End"], note: "" },
             { action: qsTranslate("KeyboardShortcuts", "Adjust a focused slider"), keys: ["Left", "Right", "Up", "Down", "Home"], note: qsTranslate("KeyboardShortcuts", "Home resets an adjustment slider.") }

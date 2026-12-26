@@ -48,14 +48,18 @@ def main(argv=None) -> int:
     parser.add_argument("--timeout", type=positive_int, default=300, help="Seconds per module")
     args = parser.parse_args(argv)
     directory = args.tests.resolve()
+    patterns = args.pattern or ["test_*.py"]
     modules = []
     for parent, packages, files in os.walk(directory):
         packages[:] = sorted(name for name in packages if (Path(parent) / name / "__init__.py").is_file())
         modules.extend(Path(parent) / name for name in sorted(files)
                        if name.endswith(".py") and any(fnmatch.fnmatch(name, pattern)
-                                                     for pattern in args.pattern or ["test_*.py"]))
-    if not modules:
-        parser.error(f"No test modules selected in {directory}")
+                                                     for pattern in patterns))
+    # A renamed module must not drop out of a selection that other patterns still satisfy.
+    unmatched = [pattern for pattern in patterns
+                 if not any(fnmatch.fnmatch(path.name, pattern) for path in modules)]
+    if unmatched:
+        parser.error(f"No test modules match {', '.join(unmatched)} in {directory}")
     workers = min(args.jobs, len(modules))
     children = set()
     lock = threading.Lock()

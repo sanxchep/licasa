@@ -4,11 +4,11 @@
 import copy
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -56,7 +56,8 @@ class QualificationEvidenceTests(unittest.TestCase):
                             for protocol in ("x11", "wayland") for mode in ("default", "software")]
             negative = next(case for case in interactions if case["protocol"] == "x11" and case["mode"] == "software")
             negative["missing_module_recovery"] = self.recovery_report()
-            report = {"status": "passed", "dialog_interactions": interactions, "motion_photo": self.motion_report()}
+            report = {"status": "passed", "package_sha256": self.attestation["packages"]["ubuntu-deb"]["sha256"],
+                      "dialog_interactions": interactions, "motion_photo": self.motion_report()}
             if target["status"] == "unsupported":
                 report = {"ubuntu_version": "22.04", "native_deb": "unsupported_dependency_rejection_confirmed",
                     "appimage": "unsupported_glibc_rejection_confirmed",
@@ -230,6 +231,38 @@ class QualificationEvidenceTests(unittest.TestCase):
     def test_accepts_complete_exact_candidate_evidence(self):
         self.validate()
 
+    def test_primary_report_identity_is_rechecked_after_inventory_is_rehashed(self):
+        report = self.reports / "supported/raw/report.json"
+        original = json.loads(report.read_text())
+        item = next(item for item in self.attestation["outcomes"][0]["evidence"] if item["path"].endswith("report.json"))
+        for field, value in (("package_sha256", None), ("package_sha256", "c" * 64),
+                             ("source_commit", "b" * 40)):
+            changed = copy.deepcopy(original)
+            if value is None:
+                changed.pop(field)
+            else:
+                changed[field] = value
+            report.write_text(json.dumps(changed))
+            item["sha256"] = evidence.digest(report)
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "Qualifier report"):
+                self.validate()
+
+    def test_report_identity_matches_real_producer_contracts(self):
+        package, source = "c" * 64, "a" * 40
+        targets = [({"artifact": artifact}, field) for artifact, field in (
+            ("ubuntu-deb", "package_sha256"), ("debian-deb", "package_sha256"),
+            ("appimage", "appimage_sha256"), ("rpm", "rpm_sha256"), ("arch", "package_sha256"))]
+        targets += [({"artifact": "appimage", "contract": "accessibility"}, "artifact_sha256"),
+                    ({"artifact": "debian-deb", "contract": "native-dialogs"}, "artifact_sha256"),
+                    ({"artifact": "snap", "desktop": "gnome"}, "package_source_commit")]
+        for target, field in targets:
+            expected = source if target.get("desktop") else package
+            with self.subTest(target=target):
+                evidence.validate_report_identity({field: expected}, target, package, source)
+                for payload in ({}, {field: "d" * len(expected)}, {field: None}):
+                    with self.assertRaisesRegex(ValueError, field):
+                        evidence.validate_report_identity(payload, target, package, source)
+
     def test_rejects_stale_source_build_or_version(self):
         for key, value in (("source_sha", "b" * 40), ("build_run_id", "456"), ("version", "1.2.2")):
             with self.subTest(key=key):
@@ -347,9 +380,52 @@ class QualificationEvidenceTests(unittest.TestCase):
 
     def test_dirty_candidate_checkout_cannot_claim_exact_source_identity(self):
         with patch.object(evidence.subprocess, "check_output", return_value="a" * 40 + "\n"), \
-                patch.object(evidence.subprocess, "run", return_value=SimpleNamespace(returncode=1)):
+                patch.object(evidence.subprocess, "run") as run:
+            run.return_value.returncode = 1
             with self.assertRaisesRegex(ValueError, "uncommitted tracked"):
                 evidence.ensure_candidate_source("a" * 40)
+
+    def test_real_checkout_rejects_untracked_source_but_allows_ignored_outputs(self):
+        repo = self.root / "checkout"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / ".gitignore").write_text("build/\n")
+        (repo / "tracked").write_text("candidate\n")
+        (repo / "dist").mkdir()
+        (repo / "dist/tracked").write_text("candidate\n")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "candidate"], cwd=repo, check=True)
+        source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        (repo / "build").mkdir()
+        (repo / "build/output").write_text("ignored")
+        (repo / "dist/package").write_text("candidate package")
+        (repo / "reports").mkdir()
+        (repo / "reports/report.json").write_text("{}")
+        (repo / "reports-install.json").write_text("{}")
+        (repo / "reports-install.cold-start.log").write_text("cold-start probe")
+        (repo / "reports-install.runtime-error-log.log").write_text("runtime-error-log probe")
+        with patch.object(evidence, "ROOT", repo):
+            evidence.ensure_candidate_source(source)
+            (repo / "reports-install.unexpected.log").write_text("untracked")
+            with self.assertRaisesRegex(ValueError, "uncommitted or untracked"):
+                evidence.ensure_candidate_source(source)
+            (repo / "reports-install.unexpected.log").unlink()
+            subprocess.run(["git", "add", "reports-install.cold-start.log"], cwd=repo, check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "-c", "commit.gpgsign=false", "commit", "-qm", "tracked log control"], cwd=repo, check=True)
+            source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            (repo / "reports-install.cold-start.log").write_text("changed")
+            with self.assertRaisesRegex(ValueError, "uncommitted tracked"):
+                evidence.ensure_candidate_source(source)
+            (repo / "reports-install.cold-start.log").write_text("cold-start probe")
+            (repo / "dist/tracked").write_text("changed")
+            with self.assertRaisesRegex(ValueError, "uncommitted tracked"):
+                evidence.ensure_candidate_source(source)
+            (repo / "dist/tracked").write_text("candidate\n")
+            (repo / "new-source.py").write_text("untracked")
+            with self.assertRaisesRegex(ValueError, "uncommitted or untracked"):
+                evidence.ensure_candidate_source(source)
 
     def test_launch_survival_cannot_replace_dialog_interactions(self):
         with self.assertRaisesRegex(ValueError, "dialog interaction matrix"):
@@ -440,14 +516,15 @@ class QualificationEvidenceTests(unittest.TestCase):
     def reader_smoke(self):
         root = "/tmp/squashfs-root/usr/lib"
         runtime = {"qt_version": "6.4.2", "read_formats": sorted(evidence.REQUIRED_READER_FORMATS),
+            "raw_worker_libraries": [f"{root}/licasa/lib/libraw_r.so.25"],
             "before_decode": {"mapped_optional_libraries": [], "mapped_qt_libraries": [
                 f"{root}/libQt6{name}.so.6.4.2" for name in ("Core", "Qml", "Quick")]},
             "samples": [{"path": "/samples/" + relative, "format": name, "decoded": True,
                 "decoded_width": 48, "decoded_height": 36, "raw_development": False,
                 "process": {"mapped_qt_libraries": [f"{root}/libQt6{name}.so.6.4.2" for name in ("Core", "Qml", "Quick")],
                     "mapped_optional_libraries": [f"{root}/licasa/lib/" + {
-                        "avif": "libavif.so.16", "heic": "libheif.so.1", "jxl": "libjxl_dec.so.0.12",
-                        "dng": "libraw.so.23"}.get(name, "libavif.so.16")]}}
+                        "avif": "libavif.so.16", "heic": "libheif.so.1",
+                        "jxl": "libjxl_dec.so.0.12"}.get(name, "libavif.so.16")]}}
                 for name, relative in READER_SAMPLES.items()]}
         return {"reader_smoke": {"status": "passed", "qt_version": "6.4.2",
             "expected_formats": sorted(evidence.REQUIRED_READER_FORMATS),

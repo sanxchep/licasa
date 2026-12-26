@@ -101,9 +101,10 @@ class RuntimeEditRound2Test final : public QObject {
                                     QImage expected =
                                         source.transformed(rotation).mirrored(horizontal, vertical);
                                     expected = expected.copy(referenceCrop(expected.size(), edit));
-                                    if (!expected.colorSpace().isValid()) {
-                                        expected.setColorSpace(QColorSpace::SRgb);
-                                    }
+                                    // Turning keeps the colours; Qt 6.4's transformed() drops them.
+                                    expected.setColorSpace(source.colorSpace().isValid()
+                                                               ? source.colorSpace()
+                                                               : QColorSpace(QColorSpace::SRgb));
                                     for (bool shared : {false, true}) {
                                         QImage actual = shared ? source : source.copy();
                                         actual.setOffset(offset);

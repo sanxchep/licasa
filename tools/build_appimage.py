@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 
 from package_deb import REQUIRED_FEATURES, cache_value
+from reproducible_build import compile_command
 from source_cache import add_source_arguments, fetch_archive
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,8 +57,8 @@ def build_qt(sources, work, prefix, python, dep_args, jobs, environment):
     }
     for name, source in sources.items():
         if name == "qtdeclarative":
-            run(python, "tools/build_qt_backport.py", "--work-dir", work,
-                "--qt-prefix", prefix, "--install-module", "--jobs", jobs, *dep_args,
+            run(*compile_command(python, "tools/build_qt_backport.py", "--work-dir", work,
+                                 "--qt-prefix", prefix, "--install-module", "--jobs", jobs, *dep_args),
                 env=dict(environment, CMAKE_GENERATOR="Ninja"))
             continue
         build = work / f"build-{name}"
@@ -67,7 +68,7 @@ def build_qt(sources, work, prefix, python, dep_args, jobs, environment):
             "-DCMAKE_CXX_FLAGS=-fstack-protector-strong",
             f"-DCMAKE_SHARED_LINKER_FLAGS={HARDENING}", f"-DCMAKE_MODULE_LINKER_FLAGS={HARDENING}",
             *options.get(name, ()), env=environment)
-        run("cmake", "--build", build, "--parallel", jobs, env=environment)
+        run(*compile_command("cmake", "--build", build, "--parallel", jobs), env=environment)
         run("cmake", "--install", build, env=environment)
 
 
@@ -107,7 +108,7 @@ def build_application(work, output, tools_dir, jobs, sources, ffmpeg_source, tif
         f"-DLICASA_QT_QUICK_BACKPORT_LIBRARY={quick / 'libQt6Quick.so.6.4.2'}",
         f"-DLICASA_QT_FFMPEG_PLUGIN={ffmpeg_plugin}",
         f"-DLICASA_QT_EXTRA_IMAGEFORMATS_DIR={qt_prefix / 'plugins/imageformats'}", env=environment)
-    run("cmake", "--build", build, "--parallel", jobs, env=environment)
+    run(*compile_command("cmake", "--build", build, "--parallel", jobs), env=environment)
     run("ctest", "--test-dir", build, "--output-on-failure", env=environment)
 
     output.mkdir(parents=True, exist_ok=True)
@@ -190,7 +191,7 @@ def main():
     ffmpeg_qt_build = qt_work / "qt-ffmpeg-build-release"
     run(python, "tools/build_qt_ffmpeg.py", "--work-dir", qt_work, "--qt-prefix", qt_prefix,
         "--jobs", jobs, *dep_args, env=environment)
-    run("cmake", "--build", ffmpeg_qt_build, "--parallel", jobs, env=environment)
+    run(*compile_command("cmake", "--build", ffmpeg_qt_build, "--parallel", jobs), env=environment)
     run("cmake", "--install", ffmpeg_qt_build, "--prefix", qt_prefix, env=environment)
 
     build_application(work, output, args.tools_dir.resolve(), jobs, sources, ffmpeg_source,

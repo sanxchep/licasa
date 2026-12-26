@@ -40,6 +40,7 @@
 #include <QTimer>
 #include <QVariantMap>
 
+#include <algorithm>
 #include <memory>
 
 int main(int argc, char* argv[])
@@ -78,7 +79,8 @@ int main(int argc, char* argv[])
 #if defined(Q_OS_LINUX)
         startupLock = std::make_unique<Licasa::RuntimeStartupLock>();
         QString startupError;
-        if (!startupLock->acquire(endpoint + QStringLiteral(".launch"), &startupError)) {
+        // Long enough for every launch of a large selection to take its turn.
+        if (!startupLock->acquire(Licasa::launchLockPath(), &startupError, 60000)) {
             qCritical().noquote() << startupError;
             return false;
         }
@@ -92,39 +94,52 @@ int main(int argc, char* argv[])
         return true;
     };
     bool triedEarly = false;
+    auto forwarding = Licasa::ForwardLaunchResult::NoInstance;
+    qsizetype handedOver = 0; // Files the running copy has already taken.
 #if defined(Q_OS_LINUX)
-    // Limit the core-only path to an ordinary existing local file. Leave Qt
+    // Launches queue here, while still small, and take their turn one at a time. A launcher that
+    // starts one process for each selected file therefore gets all of them opened.
+    if (!acquireStartupLock()) {
+        return 1;
+    }
+    // Limit the core-only path to ordinary existing local files. Leave Qt
     // options and desktop activation tokens for the normal GUI startup.
-    if (rawArguments.size() == 2 && !rawArguments[1].startsWith(QLatin1Char('-')) &&
-        !qEnvironmentVariableIsSet("XDG_ACTIVATION_TOKEN") &&
+    const bool onlyFiles =
+        rawArguments.size() > 1 &&
+        std::all_of(rawArguments.cbegin() + 1, rawArguments.cend(), [](const QString& argument) {
+            return !argument.startsWith(QLatin1Char('-')) && QFileInfo(argument).isFile();
+        });
+    if (onlyFiles && !qEnvironmentVariableIsSet("XDG_ACTIVATION_TOKEN") &&
         !qEnvironmentVariableIsSet("DESKTOP_STARTUP_ID") &&
         !qEnvironmentVariableIsSet("LICASA_SOFTWARE_RETRY") && !endpoint.isEmpty() &&
         QFileInfo::exists(endpoint)) {
         const auto options = Licasa::parseLaunchOptions(rawArguments);
-        if (options.initialUrl.isLocalFile() &&
-            QFileInfo(options.initialUrl.toLocalFile()).isFile()) {
-            int coreArgc = 1;
-            char* coreArgv[] = {argv[0], nullptr};
-            QCoreApplication core(coreArgc, coreArgv);
-            core.setApplicationName(QString::fromLatin1(Licasa::Constants::applicationName));
-            core.setOrganizationName(QString::fromLatin1(Licasa::Constants::organizationName));
-            if (!acquireStartupLock()) {
-                return 1;
-            }
-            const auto forwarding =
-                Licasa::forwardLaunchToExistingInstance(options, Licasa::LaunchPhase::BeforeGui);
-            if (forwarding != Licasa::ForwardLaunchResult::NoInstance) {
-                return forwarding == Licasa::ForwardLaunchResult::Forwarded ? 0 : 1;
-            }
-            // Keep the lock through cold initialization so the original click
-            // cannot race another launcher for ownership.
-            triedEarly = true;
+        int coreArgc = 1;
+        char* coreArgv[] = {argv[0], nullptr};
+        QCoreApplication core(coreArgc, coreArgv);
+        core.setApplicationName(QString::fromLatin1(Licasa::Constants::applicationName));
+        core.setOrganizationName(QString::fromLatin1(Licasa::Constants::organizationName));
+        forwarding = Licasa::forwardLaunchToExistingInstance(
+            options, Licasa::LaunchPhase::BeforeGui, &handedOver);
+        if (forwarding == Licasa::ForwardLaunchResult::Forwarded ||
+            forwarding == Licasa::ForwardLaunchResult::Blocked) {
+            return forwarding == Licasa::ForwardLaunchResult::Forwarded ? 0 : 1;
         }
+        // Keep the lock through cold initialization so the original click
+        // cannot race another launcher for ownership.
+        triedEarly = true;
     }
 #endif
     constexpr int softwareRetryExitCode = 42;
     Licasa::RuntimeErrorLog runtimeErrorLog;
     Licasa::ImageResourcePolicy::initializeDecoderEnvironment();
+#ifdef LICASA_MOTION_BACKEND_FILE_NAME
+    // Motion Photo playback needs Qt's FFmpeg backend. Choose it while no other thread
+    // reads the environment. Qt Multimedia still loads only on Play; overrides stay.
+    if (qEnvironmentVariableIsEmpty("QT_MEDIA_BACKEND")) {
+        qputenv("QT_MEDIA_BACKEND", "ffmpeg");
+    }
+#endif
     Licasa::configureSurfaceFormatForRequestedOpenGL();
 
     QGuiApplication application(argc, argv);
@@ -146,19 +161,33 @@ int main(int argc, char* argv[])
                               {QStringLiteral("releaseDate"),
                                QLocale().toString(releaseDate, QStringLiteral("d MMMM yyyy"))}};
 
-    const Licasa::LaunchOptions options = Licasa::parseLaunchOptions(application.arguments());
+    Licasa::LaunchOptions options = Licasa::parseLaunchOptions(application.arguments());
 #if !defined(Q_OS_LINUX)
     endpoint = Licasa::lifecycleEndpointName();
 #endif
     if (!acquireStartupLock()) {
         return 1;
     }
-    const auto forwarding = triedEarly ? Licasa::ForwardLaunchResult::NoInstance
-                                       : Licasa::forwardLaunchToExistingInstance(options);
-    if (forwarding != Licasa::ForwardLaunchResult::NoInstance) {
+    if (!triedEarly) {
+        forwarding =
+            Licasa::forwardLaunchToExistingInstance(options, Licasa::LaunchPhase::Gui, &handedOver);
+    }
+    if (forwarding == Licasa::ForwardLaunchResult::Forwarded ||
+        forwarding == Licasa::ForwardLaunchResult::Blocked) {
         return forwarding == Licasa::ForwardLaunchResult::Forwarded ? 0 : 1;
     }
+    // A Snap launch that the running copy could not take gets its own window here; the
+    // background role stays with that copy.
+    const bool standalone = forwarding == Licasa::ForwardLaunchResult::Standalone;
+    if (standalone) {
+        startupLock.reset();
+    }
+    // Only the files the running copy did not take are opened here.
+    for (; handedOver > 0 && !options.additionalUrls.isEmpty(); --handedOver) {
+        options.initialUrl = options.additionalUrls.takeFirst();
+    }
     Licasa::initializeImagePlugins();
+    Licasa::useSharedSnapSettings();
 
     Licasa::BackgroundModeManager backgroundModeManager;
     bool autostartSynchronized = false;
@@ -254,17 +283,20 @@ int main(int argc, char* argv[])
     engine.addImageProvider(QString::fromLatin1(Licasa::Constants::imageProviderName),
                             decodeProvider);
 
-    Licasa::ApplicationLifecycle lifecycle(&backgroundModeManager, &windowManager);
+    Licasa::ApplicationLifecycle lifecycle(standalone ? nullptr : &backgroundModeManager,
+                                           &windowManager);
     Licasa::SingleInstanceServer singleInstanceServer(&windowManager, &lifecycle);
-    if (!singleInstanceServer.start()) {
+    if (!standalone && !singleInstanceServer.start()) {
         return -1;
     }
 
     const bool startHidden =
         options.background && backgroundModeManager.enabled() && options.initialUrl.isEmpty();
-    if (!windowManager.createWindow(options.initialUrl, startHidden, true)) {
+    // A window that is not a persistent shell closes for good instead of hiding.
+    if (!windowManager.createWindow(options.initialUrl, startHidden, !standalone)) {
         return -1;
     }
+    windowManager.openInNewWindows(options.additionalUrls);
 
     startupLock.reset();
     launchGate.release();

@@ -85,6 +85,8 @@ def retry_plan(run: dict, jobs: list[dict], artifacts: list[dict], *, repository
     if build_jobs is None or any(by_name[name].get("conclusion") != "success" for name in build_jobs):
         raise ValueError("Every original build and source check must have succeeded before retrying platforms")
     cold = by_name.pop("reproducibility", None)
+    if cold is not None and cold.get("conclusion") not in {"success", "skipped"}:
+        raise ValueError("A failed or unfinished comparison job requires a full rerun")
     if build_jobs == BUILD_JOBS:
         if (plan is None or plan.get("cold") != "false" or cold is None
                 or cold.get("conclusion") != "skipped"):

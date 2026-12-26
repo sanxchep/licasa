@@ -14,6 +14,9 @@ icon: assets/licasa.png
 base: core24
 grade: stable
 confinement: strict
+# A cold first start reads the whole Snap; LZO about halves that time for about 22 MB more
+# download.
+compression: lzo
 
 # Licasa's private Qt and codec runtimes are required by the viewer and its
 # plugins, but Snapcraft's library scan cannot resolve all of those paths.
@@ -33,6 +36,9 @@ platforms:
 apps:
   licasa:
     command: usr/bin/licasa
+    # Updates install while Licasa runs. A hidden copy of a replaced revision closes itself,
+    # and a copy with open windows keeps working until snapd removes its revision.
+    refresh-mode: ignore-running
     desktop: usr/share/applications/licasa.desktop
     autostart: licasa-background.desktop
     extensions: [gnome]

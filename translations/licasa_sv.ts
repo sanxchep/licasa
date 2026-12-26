@@ -104,8 +104,8 @@
             <translation>Det går inte att söka i exportkällan.</translation>
         </message>
         <message>
-            <source>Unable to write the export.</source>
-            <translation>Det gick inte att skriva exporten.</translation>
+            <source>The export was cancelled.</source>
+            <translation>Exporten avbröts.</translation>
         </message>
     </context>
     <context>
@@ -168,6 +168,41 @@
         </message>
     </context>
     <context>
+        <name>CheckedSaveFile</name>
+        <message>
+            <source>The file could not be written completely. Check the free space on the drive.</source>
+            <translation>Filen kunde inte skrivas fullständigt. Kontrollera det lediga utrymmet på enheten.</translation>
+        </message>
+        <message>
+            <source>A folder already has that name. Choose another file name.</source>
+            <translation>En mapp har redan det namnet. Välj ett annat filnamn.</translation>
+        </message>
+        <message>
+            <source>The destination folder no longer exists.</source>
+            <translation>Målmappen finns inte längre.</translation>
+        </message>
+        <message>
+            <source>That file name is too long. Choose a shorter one.</source>
+            <translation>Filnamnet är för långt. Välj ett kortare.</translation>
+        </message>
+        <message>
+            <source>The destination drive is read-only. Choose another folder.</source>
+            <translation>Målenheten är skrivskyddad. Välj en annan mapp.</translation>
+        </message>
+        <message>
+            <source>You do not have permission to save there. Choose another folder or file name.</source>
+            <translation>Du har inte behörighet att spara där. Välj en annan mapp eller ett annat filnamn.</translation>
+        </message>
+        <message>
+            <source>There is not enough free space on the destination drive.</source>
+            <translation>Det finns inte tillräckligt med ledigt utrymme på målenheten.</translation>
+        </message>
+        <message>
+            <source>The file could not be written: %1</source>
+            <translation>Det gick inte att skriva filen: %1</translation>
+        </message>
+    </context>
+    <context>
         <name>CropOverlay</name>
         <message>
             <source>Crop frame</source>
@@ -187,6 +222,23 @@
         <message>
             <source>Use this aspect ratio</source>
             <translation>Använd det här bildförhållandet</translation>
+        </message>
+    </context>
+    <context>
+        <name>DestinationConfirmation</name>
+        <message>
+            <source>Confirm destination</source>
+            <translation>Bekräfta målfil</translation>
+        </message>
+        <message>
+            <source>Replace this file?</source>
+            <translation>Ersätta den här filen?</translation>
+        </message>
+        <message>
+            <source>This file already exists and will be replaced:
+%1</source>
+            <translation>Filen finns redan och kommer att ersättas:
+%1</translation>
         </message>
     </context>
     <context>
@@ -796,6 +848,27 @@
         </message>
     </context>
     <context>
+        <name>ExportStatusWindow</name>
+        <message><source>Save and export status</source><translation>Status för sparande och export</translation></message>
+        <message><source>Export status</source><translation>Exportstatus</translation></message>
+        <message><source>Save or export in progress</source><translation>Sparande eller export pågår</translation></message>
+        <message><source>Export in progress</source><translation>Export pågår</translation></message>
+        <message><source>Save and export results</source><translation>Resultat av sparande och export</translation></message>
+        <message><source>Export results</source><translation>Exportresultat</translation></message>
+        <message><source>Wait for the save or export to finish, or cancel it, before closing the image window.</source><translation>Vänta tills sparandet eller exporten är klar, eller avbryt, innan du stänger bildfönstret.</translation></message>
+        <message><source>Wait for the export to finish, or cancel it, before closing the image window.</source><translation>Vänta tills exporten är klar, eller avbryt den, innan du stänger bildfönstret.</translation></message>
+        <message><source>Work finished. Review the results below, then close this message.</source><translation>Arbetet är klart. Granska resultaten nedan och stäng sedan meddelandet.</translation></message>
+        <message><source>Exports finished. Review the results below, then close this message.</source><translation>Exporterna är klara. Granska resultaten nedan och stäng sedan meddelandet.</translation></message>
+        <message><source>Saving frame…</source><translation>Sparar bildruta…</translation></message>
+        <message><source>Saving image…</source><translation>Sparar bild…</translation></message>
+        <message><source>Exporting Motion Photo…</source><translation>Exporterar Motion Photo…</translation></message>
+        <message><source>Exporting animation…</source><translation>Exporterar animering…</translation></message>
+        <message><source>Close</source><translation>Stäng</translation></message>
+        <message><source>Cancel export</source><translation>Avbryt export</translation></message>
+        <message><source>Cancel both</source><translation>Avbryt båda</translation></message>
+        <message><source>Cancel save</source><translation>Avbryt sparandet</translation></message>
+    </context>
+    <context>
         <name>FormatSupport</name>
         <message>
             <source>Images (%1)</source>
@@ -1062,8 +1135,8 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
             <translation>Utgiven </translation>
         </message>
         <message>
-            <source>Fully quitting Licasa allows Snap updates. Open pictures and unsaved changes are kept until you finish them.</source>
-            <translation>Genom att avsluta Licasa helt kan Snap uppdateras. Öppna bilder och osparade ändringar behålls tills du är klar.</translation>
+            <source>Snap updates install while Licasa runs. The new version starts once you close its windows.</source>
+            <translation>Snap-uppdateringar installeras medan Licasa körs. Den nya versionen startar när du har stängt dess fönster.</translation>
         </message>
         <message>
             <source>Keyboard shortcuts</source>
@@ -1176,6 +1249,10 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
     </context>
     <context>
         <name>ImageSaveOperations</name>
+        <message><source>Choose a filename with an extension matching the export format, then confirm the destination again.</source><translation>Välj ett filnamn med en filändelse som motsvarar exportformatet och bekräfta sedan målfilen igen.</translation></message>
+        <message><source>Choose a filename with an extension, then confirm the destination again.</source><translation>Välj ett filnamn med en filändelse och bekräfta sedan målfilen igen.</translation></message>
+        <message><source>The original image could not be inspected.</source><translation>Originalbilden kunde inte kontrolleras.</translation></message>
+        <message><source>The original image no longer exists or cannot be read.</source><translation>Originalbilden finns inte längre eller kan inte läsas.</translation></message>
         <message>
             <source>This export format is unavailable in this installation.</source>
             <translation>Det här exportformatet är inte tillgängligt i den här installationen.</translation>
@@ -1251,6 +1328,10 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
         <message>
             <source>The export size could not be measured.</source>
             <translation>Det gick inte att mäta exportens storlek.</translation>
+        </message>
+        <message>
+            <source>The save was cancelled.</source>
+            <translation>Sparandet avbröts.</translation>
         </message>
     </context>
     <context>
@@ -1536,6 +1617,26 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
             <source>Close or go back</source>
             <translation>Stäng eller gå tillbaka</translation>
         </message>
+        <message>
+            <source>Comma</source>
+            <translation>Komma</translation>
+        </message>
+        <message>
+            <source>Full stop</source>
+            <translation>Punkt</translation>
+        </message>
+        <message>
+            <source>Play or pause</source>
+            <translation>Spela upp eller pausa</translation>
+        </message>
+        <message>
+            <source>Animations: fullscreen only.</source>
+            <translation>Animeringar: endast i helskärmsläge.</translation>
+        </message>
+        <message>
+            <source>Previous / next frame</source>
+            <translation>Föregående / nästa bildruta</translation>
+        </message>
     </context>
     <context>
         <name>Licasa::LanguageManager</name>
@@ -1562,6 +1663,8 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
     </context>
     <context>
         <name>Main</name>
+        <message><source>Unsaved changes</source><translation>Osparade ändringar</translation></message>
+        <message><source>Save or discard your edits before browsing to another image.</source><translation>Spara eller förkasta dina ändringar innan du bläddrar till en annan bild.</translation></message>
         <message>
             <source>Save your changes, or export them and close the picture, then quit again.</source>
             <translation>Spara ändringarna, eller exportera dem och stäng bilden. Försök sedan avsluta igen.</translation>
@@ -1619,26 +1722,6 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
             <translation>Öppnar bild</translation>
         </message>
         <message>
-            <source>File picker unavailable</source>
-            <translation>Filväljaren är inte tillgänglig</translation>
-        </message>
-        <message>
-            <source>The file picker could not be loaded. Check the installation and try again.</source>
-            <translation>Det gick inte att läsa in filväljaren. Kontrollera installationen och försök igen.</translation>
-        </message>
-        <message>
-            <source>The open image changed. Start the export again.</source>
-            <translation>Den öppna bilden har ändrats. Starta exporten igen.</translation>
-        </message>
-        <message>
-            <source>Export image</source>
-            <translation>Exportera bild</translation>
-        </message>
-        <message>
-            <source>Save as a copy</source>
-            <translation>Spara som kopia</translation>
-        </message>
-        <message>
             <source>Saved %1</source>
             <translation>Sparad %1</translation>
         </message>
@@ -1651,84 +1734,12 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
             <translation>Det gick inte att spara inställningarna</translation>
         </message>
         <message>
-            <source>Saving frame</source>
-            <translation>Sparar bildruta</translation>
-        </message>
-        <message>
-            <source>Saving image</source>
-            <translation>Sparar bild</translation>
-        </message>
-        <message>
-            <source>Writing a PNG copy…</source>
-            <translation>Skriver en PNG-kopia…</translation>
-        </message>
-        <message>
-            <source>Writing your changes…</source>
-            <translation>Skriver ändringarna…</translation>
-        </message>
-        <message>
             <source>Size unavailable</source>
             <translation>Storleken är inte tillgänglig</translation>
         </message>
         <message>
             <source>size unavailable</source>
             <translation>storleken är inte tillgänglig</translation>
-        </message>
-        <message>
-            <source>Image saved</source>
-            <translation>Bilden har sparats</translation>
-        </message>
-        <message>
-            <source>Image could not be saved</source>
-            <translation>Det gick inte att spara bilden</translation>
-        </message>
-        <message>
-            <source>Saved Motion Photo frame:</source>
-            <translation>Sparad Motion Photo-bildruta:</translation>
-        </message>
-        <message>
-            <source>Frame saved</source>
-            <translation>Bildrutan har sparats</translation>
-        </message>
-        <message>
-            <source>Motion Photo frame save failed:</source>
-            <translation>Det gick inte att spara Motion Photo-bildrutan:</translation>
-        </message>
-        <message>
-            <source>Frame could not be saved</source>
-            <translation>Det gick inte att spara bildrutan</translation>
-        </message>
-        <message>
-            <source>Exporting Motion Photo</source>
-            <translation>Exporterar Motion Photo</translation>
-        </message>
-        <message>
-            <source>Copying the video…</source>
-            <translation>Kopierar videon…</translation>
-        </message>
-        <message>
-            <source>Video exported</source>
-            <translation>Videon har exporterats</translation>
-        </message>
-        <message>
-            <source>Video export failed</source>
-            <translation>Videoexporten misslyckades</translation>
-        </message>
-        <message>
-            <source>Exporting animation</source>
-            <translation>Exporterar animering</translation>
-        </message>
-        <message>
-            <source>Copying the animation…</source>
-            <translation>Kopierar animeringen…</translation>
-        </message>
-        <message>
-            <source>Animation exported</source>
-            <translation>Animeringen har exporterats</translation>
-        </message>
-        <message>
-            <source>Animation export failed</source>
-            <translation>Exporten av animeringen misslyckades</translation>
         </message>
         <message>
             <source>Loading RAW preview</source>
@@ -1771,12 +1782,8 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
             <translation>Bilden är klar</translation>
         </message>
         <message>
-            <source>Keyboard shortcuts unavailable</source>
-            <translation>Kortkommandon är inte tillgängliga</translation>
-        </message>
-        <message>
-            <source>The shortcut reference could not be opened. Check the installation and try again.</source>
-            <translation>Kortkommandoöversikten kunde inte öppnas. Kontrollera installationen och försök igen.</translation>
+            <source>Video could not play</source>
+            <translation>Videon kunde inte spelas upp</translation>
         </message>
     </context>
     <context>
@@ -1859,6 +1866,18 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
             <source>No notifications yet</source>
             <translation>Inga aviseringar ännu</translation>
         </message>
+        <message>
+            <source>Cancel</source>
+            <translation>Avbryt</translation>
+        </message>
+        <message>
+            <source>Cancelling…</source>
+            <translation>Avbryter…</translation>
+        </message>
+        <message>
+            <source>Waiting for the current step to finish.</source>
+            <translation>Väntar på att det pågående steget ska bli klart.</translation>
+        </message>
     </context>
     <context>
         <name>OpenDialog</name>
@@ -1919,6 +1938,18 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
         <message>
             <source>The RAW metadata is damaged or reading was cancelled.</source>
             <translation>RAW-metadata är skadad eller läsningen avbröts.</translation>
+        </message>
+        <message>
+            <source>The RAW decoder stopped unexpectedly.</source>
+            <translation>RAW-avkodaren avslutades oväntat.</translation>
+        </message>
+        <message>
+            <source>The RAW decoder stopped responding.</source>
+            <translation>RAW-avkodaren slutade svara.</translation>
+        </message>
+        <message>
+            <source>The RAW decoder could not be started.</source>
+            <translation>RAW-avkodaren kunde inte startas.</translation>
         </message>
     </context>
     <context>
@@ -2009,9 +2040,26 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
             <source>Cover</source>
             <translation>Omslag</translation>
         </message>
+        <message>
+            <source>Loading…</source>
+            <translation>Läser in…</translation>
+        </message>
+        <message>
+            <source>Loading video</source>
+            <translation>Läser in video</translation>
+        </message>
+        <message>
+            <source>Position in percent. Cover frame at %1 percent.</source>
+            <translation>Position i procent. Omslagsbildrutan vid %1 procent.</translation>
+        </message>
+        <message>
+            <source>Remove cover frame</source>
+            <translation>Ta bort omslagsbildrutan</translation>
+        </message>
     </context>
     <context>
         <name>TemporalExportCoordinator</name>
+        <message><source>The photo changed. Open the export dialog again. No file was saved.</source><translation>Bilden har ändrats. Öppna exportdialogen igen. Ingen fil sparades.</translation></message>
         <message>
             <source>The export picker could not be loaded. Check the installation and try again.</source>
             <translation>Det gick inte att läsa in exportväljaren. Kontrollera installationen och försök igen.</translation>
@@ -2042,6 +2090,160 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
         <message>
             <source>Value in </source>
             <translation>Värde i </translation>
+        </message>
+    </context>
+    <context>
+        <name>DialogRuntime</name>
+        <message><source>Choose the destination again and include a file extension, such as .%1. No file was saved.</source><translation>Välj målfilen igen och ange en filändelse, till exempel .%1. Ingen fil sparades.</translation></message>
+        <message><source>The file picker could not be loaded. Your image and edits are safe. Check the installation and restart Licasa before trying again. (Qt.labs.folderlistmodel)</source><translation>Det gick inte att läsa in filväljaren. Din bild och dina ändringar är säkra. Kontrollera installationen och starta om Licasa innan du försöker igen. (Qt.labs.folderlistmodel)</translation></message>
+    </context>
+    <context>
+        <name>ViewerSaveCoordinator</name>
+        <message>
+            <source>File picker unavailable</source>
+            <translation>Filväljaren är inte tillgänglig</translation>
+        </message>
+        <message><source>Export not started</source><translation>Exporten startades inte</translation></message>
+        <message>
+            <source>The file picker could not be loaded. Check the installation and try again.</source>
+            <translation>Det gick inte att läsa in filväljaren. Kontrollera installationen och försök igen.</translation>
+        </message>
+        <message><source>The photo changed. Open the save dialog again. No file was saved.</source><translation>Bilden har ändrats. Öppna dialogen för att spara igen. Ingen fil sparades.</translation></message>
+        <message>
+            <source>The open image changed. Start the export again.</source>
+            <translation>Den öppna bilden har ändrats. Starta exporten igen.</translation>
+        </message>
+        <message>
+            <source>Export image</source>
+            <translation>Exportera bild</translation>
+        </message>
+        <message>
+            <source>Save as a copy</source>
+            <translation>Spara som kopia</translation>
+        </message>
+        <message>
+            <source>Image could not be saved</source>
+            <translation>Det gick inte att spara bilden</translation>
+        </message>
+        <message><source>Save or discard your edits before closing the image.</source><translation>Spara eller förkasta dina ändringar innan du stänger bilden.</translation></message>
+        <message>
+            <source>Saving frame</source>
+            <translation>Sparar bildruta</translation>
+        </message>
+        <message>
+            <source>Saving image</source>
+            <translation>Sparar bild</translation>
+        </message>
+        <message>
+            <source>Writing a PNG copy…</source>
+            <translation>Skriver en PNG-kopia…</translation>
+        </message>
+        <message>
+            <source>Writing your changes…</source>
+            <translation>Skriver ändringarna…</translation>
+        </message>
+        <message>
+            <source>Image saved</source>
+            <translation>Bilden har sparats</translation>
+        </message>
+        <message>
+            <source>Frame saved</source>
+            <translation>Bildrutan har sparats</translation>
+        </message>
+        <message>
+            <source>Saved Motion Photo frame:</source>
+            <translation>Sparad Motion Photo-bildruta:</translation>
+        </message>
+        <message>
+            <source>Frame could not be saved</source>
+            <translation>Det gick inte att spara bildrutan</translation>
+        </message>
+        <message>
+            <source>Motion Photo frame save failed:</source>
+            <translation>Det gick inte att spara Motion Photo-bildrutan:</translation>
+        </message>
+        <message>
+            <source>Exporting Motion Photo</source>
+            <translation>Exporterar Motion Photo</translation>
+        </message>
+        <message>
+            <source>Copying the video…</source>
+            <translation>Kopierar videon…</translation>
+        </message>
+        <message>
+            <source>Video exported</source>
+            <translation>Videon har exporterats</translation>
+        </message>
+        <message>
+            <source>Video export failed</source>
+            <translation>Videoexporten misslyckades</translation>
+        </message>
+        <message>
+            <source>Exporting animation</source>
+            <translation>Exporterar animering</translation>
+        </message>
+        <message>
+            <source>Copying the animation…</source>
+            <translation>Kopierar animeringen…</translation>
+        </message>
+        <message>
+            <source>Animation exported</source>
+            <translation>Animeringen har exporterats</translation>
+        </message>
+        <message>
+            <source>Animation export failed</source>
+            <translation>Exporten av animeringen misslyckades</translation>
+        </message>
+        <message><source>The photo changed. Open the export dialog again. No file was saved.</source><translation>Bilden har ändrats. Öppna exportdialogen igen. Ingen fil sparades.</translation></message>
+        <message>
+            <source>Save cancelled</source>
+            <translation>Sparandet avbröts</translation>
+        </message>
+        <message>
+            <source>No file was changed.</source>
+            <translation>Ingen fil ändrades.</translation>
+        </message>
+        <message>
+            <source>Export cancelled</source>
+            <translation>Exporten avbröts</translation>
+        </message>
+        <message>
+            <source>Copying the video… %1%</source>
+            <translation>Kopierar videon… %1 %</translation>
+        </message>
+        <message>
+            <source>Copying the animation… %1%</source>
+            <translation>Kopierar animeringen… %1 %</translation>
+        </message>
+    </context>
+    <context>
+        <name>ViewerShortcuts</name>
+        <message>
+            <source>Keyboard shortcuts unavailable</source>
+            <translation>Kortkommandon är inte tillgängliga</translation>
+        </message>
+        <message>
+            <source>The shortcut reference could not be opened. Check the installation and try again.</source>
+            <translation>Kortkommandoöversikten kunde inte öppnas. Kontrollera installationen och försök igen.</translation>
+        </message>
+    </context>
+    <context>
+        <name>Licasa::MotionPhotoSession</name>
+        <message>
+            <source>Licasa is still working on this picture. Try again in a moment.</source>
+            <translation>Licasa arbetar fortfarande med bilden. Försök igen om en stund.</translation>
+        </message>
+        <message>
+            <source>This video is larger than the image limit in Settings allows.</source>
+            <translation>Videon är större än vad bildgränsen i inställningarna tillåter.</translation>
+        </message>
+        <message>
+            <source>Video playback is not available in this installation.</source>
+            <translation>Videouppspelning finns inte i den här installationen.</translation>
+        </message>
+        <message>
+            <source>The video could not be played. The photo itself is not affected.</source>
+            <translation>Videon kunde inte spelas upp. Själva fotot påverkas inte.</translation>
         </message>
     </context>
 </TS>

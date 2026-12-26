@@ -274,9 +274,10 @@ class RuntimeEditRound3Test final : public QObject {
                                 rotation.rotate(turns * 90.0);
                                 QImage expected = source.transformed(rotation).mirrored(
                                     edit.flipHorizontal, edit.flipVertical);
-                                if (!expected.colorSpace().isValid()) {
-                                    expected.setColorSpace(QColorSpace::SRgb);
-                                }
+                                // Turning keeps the colours; Qt 6.4's transformed() drops them.
+                                expected.setColorSpace(source.colorSpace().isValid()
+                                                           ? source.colorSpace()
+                                                           : QColorSpace(QColorSpace::SRgb));
                                 for (bool shared : {false, true}) {
                                     QImage actual = shared ? source : source.copy();
                                     Licasa::ImageEditExecution execution;
@@ -327,9 +328,10 @@ class RuntimeEditRound3Test final : public QObject {
                 QTransform transform;
                 transform.rotate(turns * 90.0);
                 QImage expected = source.transformed(transform).mirrored(horizontal, !horizontal);
-                if (!expected.colorSpace().isValid()) {
-                    expected.setColorSpace(QColorSpace::SRgb);
-                }
+                // Turning keeps the colours; Qt 6.4's transformed() drops them.
+                expected.setColorSpace(source.colorSpace().isValid()
+                                           ? source.colorSpace()
+                                           : QColorSpace(QColorSpace::SRgb));
                 QImage actual = source;
                 Licasa::ImageEditExecution execution;
                 execution.requested = Licasa::ImageEditBackend::Cpu;

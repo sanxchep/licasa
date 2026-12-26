@@ -28,6 +28,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.release_tag }}
+          # check_public_files.py --history inspects every ancestor.
+          fetch-depth: 0
           persist-credentials: false
       - name: Require a disposable hosted VM and a release version
         id: version
@@ -145,6 +147,10 @@ jobs:
                 python3 tools/verify_unsupported_ubuntu.py "$deb" --ubuntu-version 22.04 \
                   --appimage "$appimage" --output reports/rejection.json 2>&1 | tee reports/rejection.log
               fi
+              ;;
+            *)
+              echo "No qualification is defined for Ubuntu $UBUNTU_VERSION" >&2
+              exit 1
               ;;
           esac
           {

@@ -10,7 +10,6 @@
 #include <QJSValue>
 #include <QJsonArray>
 #include <QKeyEvent>
-#include <QMouseEvent>
 #include <QPointer>
 #include <QQmlComponent>
 #include <QQmlEngine>
@@ -165,17 +164,6 @@ class DialogInteractionCheck final : public QObject, public DiagnosticCheck {
             timer_.start();
         }
     }
-    void click(QQuickItem* item)
-    {
-        const QPointF local = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
-        const QPointF global = window_->mapToGlobal(local.toPoint());
-        QMouseEvent press(QEvent::MouseButtonPress, local, global, Qt::LeftButton, Qt::LeftButton,
-                          Qt::NoModifier);
-        QCoreApplication::sendEvent(window_, &press);
-        QMouseEvent release(QEvent::MouseButtonRelease, local, global, Qt::LeftButton, Qt::NoButton,
-                            Qt::NoModifier);
-        QCoreApplication::sendEvent(window_, &release);
-    }
     bool choose(QObject* picker, const QUrl& url)
     {
         if (!visible(picker) || !fallbackVisible()) {
@@ -204,9 +192,12 @@ class DialogInteractionCheck final : public QObject, public DiagnosticCheck {
     }
     bool imageReady() const
     {
+        // A reload keeps the old frame ready while the new one decodes, and
+        // ignores Save As until it arrives, so also wait for editing to resume.
         auto* viewport = named("imageViewport");
         return viewport && viewport->property("imageStatus").toInt() == 1 &&
-               window_->property("residentImageUrl").toUrl() == sample_;
+               window_->property("residentImageUrl").toUrl() == sample_ &&
+               window_->property("editorSourceAvailable").toBool();
     }
     void poll()
     {
@@ -339,6 +330,12 @@ class DialogInteractionCheck final : public QObject, public DiagnosticCheck {
         }
         case 8: {
             const QString output = outputDirectory_ + "/saved.png";
+            // A new file is written without a question.
+            auto* picker = dialog("saveDialogLoader");
+            if (picker && visible(picker->property("confirmation").value<QObject*>())) {
+                finish("Asked before saving a new file");
+                return;
+            }
             if (!QFileInfo::exists(output)) {
                 return;
             }

@@ -237,7 +237,8 @@ FocusScope {
                                                     objectName: "shortcutKeycap"
                                                     required property string modelData
                                                     readonly property string displayedKey: ShortcutCatalog.displayKey(modelData, formattedKey.nativeText)
-                                                    width: Math.min(rowContents.width, keyLabel.implicitWidth + 16)
+                                                    // Measured unwrapped: keyLabel wraps to this width, so it can't also set it.
+                                                    width: Math.min(rowContents.width, keyNatural.implicitWidth + 16)
                                                     height: keyLabel.implicitHeight + 8
                                                     color: "#383838"
                                                     radius: 5
@@ -245,6 +246,12 @@ FocusScope {
                                                     border.color: "#28FFFFFF"
                                                     Accessible.ignored: true
                                                     Shortcut { id: formattedKey; enabled: false; sequence: keycap.modelData }
+                                                    Text {
+                                                        id: keyNatural
+                                                        visible: false
+                                                        text: keycap.displayedKey
+                                                        font: keyLabel.font
+                                                    }
                                                     Text {
                                                         id: keyLabel
                                                         x: 8

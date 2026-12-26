@@ -306,7 +306,7 @@ class ShortPaletteTest final : public QObject {
         QTest::addColumn<int>("bits");
         QTest::addColumn<int>("colors");
         QTest::addColumn<QSize>("scaled");
-        for (const QSize& size : {QSize(), QSize(400, 267), QSize(150, 100)}) {
+        for (const QSize& size : {QSize(), QSize(600, 400), QSize(400, 267), QSize(150, 100)}) {
             QTest::addRow("bytes-%d", size.width()) << 8 << 2 << size;
             QTest::addRow("most-%d", size.width()) << 8 << 40 << size;
             QTest::addRow("bits-%d", size.width()) << 1 << 1 << size;
@@ -329,14 +329,16 @@ class ShortPaletteTest final : public QObject {
         QImageReader reader(&buffer);
         reader.setScaledSize(scaled);
         const QImage image = Contract::readRaster(reader);
-        QCOMPARE(image, scaled.isValid()
+        // Only a different size is scaled; the native size stays a palette raster.
+        const bool resized = scaled.isValid() && scaled != whole.size();
+        QCOMPARE(reader.scaledSize(), scaled);
+        if (!resized) {
+            QCOMPARE(image.colorTable(), whole.colorTable());
+        }
+        QCOMPARE(image, resized
                             ? whole.convertToFormat(QImage::Format_RGB32)
                                   .scaled(scaled, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
                             : whole);
-        QCOMPARE(reader.scaledSize(), scaled);
-        if (!scaled.isValid()) {
-            QCOMPARE(image.colorTable(), whole.colorTable());
-        }
     }
 
     void shrunkPalettePicturesKeepTheirColours_data()

@@ -226,13 +226,24 @@ class DecodeOnceTest final : public QObject {
         const QString base = "1/" + QString::fromLatin1(QUrl::toPercentEncoding(path)) + "?cm=0";
         const QString previewQuery = "&licasa_stage=preview&licasa_full_follows=1";
 
-        // A request cancelled before it runs keeps nothing.
+        // A request cancelled before it runs keeps nothing. Hold the serial
+        // worker so the request is still queued when it is cancelled.
         {
+            QSemaphore busy, started;
+            provider.enqueueWork([&] {
+                started.release();
+                busy.acquire();
+            });
+            started.acquire();
             std::unique_ptr<QQuickImageResponse> cancelled(
                 provider.requestImageResponse(base + previewQuery, QSize(1200, 800)));
+            QSignalSpy finished(cancelled.get(), &QQuickImageResponse::finished);
             cancelled->cancel();
+            busy.release();
             provider.waitForPendingWork();
             QVERIFY(!provider.hasDecodedFullBase(url));
+            QTRY_COMPARE(finished.count(), 1);
+            QVERIFY(!std::unique_ptr<QQuickTextureFactory>(cancelled->textureFactory()));
         }
         // An edited preview shows the edit and keeps the unedited raster.
         std::unique_ptr<QQuickImageResponse> edited(

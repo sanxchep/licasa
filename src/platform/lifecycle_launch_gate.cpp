@@ -134,7 +134,7 @@ bool RuntimeStartupLock::acquire(const QString& path, QString* reason, int timeo
     }
     QElapsedTimer elapsed;
     elapsed.start();
-    const int boundedTimeout = qBound(0, timeoutMs, 2000);
+    const int boundedTimeout = qBound(0, timeoutMs, 60000);
     while (::flock(file, LOCK_EX | LOCK_NB) != 0) {
         const int lockError = errno;
         if (lockError != EWOULDBLOCK && lockError != EAGAIN && lockError != EINTR) {

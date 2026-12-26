@@ -24,7 +24,8 @@ def evidence():
                         "decoded_width": 1, "decoded_height": 1, "raw_development": False,
                         "process": {"mapped_optional_libraries": codecs, "mapped_qt_libraries": qt[:]}})
     return {"qt_version": "6.4.2", "read_formats": list(READER_SAMPLES), "samples": samples,
-            "before_decode": {"mapped_qt_libraries": qt, "mapped_optional_libraries": []}}
+            "before_decode": {"mapped_qt_libraries": qt, "mapped_optional_libraries": []},
+            "raw_worker_libraries": [RUNTIME_ROOT + "/licasa/lib/libraw_r.so.25"]}
 
 
 class PackagedReaderTests(unittest.TestCase):
@@ -72,6 +73,20 @@ class PackagedReaderTests(unittest.TestCase):
         report["before_decode"]["mapped_optional_libraries"] = [RUNTIME_ROOT + "/libavif.so.1"]
         with self.assertRaisesRegex(RuntimeError, "before the first decode"):
             validate_readers(report, RUNTIME_ROOT, "6.4.2")
+
+    def test_libraw_stays_in_the_worker_and_is_the_packaged_one(self):
+        report = evidence()
+        report["samples"][list(READER_SAMPLES).index("dng")]["process"]["mapped_optional_libraries"] = [
+            RUNTIME_ROOT + "/licasa/lib/libraw_r.so.25"]
+        with self.assertRaisesRegex(RuntimeError, "into the viewer"):
+            validate_readers(report, RUNTIME_ROOT, "6.4.2")
+        for paths, message in ((None, "escaped"), (["/usr/lib/libraw_r.so.23"], "escaped"),
+                               ([], "private LibRaw"),
+                               ([RUNTIME_ROOT + "/libjxl.so.0.11"], "private LibRaw")):
+            report = evidence()
+            report["raw_worker_libraries"] = paths
+            with self.assertRaisesRegex(RuntimeError, message):
+                validate_readers(report, RUNTIME_ROOT, "6.4.2")
 
     def test_raw_preview_and_exact_qt_profile_are_required(self):
         for value in (True, None):

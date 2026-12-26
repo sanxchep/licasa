@@ -60,6 +60,36 @@ Item {
             compare(choice.displayText, "System default")
         }
 
+        function test_exportCloseFeedbackUsesSwedishCatalog() {
+            verify(testLanguageManager.selectLanguage("sv"))
+            const messages = [
+                ["Export status", "Exportstatus"],
+                ["Save and export status", "Status för sparande och export"],
+                ["Save or export in progress", "Sparande eller export pågår"],
+                ["Save and export results", "Resultat av sparande och export"],
+                ["Wait for the save or export to finish, or cancel it, before closing the image window.",
+                 "Vänta tills sparandet eller exporten är klar, eller avbryt, innan du stänger bildfönstret."],
+                ["Work finished. Review the results below, then close this message.",
+                 "Arbetet är klart. Granska resultaten nedan och stäng sedan meddelandet."],
+                ["Saving frame…", "Sparar bildruta…"],
+                ["Saving image…", "Sparar bild…"],
+                ["Export in progress", "Export pågår"],
+                ["Export results", "Exportresultat"],
+                ["Wait for the export to finish, or cancel it, before closing the image window.",
+                 "Vänta tills exporten är klar, eller avbryt den, innan du stänger bildfönstret."],
+                ["Exports finished. Review the results below, then close this message.",
+                 "Exporterna är klara. Granska resultaten nedan och stäng sedan meddelandet."],
+                ["Exporting Motion Photo…", "Exporterar Motion Photo…"],
+                ["Exporting animation…", "Exporterar animering…"],
+                ["Cancel export", "Avbryt export"],
+                ["Cancel both", "Avbryt båda"],
+                ["Cancel save", "Avbryt sparandet"],
+                ["Close", "Stäng"]
+            ]
+            for (const message of messages)
+                compare(qsTranslate("ExportStatusWindow", message[0]), message[1])
+        }
+
         function test_keyboardSelectionAndEscapeKeepDrawerState() {
             const drawer = openDrawer(640)
             const choice = findChild(drawer, "languageChoice")

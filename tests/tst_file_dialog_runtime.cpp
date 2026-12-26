@@ -162,6 +162,13 @@ class FileDialogRuntimeTest final : public QObject {
     {
         QSignalSpy chosen(dialog, SIGNAL(fileChosen(QUrl)));
         QVERIFY(chosen.isValid());
+        QSignalSpy destinationRejected(dialog, SIGNAL(destinationRejected(QString)));
+        QVERIFY(destinationRejected.isValid());
+        QFile existing(expectedPath);
+        QVERIFY(existing.open(QIODevice::WriteOnly));
+        const QByteArray sentinel("existing destination");
+        QCOMPARE(existing.write(sentinel), sentinel.size());
+        existing.close();
         auto* field = picker->findChild<QQuickItem*>(QStringLiteral("fileNameTextField"));
         QVERIFY(field);
         field->forceActiveFocus();
@@ -189,12 +196,11 @@ class FileDialogRuntimeTest final : public QObject {
             window, Qt::LeftButton, Qt::NoModifier,
             button->mapToScene(QPointF(button->width() / 2, button->height() / 2)).toPoint());
         QTRY_VERIFY(!dialog->property("visible").toBool());
-        QCOMPARE(chosen.count(), 1);
-        const QUrl emitted = chosen.first().first().toUrl();
-        qInfo().noquote() << "fileChosen:" << emitted.toString()
-                          << "local:" << emitted.isLocalFile() << "path:" << emitted.toLocalFile();
-        QVERIFY(emitted.isLocalFile());
-        QCOMPARE(emitted.toLocalFile(), expectedPath);
+        QCOMPARE(chosen.count(), 0);
+        QCOMPARE(destinationRejected.count(), 1);
+        QVERIFY(destinationRejected.first().first().toString().contains("extension"));
+        QVERIFY(existing.open(QIODevice::ReadOnly));
+        QCOMPARE(existing.readAll(), sentinel);
     }
 };
 

@@ -44,6 +44,10 @@ QtObject {
         // supports it. This keeps pointer sampling and frame pacing out of the
         // QML event loop and is substantially smoother on both X11 and Wayland.
         nativeMoveActive = nativeOps.startSystemMove(hostWindow)
+        // A Wayland compositor reports neither the new position nor the button
+        // release, so once it has the move there is nothing left to follow.
+        if (nativeMoveActive && nativeOps.nativeWayland)
+            cancel()
         return true
     }
 

@@ -4,9 +4,11 @@ import os
 import selectors
 import signal
 import sys
+import tempfile
 import unittest
 
-from process_fixture import FixtureError, start_fixture, stop_fixture, wait_for_message
+from process_fixture import (FixtureError, install_idle_executable, start_fixture, stop_fixture,
+                             wait_for_message)
 
 
 @unittest.skipUnless(os.name == "posix", "Unix fixture pipes and process groups")
@@ -67,6 +69,18 @@ class ProcessFixtureTests(unittest.TestCase):
                 selector.register(output, selectors.EVENT_READ)
                 self.assertTrue(selector.select(5), "Descendant retained the output pipe")
                 self.assertEqual(output.read(), b"")
+
+    def test_idle_executable_is_the_native_image_at_an_arbitrary_name(self):
+        # Lifecycle tests identify their stand-in through /proc/<pid>/exe, so
+        # it must be the file at the chosen path, not an interpreter elsewhere.
+        with tempfile.TemporaryDirectory(prefix="licasa fixture ") as temporary:
+            path = os.path.join(temporary, "licasa")
+            process = start_fixture(self, install_idle_executable(path))
+            wait_for_message(process)
+            self.assertEqual(os.readlink(f"/proc/{process.pid}/exe"), path)
+            os.unlink(path)
+            self.assertEqual(os.readlink(f"/proc/{process.pid}/exe"), path + " (deleted)")
+            self.assertIsNone(process.poll())
 
 
 if __name__ == "__main__":

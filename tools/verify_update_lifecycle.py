@@ -17,11 +17,14 @@ import platform
 import random
 import select
 import shutil
+import signal
 import socket
+import struct
 import subprocess
 import tempfile
 import time
-from typing import Any
+import zlib
+from typing import Any, Callable
 
 
 PROTOCOL = 1
@@ -93,6 +96,20 @@ def wait_for_exit(process: subprocess.Popen, timeout: float) -> int:
         return process.wait(timeout=timeout)
     except subprocess.TimeoutExpired as error:
         raise QualificationFailure("Stop acknowledged but owned process is still alive") from error
+
+
+def write_png(path: Path) -> None:
+    """A small real photo for launches that name a file."""
+    width = height = 8
+    rows = (b"\x00" + b"\x20\x60\xa0" * width) * height
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data +
+                struct.pack(">I", zlib.crc32(kind + data)))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
+                     chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
 class EndpointWatch:
@@ -175,7 +192,8 @@ class ProcessCampaign:
             path.mkdir(mode=0o700)
             self.environment[key] = str(path)
         self.environment.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
-                                QSG_RHI_BACKEND="software", QT_QUICK_CONTROLS_STYLE="Basic")
+                                QSG_RHI_BACKEND="software", QT_QUICK_CONTROLS_STYLE="Basic",
+                                QT_FORCE_STDERR_LOGGING="1")
 
     def control(self, operation: str, expected: tuple[int, ...] = (0,),
                 headless: bool = False) -> dict[str, Any]:
@@ -201,16 +219,21 @@ class ProcessCampaign:
             validate_reply(reply, self.identity, completed.returncode)
         return reply
 
-    def start(self, background: bool) -> subprocess.Popen:
+    def spawn(self, *arguments: str) -> subprocess.Popen:
         name = f"viewer-{len(self.processes):03d}.log"
         handle = (self.output / name).open("wb")
         self.handles.append(handle)
+        process = subprocess.Popen([str(self.binary), *arguments], env=self.environment,
+                                   stdout=handle, stderr=handle)
+        process.log_path = self.output / name
+        self.processes.append(process)
+        self.event("launch", pid=process.pid, arguments=list(arguments), log=name)
+        return process
+
+    def start(self, background: bool, *files: str) -> subprocess.Popen:
         watch = EndpointWatch(Path(self.identity["endpoint"]))
         try:
-            process = subprocess.Popen([str(self.binary)] + (["--background"] if background else []),
-                                       env=self.environment, stdout=handle, stderr=handle)
-            self.processes.append(process)
-            self.event("launch", pid=process.pid, background=background, log=name)
+            process = self.spawn(*(("--background",) if background else ()), *files)
             watch.wait(process, self.timeout)
         finally:
             watch.close()
@@ -285,6 +308,33 @@ class ProcessCampaign:
         if completed.returncode != 0 or wait_for_exit(process, self.timeout) != 0:
             raise QualificationFailure("Explicit Quit did not exit the visible process normally")
         self.control("status", expected=(3,))
+
+    def termination_signals(self) -> None:
+        """SIGTERM and SIGINT take the normal shutdown path."""
+        for number in (signal.SIGTERM, signal.SIGINT):
+            process = self.start(background=True)
+            process.send_signal(number)
+            code = wait_for_exit(process, self.timeout)
+            self.event("signal-exit", pid=process.pid, signal=number.name, returncode=code)
+            if code != 0:
+                raise QualificationFailure(f"{number.name} did not end the viewer normally")
+            self.control("status", expected=(3,))
+
+    def abandoned_preparation_expires(self) -> None:
+        """A preparation that no stop follows must not block launches for good."""
+        process = self.start(background=True)
+        started = time.monotonic()
+        self.control("prepare-update")
+        while self.control("status").get("state") != "running":
+            if time.monotonic() - started > 40:
+                raise QualificationFailure("An abandoned preparation still blocks launches")
+            time.sleep(1)
+        elapsed = time.monotonic() - started
+        self.event("preparation-expired", elapsed_seconds=round(elapsed, 3))
+        if elapsed < 29:
+            raise QualificationFailure("The preparation lease ended early")
+        self.duplicate_background(process)
+        self.stop(process)
 
     def negative_requests(self) -> None:
         endpoint = Path(self.identity["endpoint"])
@@ -388,72 +438,243 @@ class ProcessCampaign:
         finally:
             self.binary, self.identity = original_binary, original_identity
 
-    def emulated_snap_idle(self) -> None:
-        """Real-time finite warmth check, explicitly outside Snap confinement."""
-        original_environment, original_identity = self.environment, self.identity
-        snap_root = Path(self.private_directory.name) / "snap-fixture"
-        snap_root.mkdir(mode=0o700)
-        self.identity = {}
-        self.configure(snap_root)
-        user_data = snap_root / "revision-data"
-        user_data.mkdir(mode=0o700)
-        user_common = snap_root / "common"
-        user_common.mkdir(mode=0o700)
-        self.environment.update(SNAP_NAME="licasa", SNAP_INSTANCE_NAME="licasa",
-                                SNAP_REVISION="lifecycle-fixture-1", SNAP_USER_DATA=str(user_data),
-                                SNAP_USER_COMMON=str(user_common))
+    def launch_once(self, *arguments: str) -> None:
+        """A launch that hands over to the running copy, or has nothing to do, and exits."""
+        completed = subprocess.run([str(self.binary), *arguments], env=self.environment,
+                                   capture_output=True, timeout=self.timeout)
+        self.event("one-shot-launch", arguments=list(arguments), returncode=completed.returncode,
+                   stdout=completed.stdout.decode(errors="replace"),
+                   stderr=completed.stderr.decode(errors="replace"))
+        if completed.returncode != 0:
+            raise QualificationFailure(f"Launch {arguments} exited {completed.returncode}")
+
+    def await_status(self, condition: Callable[[dict[str, Any]], bool], what: str) -> None:
+        deadline = time.monotonic() + self.timeout
+        while True:
+            # While one copy replaces another, control may report a passing failure.
+            reply = self.control("status", expected=(0, 3, 4, 6, 8, 9))
+            if reply["result"] == "ready" and condition(reply):
+                return
+            if time.monotonic() >= deadline:
+                raise QualificationFailure(f"Timed out waiting for {what}")
+            time.sleep(0.05)
+
+    def expect_running(self, process: subprocess.Popen, seconds: float, failure: str) -> None:
         try:
+            code = process.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            return
+        raise QualificationFailure(f"{failure} (exit {code})")
+
+    def expect_exit(self, process: subprocess.Popen, seconds: float, what: str) -> None:
+        started = time.monotonic()
+        try:
+            code = process.wait(timeout=seconds)
+        except subprocess.TimeoutExpired as error:
+            raise QualificationFailure(f"The {what} did not exit") from error
+        self.event("observed-process-exit", pid=process.pid, returncode=code, what=what,
+                   waited_seconds=round(time.monotonic() - started, 3))
+        if code != 0:
+            raise QualificationFailure(f"The {what} did not exit normally ({code})")
+
+    def emulated_snap_update(self) -> None:
+        """Updates, a revert and removal as snapd lays them out, outside confinement."""
+        original_binary, original_environment, original_identity = (
+            self.binary, self.environment, self.identity)
+        root = Path(self.private_directory.name) / "snap"
+        root.mkdir(mode=0o700)
+        self.identity = {}
+        self.configure(root)
+        base = self.environment
+        mount = root / "apps/licasa"  # stands in for /snap/licasa
+        common = root / "common"
+        common.mkdir(mode=0o700)
+        photo = root / "photo.png"
+        write_png(photo)
+        binaries: dict[str, Path] = {}
+        environments: dict[str, dict[str, str]] = {}
+
+        def user_data(revision: str) -> Path:
+            return root / "user" / revision
+
+        def install(revision: str) -> None:
+            directory = mount / revision
+            (directory / "usr/bin").mkdir(parents=True)
+            (directory / "meta").mkdir()
+            (directory / "meta/snap.yaml").write_text("name: licasa\n")
+            binaries[revision] = Path(shutil.copy2(original_binary, directory / "usr/bin/licasa"))
+            user_data(revision).mkdir(mode=0o700, parents=True, exist_ok=True)
+            environments[revision] = {
+                **base, "SNAP": str(directory), "SNAP_NAME": "licasa",
+                "SNAP_INSTANCE_NAME": "licasa", "SNAP_REVISION": revision,
+                "SNAP_USER_DATA": str(user_data(revision)), "SNAP_USER_COMMON": str(common),
+                "XDG_CONFIG_HOME": str(user_data(revision) / ".config")}
+
+        def switch(revision: str) -> None:
+            """Repoint `current` as snapd does, then launch as that revision."""
+            link = mount / "next"
+            link.symlink_to(revision)
+            link.replace(mount / "current")
+            self.binary, self.environment = binaries[revision], environments[revision]
+
+        def update(previous: str, revision: str) -> None:
+            # snapd copies the previous revision's data before switching.
+            shutil.copytree(user_data(previous), user_data(revision), dirs_exist_ok=True)
+            switch(revision)
+
+        try:
+            install("x1")
+            install("x2")
+            switch("x1")
             self.identity = self.control("identity", headless=True)
+            settings = user_data("x1") / ".config/Sanxchep/Licasa.conf"
+            settings.parent.mkdir(parents=True)
+            settings.write_text("[lifecycle]\nfixture=first-revision\n")
             self.enable_background()
-            started = time.monotonic()
-            process = self.start(background=True)
-            status = self.control("status")
-            if not status.get("backgroundEnabled") or not 0 < status.get("idleRemainingMs", -1) <= 60000:
-                raise QualificationFailure("Snap fixture did not acquire its finite hidden lease")
-            try:
-                process.wait(timeout=max(0.01, 58 - (time.monotonic() - started)))
-            except subprocess.TimeoutExpired:
-                pass
-            else:
-                raise QualificationFailure("Snap fixture exited before its 60-second idle lease")
-            before = self.control("status")
-            self.duplicate_background(process)
-            after = self.control("status")
-            if after["idleRemainingMs"] > before["idleRemainingMs"]:
-                raise QualificationFailure("A background probe extended the hidden idle lease")
-            code = wait_for_exit(process, max(0.01, 70 - (time.monotonic() - started)))
-            elapsed = time.monotonic() - started
-            self.event("emulated-snap-idle-exit", returncode=code, elapsed_seconds=elapsed,
-                       idle_lease_seconds=60, drain_upper_bound_seconds=max(0, elapsed - 60),
-                       confinement="not_tested", store_auto_refresh="not_tested")
-            if code != 0 or not 60 <= elapsed <= 70:
-                raise QualificationFailure("Finite Snap fixture idle/drain deadline failed")
+            shared = common / ".config/Sanxchep/Licasa.conf"
+
+            # A hidden copy of the current revision stays: there is no idle deadline.
+            resident = self.start(background=True)
+            if "fixture=first-revision" not in shared.read_text():
+                raise QualificationFailure("Settings did not move to the shared Snap location")
+            settings.write_text("[lifecycle]\nfixture=stale\n")
+            self.expect_running(resident, 12, "Hidden copy of the current revision exited")
+            self.duplicate_background(resident)
+
+            # After an update the hidden copy leaves on its own and keeps the login start.
+            update("x1", "x2")
+            self.expect_exit(resident, 10 + self.timeout, "superseded hidden copy")
             self.control("status", expected=(3,))
-            entry = user_data / ".config/autostart/licasa-background.desktop"
-            if not entry.is_file():
-                raise QualificationFailure("Idle expiry removed the accepted background startup")
-            consent = user_common / "licasa-background.ini"
+            if not (user_data("x1") / ".config/autostart/licasa-background.desktop").is_file():
+                raise QualificationFailure("The superseded copy removed the background startup")
+
+            # A hidden copy that has not noticed yet gives way to the new launch.
+            switch("x1")
+            old = self.start(background=True)
+            update("x1", "x2")
+            new = self.spawn(str(photo))
+            self.expect_exit(old, self.timeout, "predecessor of the new launch")
+            self.await_status(lambda reply: reply["pid"] == new.pid and reply["visibleWindows"] >= 1,
+                              "the updated copy to show the photo")
+            self.control("quit")
+            self.expect_exit(new, self.timeout, "updated copy")
+
+            # A busy old copy takes the new file while snapd keeps its revision.
+            switch("x1")
+            old = self.start(False, str(photo))
+            self.await_status(lambda reply: reply["visibleWindows"] >= 1, "a visible window")
+            update("x1", "x2")
+            self.launch_once(str(photo))
+            self.await_status(lambda reply: reply["pid"] == old.pid and reply["visibleWindows"] >= 2,
+                              "the busy copy to open the new file")
+
+            # Once snapd removes that revision, a launch gets a window of its own instead.
+            (mount / "x1/meta/snap.yaml").unlink()
+            self.launch_once("--background")
+            separate = self.spawn(str(photo))
+            self.expect_running(separate, 3, "The launch beside a removed revision left no window")
+            reply = self.control("status")
+            if reply["pid"] != old.pid or reply["visibleWindows"] != 2:
+                raise QualificationFailure("The separate window disturbed the old copy")
+            if "Opening in a separate window" not in separate.log_path.read_text(errors="replace"):
+                raise QualificationFailure("The separate window did not record why")
+
+            # That window does not stand in for the background copy once the old one has gone.
+            self.control("quit")
+            self.expect_exit(old, self.timeout, "busy predecessor")
+            resident = self.start(background=True)
+            separate.send_signal(signal.SIGTERM)
+            self.expect_exit(separate, self.timeout, "separate window")
+
+            # Removal: the hidden copy leaves on its own.
+            shutil.rmtree(mount)
+            self.binary = original_binary  # control from outside the removed snap
+            self.expect_exit(resident, 10 + self.timeout, "copy of a removed snap")
+            self.control("status", expected=(3,))
+            if "fixture=first-revision" not in shared.read_text():
+                raise QualificationFailure("A later revision's stale settings replaced shared ones")
+
+            # A revert restores an older revision's data; an opt-out made since still wins.
+            consent = common / "licasa-background.ini"
             before = consent.read_text()
             if before.count("enabled=true") != 1:
                 raise QualificationFailure("Snap fixture has no single persistent common opt-in")
             consent.write_text(before.replace("enabled=true", "enabled=false"))
-            restored = snap_root / "restored-old-revision-data"
-            restored.mkdir(mode=0o700)
-            self.environment.update(SNAP_REVISION="lifecycle-restored-revision",
-                                    SNAP_USER_DATA=str(restored))
+            shutil.rmtree(user_data("x1"))
+            install("x1")
+            switch("x1")
             self.enable_background()
-            completed = subprocess.run([str(self.binary), "--background"], env=self.environment,
-                                       capture_output=True, timeout=self.timeout)
-            self.event("emulated-snap-restored-revision-opt-out", returncode=completed.returncode,
-                       stdout=completed.stdout.decode(errors="replace"),
-                       stderr=completed.stderr.decode(errors="replace"),
-                       consent_sha256=sha256(consent), snapd_revert="not_tested")
-            if completed.returncode != 0 or "enabled=true" in consent.read_text():
+            self.launch_once("--background")
+            self.event("emulated-snap-restored-revision-opt-out", consent_sha256=sha256(consent),
+                       snapd_revert="not_tested")
+            if "enabled=true" in consent.read_text():
                 raise QualificationFailure("Restored revision resurrected an opted-out background")
             self.control("status", expected=(3,))
-            restored_entry = restored / ".config/autostart/licasa-background.desktop"
-            if restored_entry.exists():
+            if (user_data("x1") / ".config/autostart/licasa-background.desktop").exists():
                 raise QualificationFailure("Restored owned startup survived common opt-out")
+            self.event("emulated-snap-update", result="passed", confinement="not_tested",
+                       store_auto_refresh="not_tested")
+        finally:
+            self.binary, self.environment, self.identity = (
+                original_binary, original_environment, original_identity)
+
+    def selection_opens_completely(self) -> None:
+        """Every file of a selection gets a window, with and without a running copy."""
+        original_environment, original_identity = self.environment, self.identity
+        root = Path(self.private_directory.name) / "selection"
+        root.mkdir(mode=0o700)
+        self.identity = {}
+        self.configure(root)
+        try:
+            self.identity = self.control("identity", headless=True)
+            photos = [root / f"photo {number}.png" for number in range(6)]
+            for photo in photos:
+                write_png(photo)
+            files = [str(photo) for photo in photos]
+
+            def windows(count: int) -> None:
+                self.await_status(lambda reply: reply["visibleWindows"] == count,
+                                  f"{count} windows for the selection")
+
+            def quit_copy(process: subprocess.Popen) -> None:
+                self.control("quit")
+                self.expect_exit(process, self.timeout, "copy holding the selection")
+
+            # Nothing running, and one process for each file, as some launchers start them.
+            launches = [self.spawn(name) for name in files]
+            windows(len(files))
+            pid = self.control("status")["pid"]
+            copy = next((launch for launch in launches if launch.pid == pid), None)
+            if copy is None:
+                raise QualificationFailure("No separate launch became the running copy")
+            for launch in launches:
+                if launch is not copy:
+                    self.expect_exit(launch, self.timeout, "launch that handed over its file")
+            # One launch of several files, handed to the running copy.
+            self.launch_once(*files)
+            windows(2 * len(files))
+            quit_copy(copy)
+
+            # Nothing running, and one launch with every file.
+            copy = self.spawn(*files)
+            windows(len(files))
+            quit_copy(copy)
+
+            # A hidden background copy takes separate launches. It needs a profile that has not
+            # yet recorded background mode as off.
+            (root / "background").mkdir(mode=0o700)
+            self.identity = {}
+            self.configure(root / "background")
+            self.identity = self.control("identity", headless=True)
+            self.enable_background()
+            resident = self.start(background=True)
+            for launch in [self.spawn(name) for name in files]:
+                self.expect_exit(launch, self.timeout, "launch beside the background copy")
+            windows(len(files))
+            if self.control("status")["pid"] != resident.pid:
+                raise QualificationFailure("The selection replaced the background copy")
+            quit_copy(resident)
+            self.event("selection-opens-completely", result="passed", files=len(files))
         finally:
             self.environment, self.identity = original_environment, original_identity
 
@@ -528,7 +749,7 @@ class ProcessCampaign:
         self.event("seed-complete", seed=seed, operations=operations,
                    action_counts=counts, prepared_at_end=prepared)
 
-    def run(self, seeds: list[int], operations: int, snap_idle: bool = False) -> None:
+    def run(self, seeds: list[int], operations: int) -> None:
         self.private_directory = tempfile.TemporaryDirectory(prefix="licasa-lc-")
         self.configure(Path(self.private_directory.name))
         self.identity = self.control("identity", headless=True)
@@ -548,12 +769,14 @@ class ProcessCampaign:
         self.negative_requests()
         self.prepared_launch_is_blocked(process)
         self.stop(process)
+        self.termination_signals()
+        self.abandoned_preparation_expires()
         for seed in seeds:
             self.seed(seed, operations)
         self.generation_successor()
         self.visible_busy_and_explicit_quit()
-        if snap_idle:
-            self.emulated_snap_idle()
+        self.selection_opens_completely()
+        self.emulated_snap_update()
 
     def cleanup(self) -> None:
         # Outcome is written before cleanup. These actions cannot qualify stop.
@@ -579,17 +802,21 @@ class ProcessCampaign:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path,
-                        help="New evidence directory; existing output is never overwritten")
+    parser.add_argument("--output", type=Path,
+                        help="New evidence directory; existing output is never overwritten. "
+                             "Without it the evidence is temporary.")
     parser.add_argument("--seeds", nargs="+", type=int, default=list(DEFAULT_SEEDS))
     parser.add_argument("--operations", type=int, default=100)
     parser.add_argument("--timeout", type=float, default=10.0)
-    parser.add_argument("--emulated-snap-idle", action="store_true",
-                        help="Also observe a real 60-second lease; no confinement/Store claim")
     args = parser.parse_args()
     if args.operations < 1 or not 0 < args.timeout <= 120:
         parser.error("operations must be positive and timeout must be in (0, 120]")
-    args.output.mkdir(parents=True, exist_ok=False)
+    temporary = None
+    if args.output is None:
+        temporary = tempfile.TemporaryDirectory(prefix="licasa-lc-report-")
+        args.output = Path(temporary.name)
+    else:
+        args.output.mkdir(parents=True, exist_ok=False)
     campaign = ProcessCampaign(args.binary, args.output, args.timeout)
     report: dict[str, Any] = {
         "schema_version": 1, "scope": "isolated-source-process-lifecycle",
@@ -604,7 +831,7 @@ def main() -> None:
         "result": "failed",
     }
     try:
-        campaign.run(args.seeds, args.operations, args.emulated_snap_idle)
+        campaign.run(args.seeds, args.operations)
         report.update(result="passed", identity=campaign.identity)
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"
@@ -612,7 +839,14 @@ def main() -> None:
         report["events_before_cleanup"] = len(campaign.trace)
         (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         campaign.cleanup()
-    print(json.dumps({"result": report["result"], "report": str(args.output / "report.json")}))
+    summary = {"result": report["result"]}
+    if temporary is None:
+        summary["report"] = str(args.output / "report.json")
+    if "error" in report:
+        summary["error"] = report["error"]
+    print(json.dumps(summary))
+    if temporary is not None:
+        temporary.cleanup()
     if report["result"] != "passed":
         raise SystemExit(1)
 

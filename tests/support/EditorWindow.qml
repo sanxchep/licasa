@@ -40,6 +40,8 @@ Main {
         signal sizeEstimateReady(url sourceUrl, int requestId, int byteCount, string errorMessage, QtObject requestOwner)
         signal saveCompleted(url sourceUrl, url destinationUrl, QtObject requestOwner)
         signal saveFailed(url sourceUrl, string message, QtObject requestOwner)
+        signal saveCancelled(url sourceUrl, QtObject requestOwner)
+        signal frameSaveCancelled(url sourceUrl, QtObject requestOwner)
         signal frameSaveCompleted(url sourceUrl, url destinationUrl, QtObject requestOwner)
         signal frameSaveFailed(url sourceUrl, string message, QtObject requestOwner)
         property var pending: null
@@ -76,6 +78,7 @@ Main {
         function currentWindowGeometry(window) {
             return { x: window.x, y: window.y, width: window.width, height: window.height }
         }
+        function setWindowGeometry(window, x, y, width, height) { return false }
         function windowDevicePixelRatio(window) { return 1 }
         function traceZoom(phase, scale) {}
         function releaseWindowResources(window) {}

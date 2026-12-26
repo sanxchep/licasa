@@ -815,7 +815,10 @@ std::optional<QString> sameBasenameMovie(const QFileInfo& still)
 {
     const QDir directory = still.dir();
     const QString base = still.completeBaseName();
-    for (const QString& extension : {QStringLiteral("MOV"), QStringLiteral("mov")}) {
+    for (const QString& extension :
+         {QStringLiteral("MOV"), QStringLiteral("mov"), QStringLiteral("MOv"),
+          QStringLiteral("MoV"), QStringLiteral("Mov"), QStringLiteral("mOV"),
+          QStringLiteral("mOv"), QStringLiteral("moV")}) {
         const QString candidate = directory.filePath(base + QLatin1Char('.') + extension);
         const QFileInfo movie(candidate);
         if (movie.exists() && movie.isFile()) {

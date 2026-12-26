@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as Controls
 import QtTest
 import "../qml"
 import "support"
@@ -15,7 +16,11 @@ Item {
         property var windows: []
         function cleanup() {
             tryCompare(testImageSaveService, "busy", false, 10000)
-            for (const main of windows) { main.clearImageState(); main.destroy() }
+            for (const main of windows) main.clearImageState()
+            // Deliver queued window events while the windows are still whole: one handed to
+            // destroy() keeps receiving them, and its bindings then read null.
+            wait(0)
+            for (const main of windows) main.destroy()
             windows = []
             testPreviewRequests.reset()
         }
@@ -130,6 +135,30 @@ Item {
             waitForRendering(grid)
             verify(testEditor.screenshot(main, data.tag + "-crop-active"))
         }
+        // Opening the panel reloads the photo to warm up the GPU while it moves.
+        // The copy that fades out must move along, not stay behind as a double.
+        function test_openingEditorKeepsTheReloadOnTheStage() {
+            const main = window(true)
+            main.editPanelOpen = false
+            main.loadImageUrl(testEditor.image("panel-motion.png", 1600, 1200), true)
+            const viewport = findChild(main, "imageViewport")
+            tryCompare(viewport, "imageStatus", Image.Ready, 10000)
+            tryCompare(viewport, "fadingImageSlot", -1)
+            tryCompare(main, "editorSourceAvailable", true)
+            main.smoothMenuMotionEnabled = true
+            main.setEditPanelOpen(true)
+            tryVerify(function() { return viewport.fadingImageSlot >= 0 }, 5000)
+            const stage = findChild(viewport, "imageStage")
+            const outgoing = findChild(viewport, "staticImage" + "ABC"[viewport.fadingImageSlot])
+            main.panX += 40
+            const expected = stage.mapToItem(viewport, 0, 0)
+            const actual = outgoing.mapToItem(viewport, 0, 0)
+            fuzzyCompare(actual.x, expected.x, 0.01)
+            fuzzyCompare(actual.y, expected.y, 0.01)
+            fuzzyCompare(outgoing.width, stage.width, 0.01)
+            fuzzyCompare(outgoing.height, stage.height, 0.01)
+        }
+
         function test_cropFooterCommitsOrCancelsDraft_data() {
             const rows = []
             for (const key of [0, Qt.Key_Return, Qt.Key_Space])
@@ -263,8 +292,17 @@ Item {
             tryVerify(function() { return loader.item !== null }, 5000)
             const dialog = loader.item
             verify(dialog.visible)
+            // Only a file that would be replaced is asked about.
+            const replaces = testEditor.exists(destination)
             dialog.selectedFile = destination
             dialog.accepted()
+            compare(dialog.confirmationPending, replaces)
+            if (replaces) {
+                tryCompare(dialog.confirmation, "visible", true)
+                tryCompare(dialog.confirmation, "opened", true)
+                verify(testEditor.press(dialog.confirmation.standardButton(Controls.Dialog.Save)))
+                tryCompare(dialog.confirmation, "visible", false)
+            }
             dialog.close()
         }
         function test_everyAdjustmentReachesTheCorrectModelAndSave_data() {
@@ -615,6 +653,553 @@ Item {
             compare(main.editorExposure, .3); verify(main.editorSourceChanged)
             main.loadImageUrl(source, true)
             tryCompare(main, "editorSourceChanged", false)
+        }
+        function navigationWindow(source) {
+            const main = window(true)
+            main.editPanelOpen = false
+            main.formatSupport = testFormatSupport
+            main.imageSaveService = testImageSaveService
+            main.loadImageUrl(source, true)
+            compare(main.fullScreenMode, true)
+            tryCompare(findChild(main, "imageViewport"), "imageStatus", Image.Ready, 10000)
+            return main
+        }
+        function test_customRatioEditorYieldsToOtherChoices() {
+            const main = realWindow(testEditor.image("custom-then-preset.png", 120, 80))
+            findChild(main, "editorMenuButton").parent.activateTool("crop")
+            const custom = findChild(main, "editorCustomAspectChip")
+            // Repeater delegates are visual children only, so look in the grid.
+            const square = Array.prototype.find.call(findChild(main, "editorCropRatioGrid").children,
+                function(tile) { return tile.objectName === "editorCropRatio_square" })
+            const fields = findChild(main, "editorCustomAspectFields")
+            verify(square)
+            verify(testEditor.press(custom))
+            tryCompare(fields, "visible", true)
+
+            verify(testEditor.press(square))
+            compare(main.cropAspectPreset, "square")
+            compare(square.checked, true)
+            compare(custom.checked, false)
+            compare(fields.visible, false)
+
+            // Leaving crop mode retires the editor too.
+            verify(testEditor.press(custom))
+            tryCompare(fields, "visible", true)
+            main.cancelCropMode()
+            compare(main.editorCropMode, false)
+            tryCompare(fields, "visible", false)
+            compare(custom.checked, false)
+        }
+        function test_customCropRatioThroughFields_data() {
+            const decimal = Qt.locale().decimalPoint
+            const rows = []
+            for (const action of ["click", "enter-width", "enter-height"])
+                rows.push({tag: "decimal-" + action, action: action, width: "1" + decimal + "5", height: "1", ratio: 1.5})
+            rows.push(
+                {tag: "integer", action: "click", width: "7", height: "5", ratio: 1.4},
+                {tag: "grouped-integer", action: "click", width: "1" + Qt.locale().groupSeparator + "234", height: "1000", ratio: 1.234},
+                {tag: "three-decimals", action: "click", width: "1" + decimal + "125", height: "1", ratio: 1.125},
+                {tag: "lower-value-bound", action: "click", width: "0" + decimal + "01", height: "0" + decimal + "01", ratio: 1},
+                {tag: "upper-value-bound", action: "click", width: "9999", height: "9999", ratio: 1},
+                {tag: "image-ratio-bound", action: "click", width: "50", height: "1", ratio: 50}
+            )
+            for (const [tag, width, fieldAccepts] of [
+                ["empty", "", false],
+                ["zero", "0", false],
+                ["malformed", "1" + decimal + "5" + decimal + "2", false],
+                ["too-precise", "1" + decimal + "2345", false],
+                ["below-minimum", "0" + decimal + "009", false],
+                ["above-maximum", "10000", false],
+                ["too-wide", "51", true]
+            ]) {
+                rows.push({tag: tag, action: "invalid", width: width, height: "1", fieldAccepts: fieldAccepts})
+            }
+            return rows
+        }
+        function test_customCropRatioThroughFields(data) {
+            const main = realWindow(testEditor.image("custom-ratio-" + data.tag + ".png", 120, 120))
+            const editor = findChild(main, "editorMenuButton").parent
+            editor.activateTool("crop")
+            verify(testEditor.press(findChild(main, "editorStartCropButton")))
+            compare(main.editorCropMode, true)
+            main.updateDraftCrop(.1, .2, .6, .5)
+            const originalDraft = [main.draftCropX, main.draftCropY, main.draftCropWidth, main.draftCropHeight]
+            const originalEdit = JSON.stringify(main.editorEditValues())
+            const ratioSpy = spy(editor, "customCropAspectRatioRequested")
+            verify(testEditor.press(findChild(main, "editorCustomAspectChip")))
+
+            const width = findChild(main, "customAspectWidthInput")
+            const height = findChild(main, "customAspectHeightInput")
+            const apply = findChild(main, "editorApplyCustomAspectChip")
+            tryCompare(main, "activeFocusItem", width)
+            type(main, height, data.height)
+            if (data.action === "invalid") {
+                // Paste the candidate as a unit. A validator can reject part
+                // of typed input and leave a valid prefix in the field.
+                width.forceActiveFocus()
+                width.selectAll()
+                testEditor.key(main, Qt.Key_Backspace)
+                testEditor.clipboard(data.width)
+                if (data.width.length > 0)
+                    testEditor.key(main, Qt.Key_V, Qt.ControlModifier)
+            } else {
+                type(main, width, data.width)
+            }
+            const widthAccepted = width.acceptableInput
+            const heightAccepted = height.acceptableInput
+            const applyEnabled = apply.enabled
+            const inputText = width.text
+            if (data.action === "click" || data.action === "invalid") {
+                editor.revealFocusedItem(apply)
+                verify(waitForRendering(apply))
+                mouseClick(apply)
+            }
+            if (data.action !== "click") {
+                const field = data.action === "enter-height" ? height : width
+                field.forceActiveFocus()
+                testEditor.key(main, data.action === "enter-height" ? Qt.Key_Enter : Qt.Key_Return)
+            }
+            const received = ratioSpy.count ? ratioSpy.signalArguments[0][0] : 0
+            console.info("custom crop ratio " + data.tag + " Qt locale=" + Qt.locale().name
+                         + " validators=" + width.validator.locale + "/" + height.validator.locale
+                         + " width=" + inputText + " acceptable=" + widthAccepted + "/" + heightAccepted
+                         + " Apply=" + applyEnabled + " ratio=" + received + " draftActive=" + main.editorCropMode)
+            compare(width.validator.locale, Qt.locale().name)
+            compare(height.validator.locale, width.validator.locale)
+            compare(heightAccepted, true)
+            if (data.action === "invalid") {
+                compare(widthAccepted, data.fieldAccepts)
+                compare(applyEnabled, false)
+                compare(ratioSpy.count, 0)
+                compare(main.editorCropMode, true)
+                compare(main.cropAspectPreset, "free")
+                compare([main.draftCropX, main.draftCropY, main.draftCropWidth, main.draftCropHeight], originalDraft)
+                compare(JSON.stringify(main.editorEditValues()), originalEdit)
+            } else {
+                compare(widthAccepted, true)
+                compare(applyEnabled, true)
+                compare(ratioSpy.count, 1)
+                fuzzyCompare(received, data.ratio, 0.000001)
+                compare(main.cropAspectPreset, "custom")
+                compare(main.editorCropMode, true)
+                fuzzyCompare(main.draftCropWidth / main.draftCropHeight, data.ratio, 0.000001)
+            }
+        }
+        function test_saveRefusedWhileAnotherWindowSaves_data() {
+            return [{ tag: "copy-dialog", dialog: true }, { tag: "shortcut-save", dialog: false }]
+        }
+        function test_saveRefusedWhileAnotherWindowSaves(data) {
+            // The save service is shared. A request that was already past its
+            // picker or confirmation must not vanish while another window saves.
+            const source = testEditor.image("busy-elsewhere/source.png")
+            const first = testEditor.destination("busy-elsewhere/first.png")
+            const refused = testEditor.destination("busy-elsewhere/refused.png")
+            const digest = testEditor.digest(source)
+            const owner = navigationWindow(source)
+            const other = navigationWindow(source)
+            other.editorExposure = 0.4
+            if (data.dialog)
+                other.openSaveAsDialog(true)
+            verify(testEditor.holdProcessing())
+            try {
+                owner.saveEditedImage(first)
+                compare(testImageSaveService.busy, true)
+                if (data.dialog)
+                    chooseFile(other, refused)
+                else
+                    other.saveCurrentImage()
+                const results = findChild(other, "notificationCenter").notifications.filter(function(entry) {
+                    return entry.operationKey === "save"
+                })
+                compare(results.length, 1)
+                compare(results[0].category, "error")
+                compare(results[0].title, "Image could not be saved")
+                compare(results[0].detail, "Another image is still being saved.")
+                compare(other.editorSaveStatus, "Another image is still being saved.")
+                // The unsaved draft keeps this window from closing over it.
+                other.close()
+                verify(other.visible)
+            } finally {
+                testEditor.releaseProcessing()
+            }
+            tryCompare(testImageSaveService, "busy", false, 10000)
+            verify(testEditor.exists(first))
+            verify(!testEditor.exists(refused))
+            compare(testEditor.digest(source), digest)
+            compare(other.editorExposure, 0.4)
+        }
+        function test_colorManagementSettingReachesEveryWindow() {
+            const first = window(false)
+            const second = window(false)
+            // Shared as in the application. The window destroyed last owns it.
+            first.viewerPreferences = second.viewerPreferences
+            second.viewerPreferences.colorManagedRenderingEnabled = false
+            verify(first.renderedProviderSource.indexOf("&cm=0") >= 0, first.renderedProviderSource)
+            verify(second.renderedProviderSource.indexOf("&cm=0") >= 0, second.renderedProviderSource)
+            second.viewerPreferences.colorManagedRenderingEnabled = true
+            verify(first.renderedProviderSource.indexOf("&cm=1") >= 0, first.renderedProviderSource)
+        }
+        function test_hiddenWindowShowsARefusedOpen() {
+            const main = window(false)
+            main.formatSupport = testFormatSupport
+            findChild(main, "imageViewport").sourceOverride = ""
+            // As closing to the background does it.
+            main.clearImageState()
+            main.visible = false
+            verify(!main.hasAssignedImage())
+            main.loadImageUrl(testEditor.destination("missing.png"))
+            tryCompare(main, "visible", true)
+            compare(findChild(main, "imageViewport").externalOpenFailed, true)
+        }
+        function test_localhostFileUrlOpens() {
+            const source = String(testEditor.image("localhost.png"))
+            const main = navigationWindow(source.replace("file:///", "file://localhost/"))
+            compare(String(main.residentImageUrl), source)
+        }
+        // A wheel tick past the largest scale must not stop the zoom under way.
+        function test_zoomTickAtTheLimitKeepsTheRunningZoom() {
+            const main = navigationWindow(testEditor.image("zoom-limit.png"))
+            tryVerify(function() { return main.hasImage() }, 5000)
+            main.zoomByFactor(10000, 700, 550)
+            // Still under way when the next tick, past the largest scale, arrives.
+            verify(main.currentScale < main.maxScale)
+            main.zoomByFactor(2, 700, 550)
+            tryCompare(main, "currentScale", main.maxScale, 5000)
+        }
+        function test_fullscreenFitFollowsLateViewportSize() {
+            // A window that has its final size when first shown (nested KWin)
+            // sizes the viewport after the photo is ready, with no window resize.
+            const source = testEditor.image("late-viewport.png", 1600, 1200)
+            const main = window(true)
+            main.editPanelOpen = false
+            main.imageSaveService = testImageSaveService
+            if (!main.fullScreenMode)
+                main.setFullScreenState(true)
+            tryCompare(main, "fullScreenMode", true)
+            const viewport = findChild(main, "imageViewport")
+            main.loadImageUrl(source, true)
+            tryCompare(viewport, "imageStatus", Image.Ready, 10000)
+            viewport.anchors.fill = undefined
+            viewport.width = 0
+            viewport.height = 0
+            main.resetFullscreenView()
+            verify(main.fitMode)
+            // A one-pixel content area: the photo fits at one pixel wide.
+            const tiny = main.currentScale
+            compare(tiny, main.fitScaleFor(main.fitPadding))
+            viewport.anchors.fill = viewport.parent
+            tryCompare(viewport, "width", main.width)
+            tryCompare(viewport, "height", main.height)
+            verify(main.currentScale > tiny * 10)
+            compare(main.currentScale, main.fitScaleFor(main.fitPadding))
+        }
+        function presentsCurrentRequest(viewport) {
+            return decodeURIComponent(viewport.activeRequestKey) === decodeURIComponent(viewport.requestKey())
+        }
+        function verifyDisplayed(main, filename, color) {
+            const viewport = findChild(main, "imageViewport")
+            tryCompare(findChild(main, "infoOverlays"), "currentFileName", filename)
+            tryVerify(function() {
+                const point = viewport.mapToItem(null,
+                    (viewport.visibleImageLeft + viewport.visibleImageRight) / 2,
+                    (viewport.visibleImageTop + viewport.visibleImageBottom) / 2)
+                return Qt.colorEqual(testEditor.windowPixel(main, point), color)
+            }, 5000, "Expected rendered pixels from " + filename + " (" + color + ")")
+        }
+        function test_failedFullscreenNavigationCannotEditOrSaveUnseenFile() {
+            const a = testEditor.image("failed-navigation/A.png", 97, 61, false, "#cc2233")
+            const b = testEditor.damagedImage("failed-navigation/B.png")
+            const aDigest = testEditor.digest(a)
+            const bDigest = testEditor.digest(b)
+            const main = navigationWindow(a)
+            const viewport = findChild(main, "imageViewport")
+            const failure = spy(viewport, "imageRequestFailed")
+            const failedSave = spy(testImageSaveService, "saveFailed")
+            const completed = spy(testImageSaveService, "saveCompleted")
+            verify(!testEditor.decodedInfo(b).valid)
+            compare(String(testFormatSupport.adjacentImage(a, 1)), String(b))
+            verifyDisplayed(main, "A.png", "#cc2233")
+            testEditor.key(main, Qt.Key_Right)
+            tryVerify(function() { return failure.count > 0 && !main.browseAwaitingFrame }, 10000)
+            verifyDisplayed(main, "A.png", "#cc2233")
+            compare(main.currentFileName, "B.png")
+            const launcher = findChild(main, "editorMenuButton")
+            testEditor.key(main, Qt.Key_E)
+            testEditor.key(main, Qt.Key_S, Qt.ControlModifier)
+            testEditor.key(main, Qt.Key_S, Qt.ControlModifier | Qt.ShiftModifier)
+            compare(main.editPanelOpen, false)
+            compare(launcher.visible, false)
+            compare(main.fileDialogVisible, false)
+            compare(main.pendingCopyIntent, null)
+            compare(findChild(main, "saveDialogLoader").active, false)
+            compare(failedSave.count + completed.count, 0)
+            const notice = findChild(main, "notificationCenter")
+            compare(notice.toastCategory, "error")
+            verify(notice.toastDetail.indexOf("B.png") >= 0)
+            compare(testEditor.digest(a), aDigest)
+            compare(testEditor.digest(b), bDigest)
+
+            // The failed selection still anchors browsing. Returning to A must
+            // make the editor available again, even though its name never changed.
+            testEditor.key(main, Qt.Key_Left)
+            tryCompare(main, "currentFileName", "A.png")
+            tryCompare(launcher, "visible", true)
+            verifyDisplayed(main, "A.png", "#cc2233")
+            testEditor.key(main, Qt.Key_E)
+            type(main, input(main, "Exposure"), "30")
+            testEditor.key(main, Qt.Key_Enter)
+            verify(testEditor.press(findChild(main, "editorSaveCopyButton")))
+            const destination = testEditor.destination("failed-navigation-recovered.png")
+            chooseFile(main, destination)
+            tryCompare(completed, "count", 1, 10000)
+            compare(failedSave.count, 0)
+            compare(String(completed.signalArguments[0][0]), String(a))
+            verify(testEditor.matchesEdits(a, destination, {exposure: .3}))
+            compare(testEditor.digest(a), aDigest)
+            compare(testEditor.digest(b), bDigest)
+            console.info("failed load: no save for B; unchanged A/B SHA-256=" + aDigest
+                         + "," + bDigest + "; recovered A copy " + testEditor.digest(destination))
+        }
+
+        function test_successfulFullscreenNavigationSavesBAndKeepsPeerIndependent() {
+            const a = testEditor.image("good-navigation/A.png", 97, 61, false, "#cc2233")
+            const b = testEditor.image("good-navigation/B.png", 87, 71, false, "#2255bb")
+            const peerSource = testEditor.image("good-navigation/D.png", 83, 53, false, "#338844")
+            const bBefore = testEditor.copy(b, "good-navigation-b-before.png")
+            const aDigest = testEditor.digest(a)
+            const bDigest = testEditor.digest(b)
+            const peerDigest = testEditor.digest(peerSource)
+            const peer = navigationWindow(peerSource)
+            verifyDisplayed(peer, "D.png", "#338844")
+            testEditor.key(peer, Qt.Key_E)
+            type(peer, input(peer, "Exposure"), "20")
+            testEditor.key(peer, Qt.Key_Enter)
+            const main = navigationWindow(a)
+            verifyDisplayed(main, "A.png", "#cc2233")
+            testEditor.key(main, Qt.Key_Right)
+            verifyDisplayed(main, "B.png", "#2255bb")
+            testEditor.key(main, Qt.Key_E)
+            type(main, input(main, "Exposure"), "30")
+            testEditor.key(main, Qt.Key_Enter)
+            const completed = spy(testImageSaveService, "saveCompleted")
+            const failed = spy(testImageSaveService, "saveFailed")
+            const save = findChild(main, "editorSaveButton")
+            const no = findChild(main, "editorOverwriteNoButton")
+            const yes = findChild(main, "editorOverwriteYesButton")
+            verify(save.enabled)
+            verify(testEditor.press(save))
+            tryCompare(main, "activeFocusItem", no)
+            verify(testEditor.press(no))
+            compare(testEditor.digest(b), bDigest)
+            verify(testEditor.press(save))
+            verify(testEditor.holdProcessing())
+            verify(testEditor.press(yes))
+            tryCompare(testImageSaveService, "busy", true)
+            compare(testEditor.digest(b), bDigest)
+            compare(peer.editorExposure, .2)
+            testEditor.releaseProcessing()
+            tryCompare(completed, "count", 1, 10000)
+            compare(failed.count, 0)
+            compare(String(completed.signalArguments[0][0]), String(b))
+            compare(String(completed.signalArguments[0][1]), String(b))
+            compare(completed.signalArguments[0][2], main)
+            verify(testEditor.digest(b) !== bDigest)
+            verify(testEditor.matchesEdits(bBefore, b, {exposure: .3}))
+            compare(testEditor.digest(a), aDigest)
+            compare(testEditor.digest(peerSource), peerDigest)
+            compare(peer.editorExposure, .2)
+            compare(peer.displayedFileName, "D.png")
+            const peerDestination = testEditor.destination("good-navigation-peer-copy.png")
+            peer.requestActivate()
+            tryCompare(peer, "active", true)
+            verify(testEditor.press(findChild(peer, "editorSaveCopyButton")))
+            chooseFile(peer, peerDestination)
+            tryCompare(completed, "count", 2, 10000)
+            compare(failed.count, 0)
+            compare(String(completed.signalArguments[1][0]), String(peerSource))
+            compare(String(completed.signalArguments[1][1]), String(peerDestination))
+            compare(completed.signalArguments[1][2], peer)
+            verify(testEditor.matchesEdits(peerSource, peerDestination, {exposure: .2}))
+            compare(testEditor.digest(peerSource), peerDigest)
+            compare(main.displayedFileName, "B.png")
+            console.info("successful navigation: B SHA-256 " + bDigest + " -> " + testEditor.digest(b)
+                         + "; A " + aDigest + "; D " + peerDigest
+                         + "; D copy " + testEditor.digest(peerDestination))
+        }
+        function test_lateFullscreenNavigationCannotRetargetC() {
+            const a = testEditor.image("late-navigation/A.png", 97, 61, false, "#cc2233")
+            const b = testEditor.image("late-navigation/B.png", 87, 71, false, "#2255bb")
+            const c = testEditor.image("late-navigation/C.png", 83, 53, false, "#6655bb")
+            const hashes = [a, b, c].map(function(url) { return testEditor.digest(url) })
+            const main = navigationWindow(a)
+            const viewport = findChild(main, "imageViewport")
+            viewport.sourceOverride = Qt.binding(function() {
+                return main.currentFileName === "B.png"
+                    ? "image://previewtest/late-B?licasa_stage=full" : ""
+            })
+            verifyDisplayed(main, "A.png", "#cc2233")
+            testEditor.key(main, Qt.Key_Right)
+            tryCompare(main, "currentFileName", "B.png")
+            let requestId = 0
+            tryVerify(function() {
+                const request = testPreviewRequests.requests().find(function(entry) {
+                    return entry.source.indexOf("late-B") >= 0 && !entry.finished
+                })
+                if (!request) return false
+                requestId = request.id
+                return true
+            })
+            verify(testPreviewRequests.holdAfterCancel(requestId))
+            verifyDisplayed(main, "A.png", "#cc2233")
+            // Arrow repeats are queued until a frame. Supersede the held request
+            // at the same window's replacement entry point used by navigation.
+            main.loadImageUrl(c, true)
+            verifyDisplayed(main, "C.png", "#6655bb")
+            // C's first preview has the smaller browsing size. Its frame ends the
+            // browse step and C is asked for again at the size a photo at rest
+            // gets. Take the key once the viewport presents that request.
+            tryVerify(function() {
+                return !main.browseAwaitingFrame && !main.browseBurstActive
+                    && !viewport.decodePending && presentsCurrentRequest(viewport)
+            }, 5000, "C presented at its at-rest preview size")
+            const currentRequest = viewport.activeRequestKey
+            verify(currentRequest.indexOf("C.png") >= 0, currentRequest)
+            tryVerify(function() {
+                return testPreviewRequests.requests().some(function(entry) {
+                    return entry.id === requestId && entry.cancelled && !entry.finished
+                })
+            })
+            verify(testPreviewRequests.release(requestId, false))
+            tryVerify(function() {
+                return testPreviewRequests.requests().some(function(entry) {
+                    return entry.id === requestId && entry.finished
+                })
+            })
+            verifyDisplayed(main, "C.png", "#6655bb")
+            compare(viewport.activeRequestKey, currentRequest)
+
+            testEditor.key(main, Qt.Key_E)
+            type(main, input(main, "Exposure"), "30")
+            testEditor.key(main, Qt.Key_Enter)
+            testEditor.key(main, Qt.Key_4, Qt.ControlModifier)
+            const completed = spy(testImageSaveService, "saveCompleted")
+            const failed = spy(testImageSaveService, "saveFailed")
+            const exportButton = findChild(main, "editorExportButton")
+            verify(exportButton.enabled)
+            verify(testEditor.press(exportButton))
+            const destination = testEditor.destination("late-navigation-export.png")
+            chooseFile(main, destination)
+            tryCompare(completed, "count", 1, 10000)
+            compare(failed.count, 0)
+            compare(String(completed.signalArguments[0][0]), String(c))
+            compare(String(completed.signalArguments[0][1]), String(destination))
+            compare(completed.signalArguments[0][2], main)
+            verify(testEditor.matchesEdits(c, destination, {exposure: .3}))
+            compare([a, b, c].map(function(url) { return testEditor.digest(url) }), hashes)
+            compare(main.displayedFileName, "C.png")
+            console.info("late B: A/B/C SHA-256 " + hashes.join(",")
+                         + "; C export " + testEditor.digest(destination))
+        }
+        function test_copyAndExportStopMotionPlayback() {
+            // A playing Motion Photo holds the processing gate that a copy or
+            // export waits for; choosing the destination must stop it first.
+            const source = testEditor.image("motion-copy-source.jpg")
+            const digest = testEditor.digest(source)
+            const main = realWindow(source)
+            const playback = Qt.createQmlObject(
+                'import QtQuick; QtObject { property bool available: true; property bool active: true; '
+                + 'property int stopCalls: 0; function stop() { stopCalls += 1 } }', main)
+            main.motionPhotoSession = playback
+            main.openSaveAsDialog()
+            verify(main.pendingCopyIntent.options.copyOnly)
+            const originalCopy = testEditor.destination("motion-original-copy.jpg")
+            chooseFile(main, originalCopy)
+            compare(playback.stopCalls, 1)
+            tryCompare(testImageSaveService, "busy", false, 10000)
+            compare(testEditor.digest(originalCopy), digest)
+            // The viewer moves to the saved copy, which stops playback once more.
+            tryCompare(main, "currentFileName", "motion-original-copy.jpg")
+            const stops = playback.stopCalls
+            main.editorExportFormat = "png"
+            main.openSaveAsDialog(true)
+            const exported = testEditor.destination("motion-export.png")
+            chooseFile(main, exported)
+            compare(playback.stopCalls, stops + 1)
+            tryCompare(testImageSaveService, "busy", false, 10000)
+            verify(testEditor.exists(exported))
+            compare(testEditor.digest(source), digest)
+            main.motionPhotoSession = null
+        }
+
+        function test_realFailedSaveKeepsDraftWhenBrowsing() {
+            const source = testEditor.image("browse-after-failure/A.png")
+            testEditor.image("browse-after-failure/B.png")
+            const destination = testEditor.destination("missing-save-output/draft.png")
+            const main = navigationWindow(source)
+            main.editorExposure = 0.4
+            verify(main.editorHasAdjustments)
+            verify(testEditor.holdProcessing())
+            try {
+                main.saveEditedImage(destination)
+                compare(testImageSaveService.busy, true)
+                main.browseImage(1)
+                compare(String(main.residentImageUrl), String(source))
+                compare(main.editorExposure, 0.4)
+            } finally {
+                testEditor.releaseProcessing()
+            }
+            tryCompare(testImageSaveService, "busy", false, 10000)
+            verify(main.editorSaveStatus.length > 0)
+            main.browseImage(1)
+            compare(String(main.residentImageUrl), String(source))
+            compare(main.editorExposure, 0.4)
+            verify(main.editorHasAdjustments)
+            verify(main.editPanelOpen)
+        }
+
+        function test_realSaveCompletesAfterNavigationBeforeClose_data() {
+            return [{ tag: "success", failure: false }, { tag: "failure", failure: true }]
+        }
+
+        function test_realSaveCompletesAfterNavigationBeforeClose(data) {
+            const source = testEditor.image("save-before-close-source.png")
+            const next = testEditor.image("save-before-close-next.png")
+            const destination = testEditor.destination(data.failure
+                ? "missing-save-output/copy.png" : "save-before-close-copy.png")
+            const main = navigationWindow(source)
+            verify(testEditor.holdProcessing())
+            try {
+                main.saveEditedImage(destination)
+                compare(testImageSaveService.busy, true)
+                main.loadImageUrl(next, true)
+                compare(main.pendingSaveKind, "")
+                verify(!main.exportCloseFeedbackActive)
+            } finally {
+                testEditor.releaseProcessing()
+            }
+            const dialog = findChild(main, "exportCloseWindow")
+            tryCompare(dialog, "visible", true, 10000)
+            compare(main.closeExportResults.length, 1)
+            compare(main.closeExportResults[0].title, data.failure ? "Image could not be saved" : "Image saved")
+            if (data.failure) {
+                verify(main.closeExportResults[0].detail.length > 0)
+                verify(!testEditor.exists(destination))
+            } else {
+                compare(main.closeExportResults[0].detail, "save-before-close-copy.png")
+                verify(testEditor.exists(destination))
+            }
+            const notice = findChild(main, "notificationCenter")
+            const results = notice.notifications.filter(function(entry) {
+                return entry.operationKey === "save"
+            })
+            compare(results.length, 1)
+            compare(results[0].title, main.closeExportResults[0].title)
+            compare(results[0].detail, main.closeExportResults[0].detail)
+            compare(results[0].category, data.failure ? "error" : "success")
+            verify(!notice.toastVisible || notice.toastOperationKey !== "save")
+            main.close()
+            verify(main.visible)
+            dialog.close()
         }
     }
 }

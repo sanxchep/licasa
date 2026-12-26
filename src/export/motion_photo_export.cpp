@@ -74,6 +74,7 @@ std::optional<MotionCopySource> copySourceForAsset(const PhotoAssetInfo& asset, 
     if (embedded) {
         result.path = asset.sourceUrl.toLocalFile();
         result.range = motion.embedded;
+        result.expectedIdentity = motion.embeddedSourceIdentity;
         return result;
     }
 
@@ -95,7 +96,8 @@ std::optional<MotionCopySource> copySourceForAsset(const PhotoAssetInfo& asset, 
 } // namespace
 
 MotionPhotoExportResult copyMotionPhotoComponent(const PhotoAssetInfo& asset,
-                                                 const QUrl& destinationUrl)
+                                                 const QUrl& destinationUrl,
+                                                 const CopyControl& control)
 {
     QString sourceError;
     const auto source = copySourceForAsset(asset, &sourceError);
@@ -129,9 +131,13 @@ MotionPhotoExportResult copyMotionPhotoComponent(const PhotoAssetInfo& asset,
     }
 
     if (source->expectedIdentity && *sourceIdentity != *source->expectedIdentity) {
-        return failure(QCoreApplication::translate("MotionPhotoExport",
-                                                   "The paired Live Photo movie changed after "
-                                                   "validation. Reopen the photo and try again."));
+        return failure(
+            asset.motion->hasExternalVideo()
+                ? QCoreApplication::translate("MotionPhotoExport",
+                                              "The paired Live Photo movie changed after "
+                                              "validation. Reopen the photo and try again.")
+                : QCoreApplication::translate(
+                      "ImageSaveService", "The original image changed. Reopen it before saving."));
     }
 
     if (!checkedByteRange(sourceIdentity->size, source->range.offset, source->range.length)) {
@@ -158,8 +164,8 @@ MotionPhotoExportResult copyMotionPhotoComponent(const PhotoAssetInfo& asset,
         }
     }
 
-    const QString copyError =
-        copyFileRangeAtomically(sourceFile, *sourceIdentity, source->range, destinationPath);
+    const QString copyError = copyFileRangeAtomically(sourceFile, *sourceIdentity, source->range,
+                                                      destinationPath, control);
     if (!copyError.isEmpty()) {
         return failure(copyError);
     }
@@ -245,10 +251,22 @@ bool MotionPhotoExportService::exportCopy(const QUrl& destinationUrl)
     }
 
     const QUrl sourceUrl = sourceUrl_;
+    setProgress(0);
+    cancel_ = std::make_shared<std::atomic_bool>(false);
+    const auto cancel = cancel_;
     busy_ = true;
     emit busyChanged();
 
-    workerPool().start([this, sourceUrl, destinationUrl]() {
+    workerPool().start([this, sourceUrl, destinationUrl, cancel]() {
+        const CopyControl control{
+            cancel.get(), [this, last = 0](quint64 copied, quint64 total) mutable {
+                const int percent = total > 0 ? int(copied * 100 / total) : 100;
+                if (percent != last) {
+                    last = percent;
+                    QMetaObject::invokeMethod(
+                        this, [this, percent]() { setProgress(percent); }, Qt::QueuedConnection);
+                }
+            }};
         // Never trust a range cached while the image was first opened. Re-probe
         // at the user export boundary, then stream only that freshly validated
         // motion authority. This remains metadata-only and does not map the
@@ -263,7 +281,7 @@ bool MotionPhotoExportService::exportCopy(const QUrl& destinationUrl)
                                                   "The motion component is no longer available.")
                     : validationError);
         } else {
-            result = copyMotionPhotoComponent(current, destinationUrl);
+            result = copyMotionPhotoComponent(current, destinationUrl, control);
         }
 
         QMetaObject::invokeMethod(
@@ -273,11 +291,34 @@ bool MotionPhotoExportService::exportCopy(const QUrl& destinationUrl)
     return true;
 }
 
+bool MotionPhotoExportService::cancel()
+{
+    if (!busy_ || !cancel_) {
+        return false;
+    }
+    cancel_->store(true);
+    return true;
+}
+
+void MotionPhotoExportService::setProgress(int percent)
+{
+    if (progress_ != percent) {
+        progress_ = percent;
+        emit progressChanged();
+    }
+}
+
 void MotionPhotoExportService::finishExport(const QUrl& sourceUrl,
                                             const MotionPhotoExportResult& result)
 {
+    const bool cancelled = cancel_ && cancel_->load() && !result.errorMessage.isEmpty();
+    cancel_.reset();
     busy_ = false;
     emit busyChanged();
+    if (cancelled) {
+        emit exportCancelled(sourceUrl);
+        return;
+    }
     if (!result.errorMessage.isEmpty()) {
         emit exportFailed(sourceUrl, result.errorMessage);
         return;

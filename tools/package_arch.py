@@ -10,6 +10,8 @@ import re
 import subprocess
 import shutil
 
+from reproducible_build import source_date_epoch
+
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "licasa-arch-builder:local"
@@ -50,15 +52,18 @@ def main() -> None:
         for path in (helper, install, hook)))
     subprocess.run(["docker", "build", "--file", str(ROOT / "packaging/build-arch.Dockerfile"),
                     "--tag", IMAGE, str(ROOT / "packaging")], check=True)
+    # With the variable set, makepkg dates the package, its files and .SRCINFO by it.
+    epoch = source_date_epoch()
+    date = "" if epoch is None else f"SOURCE_DATE_EPOCH={epoch} "
     script = (
         "mkdir -p /tmp/archbuild; "
         "cp /input/AppImage /tmp/archbuild/Licasa-$1-x86_64.AppImage; "
         "cp /input/recipes/PKGBUILD /input/recipes/native_lifecycle.py "
         "/input/recipes/licasa.install /input/recipes/licasa-lifecycle.hook /tmp/archbuild/; "
         "chown -R builder:builder /tmp/archbuild; "
-        "su builder -c 'cd /tmp/archbuild && makepkg --noconfirm --nodeps'; "
+        f"su builder -c 'cd /tmp/archbuild && {date}makepkg --noconfirm --nodeps'; "
         "cp /tmp/archbuild/*.pkg.tar.zst /output/; "
-        "su builder -c 'cd /tmp/archbuild && makepkg --printsrcinfo' > /output/.SRCINFO"
+        f"su builder -c 'cd /tmp/archbuild && {date}makepkg --printsrcinfo' > /output/.SRCINFO"
     )
     subprocess.run(["docker", "run", "--rm", "--network", "none",
                     "-v", f"{appimage}:/input/AppImage:ro",

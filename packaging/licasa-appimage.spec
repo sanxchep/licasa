@@ -19,6 +19,8 @@ Source2:        native_lifecycle.py
 BuildArch:      x86_64
 BuildRequires:  python3
 Requires:       bash
+# The bundled runtime is not scanned for dependencies; name its C library floor.
+Requires:       glibc >= 2.35
 Requires:       python3, util-linux-core
 Requires(pre): /usr/bin/python3
 Requires(preun): /usr/bin/python3

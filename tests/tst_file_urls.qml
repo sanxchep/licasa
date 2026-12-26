@@ -22,10 +22,12 @@ TestCase {
         const dialog = createTemporaryObject(saveDialogComponent, testCase)
         verify(dialog)
         compare(dialog.title, "Save as a copy")
-        compare(dialog.defaultSuffix, "jpg")
+        compare(dialog.defaultSuffix, "")
+        compare(dialog.suffixHint, "jpg")
         compare(dialog.selectedNameFilter.index, 1)
         dialog.suggestedFile = "file:///tmp/photo-edited.tiff"
-        compare(dialog.defaultSuffix, "tiff")
+        compare(dialog.defaultSuffix, "")
+        compare(dialog.suffixHint, "tiff")
         compare(dialog.selectedNameFilter.index, 2)
         compare(String(dialog.selectedFile), "file:///tmp/photo-edited.tiff")
     }
@@ -68,6 +70,14 @@ TestCase {
             compare(FileUrls.localPath(source), "")
             compare(FileUrls.suggestedCopy(source, "motion", "mp4"), "")
         }
+    }
+
+    function test_localhostNamesThisMachine() {
+        compare(FileUrls.withoutLocalhost("file://localhost/tmp/a%23b.jpg"), "file:///tmp/a%23b.jpg")
+        compare(FileUrls.withoutLocalhost("FILE://LocalHost/tmp/a.jpg"), "file:///tmp/a.jpg")
+        for (const kept of ["file://localhost.example/share/a.jpg", "file:///tmp/localhost/a.jpg",
+                            "/tmp/file://localhost/a.jpg", "https://localhost/a.jpg"])
+            compare(FileUrls.withoutLocalhost(kept), kept)
     }
 
     function test_literalPathsAreNotUrlDecoded() {

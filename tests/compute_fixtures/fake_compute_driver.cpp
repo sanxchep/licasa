@@ -23,6 +23,10 @@ struct DriverState {
     std::vector<std::unique_ptr<FakeKernel>> kernels;
     std::vector<std::function<void()>> commands;
     bool failParameterWrite = false;
+    bool failAllocation = false;
+    std::size_t failSourceAtLeast = 0;
+    void (*onParameterWrite)() = nullptr;
+    int contextsDestroyed = 0;
     int finishFailureCountdown = 0;
     bool dropSourceWrite = false;
     int uploads = 0;
@@ -71,6 +75,9 @@ bool rejectParameterWrite(const FakeBuffer* buffer)
         ++state.uploads;
         return false;
     }
+    if (state.onParameterWrite) {
+        state.onParameterWrite();
+    }
     return state.failParameterWrite;
 }
 } // namespace
@@ -78,6 +85,13 @@ bool rejectParameterWrite(const FakeBuffer* buffer)
 extern "C" {
 void licasaFakeComputeReset() { state = DriverState{}; }
 void licasaFakeComputeFailParameterWrite(int value) { state.failParameterWrite = value != 0; }
+void licasaFakeComputeFailAllocation(int value) { state.failAllocation = value != 0; }
+void licasaFakeComputeFailSourceAtLeast(int bytes)
+{
+    state.failSourceAtLeast = bytes > 0 ? std::size_t(bytes) : 0;
+}
+void licasaFakeComputeOnParameterWrite(void (*callback)()) { state.onParameterWrite = callback; }
+int licasaFakeComputeContextsDestroyed() { return state.contextsDestroyed; }
 void licasaFakeComputeFailFinishAfter(int count) { state.finishFailureCountdown = count; }
 int licasaFakeComputeUploads() { return state.uploads; }
 int licasaFakeComputeFinishes() { return state.finishes; }
@@ -151,6 +165,9 @@ cl_kernel clCreateKernel(cl_program, const char*, cl_int*) { return allocateKern
 
 cl_mem clCreateBuffer(cl_context, cl_mem_flags flags, std::size_t size, void* data, cl_int*)
 {
+    if (state.failAllocation) {
+        return nullptr;
+    }
     auto* buffer = allocateBuffer(size);
     if (flags & CL_MEM_COPY_HOST_PTR) {
         std::memcpy(buffer->bytes.data(), data, size);
@@ -173,6 +190,9 @@ cl_int clEnqueueWriteBuffer(cl_command_queue, cl_mem buffer, cl_bool blocking, s
                             std::size_t size, const void* data, cl_uint, const cl_event*, cl_event*)
 {
     if (rejectParameterWrite(buffer)) {
+        return -1;
+    }
+    if (!buffer->parameter && state.failSourceAtLeast && size >= state.failSourceAtLeast) {
         return -1;
     }
     ++state.pendingWrites;
@@ -223,7 +243,11 @@ cl_int clReleaseMemObject(cl_mem)
 cl_int clReleaseKernel(cl_kernel) { return CL_SUCCESS; }
 cl_int clReleaseProgram(cl_program) { return CL_SUCCESS; }
 cl_int clReleaseCommandQueue(cl_command_queue) { return CL_SUCCESS; }
-cl_int clReleaseContext(cl_context) { return CL_SUCCESS; }
+cl_int clReleaseContext(cl_context)
+{
+    ++state.contextsDestroyed;
+    return CL_SUCCESS;
+}
 
 CUresult cuInit(unsigned int) { return CUDA_SUCCESS; }
 CUresult cuDeviceGet(CUdevice* device, int)
@@ -242,7 +266,11 @@ CUresult cuCtxCreate_v2(CUcontext* context, unsigned int, CUdevice)
     *context = reinterpret_cast<CUcontext>(1);
     return CUDA_SUCCESS;
 }
-CUresult cuCtxDestroy(CUcontext) { return CUDA_SUCCESS; }
+CUresult cuCtxDestroy(CUcontext)
+{
+    ++state.contextsDestroyed;
+    return CUDA_SUCCESS;
+}
 CUresult cuCtxPushCurrent(CUcontext) { return CUDA_SUCCESS; }
 CUresult cuCtxPopCurrent(CUcontext* context)
 {
@@ -268,6 +296,9 @@ CUresult cuModuleGetFunction(CUfunction* function, CUmodule, const char*)
 CUresult cuModuleUnload(CUmodule) { return CUDA_SUCCESS; }
 CUresult cuMemAlloc(CUdeviceptr* pointer, std::size_t bytes)
 {
+    if (state.failAllocation) {
+        return -1;
+    }
     *pointer = reinterpret_cast<CUdeviceptr>(allocateBuffer(bytes));
     return CUDA_SUCCESS;
 }
@@ -276,6 +307,9 @@ CUresult cuMemcpyHtoD(CUdeviceptr pointer, const void* source, std::size_t bytes
 {
     auto* buffer = reinterpret_cast<FakeBuffer*>(pointer);
     if (rejectParameterWrite(buffer)) {
+        return -1;
+    }
+    if (!buffer->parameter && state.failSourceAtLeast && bytes >= state.failSourceAtLeast) {
         return -1;
     }
     std::memcpy(buffer->bytes.data(), source, bytes);

@@ -131,6 +131,24 @@ int clampMaximumImageMegapixels(int value)
 
 } // namespace
 
+void useSharedSnapSettings()
+{
+    const QString common = qEnvironmentVariable("SNAP_USER_COMMON");
+    if (runningSnapDirectory().isEmpty() || !QDir::isAbsolutePath(common)) {
+        return;
+    }
+    const QString revisionFile = QSettings().fileName();
+    QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope,
+                       QDir(common).filePath(QStringLiteral(".config")));
+    const QString sharedFile = QSettings().fileName();
+    // QFile::copy does not overwrite, so choices saved since the first copy stay.
+    if (!QFileInfo::exists(sharedFile) && QFileInfo(revisionFile).isFile() &&
+        !(QDir().mkpath(QFileInfo(sharedFile).absolutePath()) &&
+          QFile::copy(revisionFile, sharedFile))) {
+        qWarning() << "Could not copy the settings to their shared Snap location.";
+    }
+}
+
 BackgroundModeManager::BackgroundModeManager(QObject* parent)
     : QObject(parent), backgroundSettings_(backgroundPreferenceFile(), QSettings::IniFormat)
 {}
@@ -298,19 +316,34 @@ void BackgroundModeManager::setEnabled(bool value)
         return;
     }
     const bool previous = enabled();
-    if (value == previous && backgroundSettings_.contains(preferenceKey())) {
+    const bool recorded = backgroundSettings_.contains(preferenceKey());
+    if (value == previous && recorded) {
         return;
     }
     if (value && !writeAutostart()) {
         return;
     }
-    if (!value && !removeAutostart(autostartEntryPath(), true)) {
+    if (!value && removeAutostart(autostartEntryPath(), true) == AutostartRemoval::Preserved) {
         reportError(QStringLiteral("Background preference disabled; a modified startup entry was "
                                    "preserved for your review."));
     }
-    backgroundSettings_.setValue(preferenceKey(), value);
-    backgroundSettings_.sync();
-    if (backgroundSettings_.status() != QSettings::NoError) {
+    // A QSettings object keeps its first error, so each choice is saved through its own.
+    QSettings writer(backgroundSettings_.fileName(), QSettings::IniFormat);
+    writer.setValue(preferenceKey(), value);
+    writer.sync();
+    if (writer.status() != QSettings::NoError) {
+        // Nothing was saved. Put the setting and the startup entry back, so that what is
+        // shown, what runs at login and what the next launch reads still agree.
+        if (recorded) {
+            writer.setValue(preferenceKey(), previous);
+        } else {
+            writer.remove(preferenceKey());
+        }
+        if (value && !previous) {
+            removeAutostart(autostartEntryPath(), true);
+        } else if (!value && previous && !QFileInfo::exists(autostartEntryPath())) {
+            writeAutostart();
+        }
         reportError(QStringLiteral("Could not persist the background preference."));
         return;
     }
@@ -322,18 +355,19 @@ void BackgroundModeManager::setEnabled(bool value)
     }
 }
 
-bool BackgroundModeManager::removeAutostart(const QString& path, bool includeCurrent)
+BackgroundModeManager::AutostartRemoval BackgroundModeManager::removeAutostart(const QString& path,
+                                                                               bool includeCurrent)
 {
     const QFileInfo info(path);
     if (!info.exists() && !info.isSymLink()) {
-        return true;
+        return AutostartRemoval::Complete;
     }
     if (!info.isFile() || info.isSymLink() || info.size() > maximumAutostartBytes) {
-        return false;
+        return AutostartRemoval::Preserved;
     }
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
-        return false;
+        return AutostartRemoval::Preserved;
     }
     const QByteArray entry = file.read(maximumAutostartBytes + 1);
     const auto fields = desktopEntryFields(entry);
@@ -344,18 +378,18 @@ bool BackgroundModeManager::removeAutostart(const QString& path, bool includeCur
         fields.value("Comment") == "Start Licasa in background at login" &&
         matchesAutostartCommand(fields.value("Exec"));
     if (!(includeCurrent && ownsAutostart(entry)) && !unaskedLegacy) {
-        return false;
+        return AutostartRemoval::Preserved;
     }
     // Preserve user overrides, even on our generated filename.
     if (entry.contains("Hidden=true") || entry.contains("X-GNOME-Autostart-enabled=false")) {
-        return false;
+        return AutostartRemoval::Preserved;
     }
     file.close();
     if (!file.remove()) {
         reportError(QStringLiteral("Failed to remove Licasa autostart file: %1").arg(path));
-        return false;
+        return AutostartRemoval::Failed;
     }
-    return true;
+    return AutostartRemoval::Complete;
 }
 
 bool BackgroundModeManager::writeAutostart()

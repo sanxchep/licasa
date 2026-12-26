@@ -19,7 +19,9 @@ READER_SAMPLES = {
     "jp2": "formats/additional-probes/jpeg-2000.jp2",
 }
 CODEC_MARKERS = {"avif": ("libavif.",), "heic": ("libheif.",),
-                 "jxl": ("libjxl.", "libjxl_dec."), "dng": ("libraw.", "libraw_r.")}
+                 "jxl": ("libjxl.", "libjxl_dec.")}
+# RAW is decoded by a sandboxed worker process: LibRaw belongs there, never in the viewer.
+RAW_LIBRARIES = ("libraw.", "libraw_r.")
 
 
 def checked_mappings(paths: object, root: Path, context: str) -> list[str]:
@@ -60,8 +62,15 @@ def validate_readers(runtime: dict, runtime_root: str, qt_version: str) -> list[
         if expected in CODEC_MARKERS and not any(
                 any(marker in Path(path).name for marker in CODEC_MARKERS[expected]) for path in mapped):
             raise RuntimeError(f"{expected} decode lacks an actual private codec library mapping")
-        if expected == "dng" and sample.get("raw_development") is not False:
-            raise RuntimeError("RAW smoke must exercise the embedded-preview path")
+        if expected == "dng":
+            if sample.get("raw_development") is not False:
+                raise RuntimeError("RAW smoke must exercise the embedded-preview path")
+            if any(Path(path).name.startswith(RAW_LIBRARIES) for path in mapped):
+                raise RuntimeError("LibRaw was loaded into the viewer, not into its worker")
+            worker = checked_mappings(runtime.get("raw_worker_libraries"), root,
+                                      "RAW worker libraries")
+            if not any(Path(path).name.startswith(RAW_LIBRARIES) for path in worker):
+                raise RuntimeError("dng decode lacks a private LibRaw for its worker")
         checked.append({**sample, "expected_format": expected})
     return checked
 

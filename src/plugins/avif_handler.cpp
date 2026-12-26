@@ -267,6 +267,7 @@ QImage applyTransforms(QImage image, const avifImage* metadata)
     if (!metadata || image.isNull()) {
         return {};
     }
+    const QColorSpace colorSpace = image.colorSpace();
 
     // MIAF item properties are applied in file-defined transformation order;
     // libavif exposes the normative AVIF set as clean aperture, rotation, then
@@ -296,6 +297,9 @@ QImage applyTransforms(QImage image, const avifImage* metadata)
         } else {
             return {};
         }
+    }
+    if (colorSpace.isValid() && image.colorSpace() != colorSpace) {
+        image.setColorSpace(colorSpace);
     }
     return image;
 }

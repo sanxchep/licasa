@@ -11,13 +11,15 @@ import shutil
 import subprocess
 import sys
 
+from reproducible_build import compile_command, dependency_environment
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run(*command: str) -> None:
+def run(*command: str, env: dict[str, str] | None = None) -> None:
     print("+ " + " ".join(map(str, command)), flush=True)
-    subprocess.run(command, cwd=ROOT, check=True)
+    subprocess.run(command, cwd=ROOT, env=env, check=True)
 
 
 def main() -> None:
@@ -50,9 +52,10 @@ def main() -> None:
     python = sys.executable
     jobs = str(args.jobs)
     if not args.skip_dependencies:
-        run(python, "tools/build_codecs.py", "--jobs", jobs)
-        run(python, "tools/build_qt_backport.py", "--jobs", jobs)
-        run(python, "tools/build_qt_ffmpeg.py", "--jobs", jobs)
+        environment = dependency_environment()
+        run(python, "tools/build_codecs.py", "--jobs", jobs, env=environment)
+        run(python, "tools/build_qt_backport.py", "--jobs", jobs, env=environment)
+        run(python, "tools/build_qt_ffmpeg.py", "--jobs", jobs, env=environment)
     codec_prefix = ROOT / "build/codecs/release-prefix"
     quick = ROOT / "build/deps/qt-backport-runtime/libQt6Quick.so.6.4.2"
     ffmpeg = ROOT / "build/deps/qt-ffmpeg-runtime-release/libffmpegmediaplugin.so"
@@ -81,7 +84,7 @@ def main() -> None:
         f"-DLICASA_QT_FFMPEG_PLUGIN={ffmpeg}",
         f"-DLICASA_QT_EXTRA_IMAGEFORMATS_DIR={image_plugins}",
         f"-DLICASA_QT_EXTRA_IMAGEFORMATS_LICENSE={image_license}")
-    run("cmake", "--build", str(build), "--parallel", jobs)
+    run(*compile_command("cmake", "--build", build, "--parallel", jobs))
     # Snapcraft's SDK can put its own (older) libheif ahead of the private
     # codec build. Run the build tests with the same private codecs that are
     # installed into the package, without changing package dependency scans.
