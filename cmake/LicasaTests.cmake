@@ -548,6 +548,8 @@ endif()
 add_executable(licasa_accessibility_tests
         tests/tst_accessibility_controls.cpp
         src/platform/native_window_ops.cpp
+        src/platform/first_fullscreen_frame.cpp
+        src/platform/resting_pointer.cpp
         src/platform/wayland_resize_guard.cpp)
 target_include_directories(licasa_accessibility_tests PRIVATE src)
 target_link_libraries(licasa_accessibility_tests PRIVATE Qt6::Quick Qt6::Qml Qt6::Test)

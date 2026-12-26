@@ -95,6 +95,18 @@ QtObject {
         restoreGeometryValid = true
     }
 
+    // GNOME centres a window that opens in full screen by the size it had when it
+    // appeared, and only the first time it leaves. Any other size puts it in a corner.
+    function prepareFloatingSize() {
+        if (!hostWindow.hasImage())
+            return
+
+        anchorAtScreenCenter()
+        const geometry = exactGeometryForScale(openScale())
+        geometryAnchorActive = false
+        setGeometrySilently(geometry.x, geometry.y, geometry.width, geometry.height)
+    }
+
     function beginProgrammaticGeometryChange() {
         suppressGeometryCapture = true
         geometryCaptureReleaseTimer.restart()

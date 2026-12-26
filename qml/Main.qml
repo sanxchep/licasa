@@ -347,6 +347,9 @@ Window {
     property real fullscreenSavedPanY: 0.0
     property bool fullscreenSavedFitMode: true
     property real fullscreenSavedFitPadding: openFitPadding
+    // The saved scale and position are pixels of a view this large.
+    property real fullscreenSavedWidth: 0.0
+    property real fullscreenSavedHeight: 0.0
     property bool fullscreenStateValid: false
 
     property real fullscreenTargetScale: 1.0
@@ -776,6 +779,11 @@ Window {
     function refitToViewport() {
         if (!hasImage() || !root.fullScreenMode || !fitMode)
             return
+        // The size a zoomed or moved view waits for can arrive after full screen was entered.
+        if (fullscreenStateValid && !fullscreenSavedFitMode) {
+            restoreFullscreenViewState()
+            return
+        }
         currentScale = fitScaleFor(fitPadding)
         fullscreenTargetScale = currentScale
         panX = 0
@@ -861,6 +869,7 @@ Window {
         const targetPadding = open ? editorFitPadding : openFitPadding
         fitMode = true
         fitPadding = targetPadding
+        fullscreenStateValid = false
 
         if (!hasImage()) {
             editorWorkspaceInset = targetInset
@@ -1001,6 +1010,8 @@ Window {
         fullscreenSavedPanY = panY
         fullscreenSavedFitMode = fitMode
         fullscreenSavedFitPadding = fitPadding
+        fullscreenSavedWidth = imageViewport.width
+        fullscreenSavedHeight = imageViewport.height
         fullscreenStateValid = true
         fullscreenTargetScale = currentScale
     }
@@ -1014,6 +1025,14 @@ Window {
 
         if (!fullscreenStateValid || fullscreenSavedFitMode) {
             applyFit(fullscreenStateValid ? fullscreenSavedFitPadding : openFitPadding)
+            return
+        }
+
+        // On a monitor of another size those pixels would show the photo out of proportion
+        // and off-centre. It starts fitted there.
+        if (imageViewport.width !== fullscreenSavedWidth
+                || imageViewport.height !== fullscreenSavedHeight) {
+            applyFit(openFitPadding)
             return
         }
 
@@ -1423,6 +1442,8 @@ Window {
         // from inside Image.onStatusChanged, resetting the source binding and
         // starting a second native decode of the same frame.
         if (root.gnomeWayland) {
+            if (!root.visible && root.fullScreenMode && !root.showGnomeTopBar)
+                windowedZoom.prepareFloatingSize()
             // Apply the current preference before Wayland recreates the role
             // with the previous native state of a hidden background viewer.
             nativeWindowOps.showWindow(root, root.fullScreenMode, root.showGnomeTopBar)
@@ -1789,6 +1810,7 @@ Window {
         promoteFullRes()
 
         if (fullScreenMode) {
+            fullscreenStateValid = false
             applyFit(1.0)
             return
         }
@@ -1875,6 +1897,12 @@ Window {
     }
 
     readonly property bool modalInteractionVisible: fileDialogVisible || shortcutsVisible
+    // Where clicks go while GNOME has not said where the mouse is (RestingPointer): the middle of
+    // the photo, but never onto a question, a panel or the crop frame.
+    readonly property var restingPointerTarget: !modalInteractionVisible
+        && !imageViewport.interactionBlocked && imageViewport.imageStatus === Image.Ready
+        ? Qt.point((imageViewport.visibleImageLeft + imageViewport.visibleImageRight) / 2,
+                   (imageViewport.visibleImageTop + imageViewport.visibleImageBottom) / 2) : undefined
     function openKeyboardShortcuts() { keyboardShortcuts.openKeyboardShortcuts() }
     function dismissKeyboardShortcuts(restoreFocus) { keyboardShortcuts.dismissKeyboardShortcuts(restoreFocus) }
     function openFileDialog() { fileActions.openFileDialog() }
@@ -2404,6 +2432,7 @@ Window {
             onHeightChanged: root.refitToViewport()
 
             fullScreenMode: root.fullScreenMode
+            viewFitted: root.fitMode
             fullscreenBackdropOpacity: root.fullscreenBackdropOpacity
             transparencyCheckerboardEnabled: root.transparencyCheckerboardEnabled
             transparencyCheckerboardOpacity: root.transparencyCheckerboardOpacity

@@ -1100,6 +1100,121 @@ Item {
             console.info("late B: A/B/C SHA-256 " + hashes.join(",")
                          + "; C export " + testEditor.digest(destination))
         }
+        // Leaving full screen with a double-click is not a move of the photo.
+        function test_doubleClickOutOfFullScreenKeepsThePhotoFitted() {
+            const main = navigationWindow(testEditor.image("double-click-out.png", 600, 400))
+            const viewport = findChild(main, "imageViewport")
+            verify(main.fitMode)
+            mouseDoubleClickSequence(viewport, viewport.width / 2, viewport.height / 2, Qt.LeftButton)
+            tryCompare(main, "fullScreenMode", false)
+            compare(main.fullscreenSavedFitMode, true)
+            // Another monitor.
+            main.setFullScreenState(true)
+            main.width = 1000
+            main.height = 700
+            tryCompare(main, "fitMode", true)
+            compare(main.currentScale, main.fitScaleFor(main.openFitPadding))
+            compare(main.panX, 0)
+            compare(main.panY, 0)
+        }
+        // Zoom and position are pixels of the monitor they were set on. That monitor gets them
+        // back; one of another size shows the whole photo, fitted and centred.
+        function test_fullscreenViewReturnsOnlyAtItsOwnSize_data() {
+            return [{ tag: "size arrives at once", late: false }, { tag: "size arrives late", late: true }]
+        }
+        function test_fullscreenViewReturnsOnlyAtItsOwnSize(data) {
+            const main = navigationWindow(testEditor.image("two-monitors.png", 600, 400))
+            const viewport = findChild(main, "imageViewport")
+            function fullScreenOn(width, height) {
+                main.setFullScreenState(true)
+                // Until the compositor answers, the window keeps its floating size.
+                if (data.late)
+                    tryCompare(main, "fitMode", true)
+                main.width = width
+                main.height = height
+                tryCompare(viewport, "width", width)
+                tryCompare(viewport, "height", height)
+            }
+            mouseDrag(viewport, viewport.width / 2, viewport.height / 2, 90, 60, Qt.LeftButton)
+            compare(main.fitMode, false)
+            compare(main.panX, 90)
+            compare(main.panY, 60)
+            main.zoomByFactor(1.2, viewport.width / 2, viewport.height / 2)
+            tryCompare(main, "currentScale", main.fullscreenTargetScale)
+            const scale = main.currentScale
+            const panX = main.panX
+            const panY = main.panY
+            verify(scale > main.fitScaleFor(main.openFitPadding))
+
+            main.setFullScreenState(false)
+            verify(main.width !== 1400)
+            fullScreenOn(1400, 1100)
+            tryCompare(main, "panX", panX)
+            compare(main.panY, panY)
+            compare(main.currentScale, scale)
+            compare(main.fitMode, false)
+
+            main.setFullScreenState(false)
+            fullScreenOn(1000, 700)
+            tryCompare(main, "fitMode", true)
+            compare(main.currentScale, main.fitScaleFor(main.openFitPadding))
+            compare(main.panX, 0)
+            compare(main.panY, 0)
+        }
+        // Once the photo is fitted here, the view left on another monitor is no longer wanted.
+        function test_fittingDropsTheViewLeftElsewhere_data() {
+            return [{ tag: "fit" }, { tag: "editor" }]
+        }
+        function test_fittingDropsTheViewLeftElsewhere(data) {
+            const main = navigationWindow(testEditor.image("fit-elsewhere.png", 600, 400))
+            main.moveImage(90, 60)
+            main.setFullScreenState(false)
+            main.setFullScreenState(true)
+            main.width = 1000
+            main.height = 700
+            tryCompare(main, "fitMode", true)
+            if (data.tag === "fit")
+                main.fitToWindow()
+            else
+                main.setEditPanelOpen(true)
+            const padding = main.fitPadding
+            verify(padding !== main.openFitPadding)
+            main.width = 1400
+            main.height = 1100
+            tryCompare(findChild(main, "imageViewport"), "height", 1100)
+            compare(main.fitMode, true)
+            compare(main.fitPadding, padding)
+            compare(main.panX, 0)
+        }
+        // Where clicks go while GNOME has not said where the mouse is.
+        function test_restingPointerTargetIsThePhotoAndNothingElse() {
+            const main = navigationWindow(testEditor.image("resting-pointer.png", 600, 400))
+            const viewport = findChild(main, "imageViewport")
+            const middle = Qt.point(viewport.width / 2, viewport.height / 2)
+            compare(main.restingPointerTarget, middle)
+
+            main.moveImage(viewport.width * 0.7, 0)
+            verify(!viewport.pointHitsImage(middle.x, middle.y))
+            const target = main.restingPointerTarget
+            verify(viewport.pointHitsImage(target.x, target.y))
+            verify(target.x < viewport.width)
+
+            main.openKeyboardShortcuts()
+            compare(main.restingPointerTarget, undefined)
+            main.dismissKeyboardShortcuts(false)
+            compare(main.restingPointerTarget, target)
+
+            main.setEditPanelOpen(true)
+            main.beginCropMode()
+            compare(main.editorCropMode, true)
+            compare(main.restingPointerTarget, undefined)
+            main.cancelCropMode()
+            verify(main.restingPointerTarget !== undefined)
+
+            // The open button is in the middle of an empty window.
+            main.clearImageState()
+            compare(main.restingPointerTarget, undefined)
+        }
         function test_copyAndExportStopMotionPlayback() {
             // A playing Motion Photo holds the processing gate that a copy or
             // export waits for; choosing the destination must stop it first.

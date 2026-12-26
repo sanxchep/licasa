@@ -35,6 +35,8 @@ Item {
     required property real imageHeight
     required property real currentScale
     property bool windowedInspectionMode: false
+    // The whole photo is fitted, and nobody has zoomed or moved it since.
+    property bool viewFitted: false
     property bool rasterPixelZoomEnabled: false
     readonly property bool scaledContentMode: fullScreenMode || windowedInspectionMode
 
@@ -348,7 +350,12 @@ Item {
         }
     }
 
-    onFullScreenModeChanged: playbackClickTimer.stop()
+    onFullScreenModeChanged: {
+        playbackClickTimer.stop()
+        // A double-click changes the mode while its button is still down, and the window
+        // moves under the pointer. What follows must not pan the photo or drag the window.
+        pointerLayer.pressedOnImage = false
+    }
     onFloatingPlaybackEnabledChanged: playbackClickTimer.stop()
     onPlaybackInteractionEnabledChanged: playbackClickTimer.stop()
     onInteractionBlockedChanged: playbackClickTimer.stop()
@@ -1331,6 +1338,8 @@ Item {
         onPressed: function(mouse) {
             root.updateHoveredPixel(mouse.x, mouse.y)
             pressPosition = Qt.point(mouse.x, mouse.y)
+            lastX = mouse.x
+            lastY = mouse.y
             dragged = false
             pressedOnImage = root.imageStatus === Image.Ready
                 && root.pointHitsImage(mouse.x, mouse.y)
@@ -1343,19 +1352,9 @@ Item {
                 root.promoteFullResRequested()
             root.cancelZoomAnimationRequested()
 
-            if (!root.fullScreenMode && !root.windowedInspectionMode) {
-                if (root.pointHitsImage(mouse.x, mouse.y) && !root.floatingPlaybackEnabled
-                        && !root.windowMoveStartsOnDrag)
-                    root.windowMoveStarted()
-                return
-            }
-
-            if (!root.pointHitsImage(mouse.x, mouse.y))
-                return
-
-            root.disableFitModeRequested()
-            lastX = mouse.x
-            lastY = mouse.y
+            if (pressedOnImage && !root.fullScreenMode && !root.windowedInspectionMode
+                    && !root.floatingPlaybackEnabled && !root.windowMoveStartsOnDrag)
+                root.windowMoveStarted()
         }
 
         onPositionChanged: function(mouse) {
@@ -1377,7 +1376,13 @@ Item {
                 return
             }
 
-            root.panRequested(mouse.x - lastX, mouse.y - lastY)
+            // A hand moves a little during a click. A fitted photo stays put until it is
+            // dragged, or leaving full screen with a double-click would count as a move.
+            if (dragged || !root.viewFitted) {
+                if (root.viewFitted)
+                    root.disableFitModeRequested()
+                root.panRequested(mouse.x - lastX, mouse.y - lastY)
+            }
             lastX = mouse.x
             lastY = mouse.y
         }

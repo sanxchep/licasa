@@ -1,4 +1,6 @@
 #include "platform/native_window_ops.h"
+#include "platform/first_fullscreen_frame.h"
+#include "platform/resting_pointer.h"
 #include "platform/wayland_resize_guard.h"
 
 #include <QCursor>
@@ -151,6 +153,7 @@ bool NativeWindowOps::showWindow(QObject* windowObject, bool fullScreen, bool sh
     if (gnomeWayland()) {
         if (!gnomeWindowStates_.contains(window)) {
             window->installEventFilter(this);
+            window->installEventFilter(new RestingPointer(window));
             connect(window, &QObject::destroyed, this,
                     [this, window] { gnomeWindowStates_.remove(window); });
         }
@@ -158,6 +161,9 @@ bool NativeWindowOps::showWindow(QObject* windowObject, bool fullScreen, bool sh
         state.target = !fullScreen       ? Qt::WindowNoState
                        : showGnomeTopBar ? Qt::WindowMaximized
                                          : Qt::WindowFullScreen;
+        if (!window->isVisible() && state.target == Qt::WindowFullScreen) {
+            new FirstFullscreenFrame(window);
+        }
         applyGnomeWindowState(window);
     } else if (fullScreen) {
         window->showFullScreen();

@@ -2554,6 +2554,83 @@ Item {
         compare(move.count, 1)
     }
 
+    // A hand is never quite still, so a click or double-click may travel a little.
+    function test_fittedPhotoMovesOnlyOnceItIsDragged() {
+        const viewport = createControl(imageViewportComponent)
+        tryCompare(viewport, "imageStatus", Image.Ready, 5000)
+        viewport.fullScreenMode = true
+        viewport.viewFitted = true
+        const unfitted = createSpy(viewport, "disableFitModeRequested")
+        const pan = createSpy(viewport, "panRequested")
+        const distance = viewport.pointerStyleHints.startDragDistance
+        mousePress(viewport, 100, 100, Qt.LeftButton)
+        mouseMove(viewport, 100 + distance - 1, 101, -1, Qt.LeftButton)
+        mouseRelease(viewport, 100 + distance - 1, 101, Qt.LeftButton)
+        compare(unfitted.count, 0)
+        compare(pan.count, 0)
+
+        // A real drag takes the photo along from there, without a jump.
+        mousePress(viewport, 100, 100, Qt.LeftButton)
+        mouseMove(viewport, 100 + distance - 1, 100, -1, Qt.LeftButton)
+        mouseMove(viewport, 100 + distance + 2, 100, -1, Qt.LeftButton)
+        mouseRelease(viewport, 100 + distance + 2, 100, Qt.LeftButton)
+        compare(unfitted.count, 1)
+        compare(pan.count, 1)
+        compare(pan.signalArguments[0][0], 3)
+
+        // One that was zoomed or moved before follows at once.
+        viewport.viewFitted = false
+        pan.clear()
+        mousePress(viewport, 100, 100, Qt.LeftButton)
+        mouseMove(viewport, 101, 100, -1, Qt.LeftButton)
+        mouseRelease(viewport, 101, 100, Qt.LeftButton)
+        compare(pan.count, 1)
+        compare(pan.signalArguments[0][0], 1)
+    }
+
+    // A double-click changes the view while its button is still down, and the window moves
+    // under the pointer. The rest of that press must not pan the photo or drag the window.
+    function test_pressEndsWhenFullScreenChanges() {
+        const viewport = createControl(imageViewportComponent)
+        tryCompare(viewport, "imageStatus", Image.Ready, 5000)
+        viewport.windowMoveStartsOnDrag = true
+        const pan = createSpy(viewport, "panRequested")
+        const move = createSpy(viewport, "windowMoveStarted")
+        mousePress(viewport, 100, 100, Qt.LeftButton)
+        viewport.fullScreenMode = true
+        mouseMove(viewport, 160, 130, -1, Qt.LeftButton)
+        compare(pan.count, 0)
+        mouseRelease(viewport, 160, 130, Qt.LeftButton)
+
+        mousePress(viewport, 100, 100, Qt.LeftButton)
+        viewport.fullScreenMode = false
+        mouseMove(viewport, 160, 130, -1, Qt.LeftButton)
+        compare(move.count, 0)
+        mouseRelease(viewport, 160, 130, Qt.LeftButton)
+
+        // The next press counts again.
+        mouseDrag(viewport, 80, 80, 60, 20, Qt.LeftButton)
+        compare(move.count, 1)
+        viewport.fullScreenMode = true
+        mouseDrag(viewport, 80, 80, 60, 20, Qt.LeftButton)
+        verify(pan.count > 0)
+    }
+
+    // Zooming in a floating window can start pixel inspection while the button is down.
+    function test_panStartsAtItsOwnPress() {
+        const viewport = createControl(imageViewportComponent)
+        tryCompare(viewport, "imageStatus", Image.Ready, 5000)
+        viewport.windowMoveStartsOnDrag = true
+        const pan = createSpy(viewport, "panRequested")
+        mousePress(viewport, 100, 100, Qt.LeftButton)
+        viewport.windowedInspectionMode = true
+        mouseMove(viewport, 103, 102, -1, Qt.LeftButton)
+        mouseRelease(viewport, 103, 102, Qt.LeftButton)
+        compare(pan.count, 1)
+        compare(pan.signalArguments[0][0], 3)
+        compare(pan.signalArguments[0][1], 2)
+    }
+
     function test_rawFastStageUsesBoundedProgressiveRequest() {
         const viewport = createControl(imageViewportComponent)
         viewport.previewPhase = false

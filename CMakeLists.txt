@@ -600,6 +600,10 @@ set(LICASA_APPLICATION_SOURCES
         src/media/motion/motion_photo_session.h
         src/platform/native_window_ops.cpp
         src/platform/native_window_ops.h
+        src/platform/first_fullscreen_frame.cpp
+        src/platform/first_fullscreen_frame.h
+        src/platform/resting_pointer.cpp
+        src/platform/resting_pointer.h
         src/platform/wayland_resize_guard.cpp
         src/platform/wayland_resize_guard.h
         src/media/photo_asset_probe.cpp

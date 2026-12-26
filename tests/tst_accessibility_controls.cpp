@@ -1,8 +1,11 @@
+#include "platform/first_fullscreen_frame.h"
 #include "platform/native_window_ops.h"
+#include "platform/resting_pointer.h"
 #include "platform/wayland_resize_guard.h"
 
 #include <QAccessible>
 #include <QGuiApplication>
+#include <QMouseEvent>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickItem>
@@ -10,6 +13,7 @@
 #include <QSemaphore>
 #include <QSignalSpy>
 #include <QThread>
+#include <QWheelEvent>
 #include <QtTest>
 #include <atomic>
 #include <memory>
@@ -21,6 +25,107 @@ class QWaylandWindow : public QObject {
     Q_OBJECT
 };
 } // namespace QtWaylandClient
+
+// A floating window with its photo's middle at (300, 200), and the pointer as GNOME reports it.
+class PointerWindow final : public QWindow {
+  public:
+    PointerWindow()
+    {
+        resize(648, 432);
+        setTarget("Qt.point(300, 200)");
+        installEventFilter(new RestingPointer(this));
+    }
+    // With the type a QML property hands over.
+    void setTarget(const QByteArray& value)
+    {
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick; QtObject { property var target: " + value + " }", {});
+        const std::unique_ptr<QObject> object(component.create());
+        QVERIFY2(object, qPrintable(component.errorString()));
+        setProperty("restingPointerTarget", object->property("target"));
+    }
+    void appear()
+    {
+        show();
+        QVERIFY(QTest::qWaitForWindowExposed(this));
+    }
+    void switchedSize()
+    {
+        QWindowStateChangeEvent event(Qt::WindowFullScreen);
+        send(event);
+    }
+    void enter(QPointF place)
+    {
+        QEnterEvent event(place, place, mapToGlobal(place));
+        send(event);
+    }
+    // These return where the window itself sees the event.
+    QPointF mouse(QEvent::Type type, QPointF place, Qt::MouseButtons held = Qt::LeftButton,
+                  Qt::MouseButton button = Qt::LeftButton)
+    {
+        QMouseEvent event(type, place, mapToGlobal(place),
+                          type == QEvent::MouseMove ? Qt::NoButton : button, held, Qt::NoModifier);
+        return send(event);
+    }
+    QPointF wheel(QPointF place)
+    {
+        QWheelEvent event(place, mapToGlobal(place), {}, {0, 120}, Qt::NoButton, Qt::NoModifier,
+                          Qt::NoScrollPhase, false);
+        return send(event);
+    }
+
+  protected:
+    bool event(QEvent* event) override
+    {
+        if (event->isSinglePointEvent()) {
+            const auto* pointer = static_cast<QSinglePointEvent*>(event);
+            seen_.append(pointer->position());
+            consistent_ = consistent_ && pointer->globalPosition() == mapToGlobal(seen_.last());
+        }
+        return QWindow::event(event);
+    }
+
+  private:
+    QPointF send(QEvent& event)
+    {
+        seen_.clear();
+        consistent_ = true;
+        QSpontaneKeyEvent::setSpontaneous(&event);
+        qApp->notify(this, &event);
+        return seen_.size() == 1 && consistent_ ? seen_.first() : QPointF(-1, -1);
+    }
+    QList<QPointF> seen_;
+    bool consistent_ = true;
+};
+
+// Counts the frames it is asked to draw while it opens in full screen.
+class OpeningWindow final : public QWindow {
+  public:
+    int frames = 0;
+
+    void open()
+    {
+        new FirstFullscreenFrame(this);
+        show();
+        QTRY_VERIFY(isExposed());
+    }
+    void confirm(Qt::WindowState state)
+    {
+        setWindowState(state);
+        QWindowStateChangeEvent event(Qt::WindowNoState);
+        QSpontaneKeyEvent::setSpontaneous(&event);
+        qApp->notify(this, &event);
+    }
+    void askForFrame()
+    {
+        QExposeEvent event(QRegion(0, 0, width(), height()));
+        QCoreApplication::sendEvent(this, &event);
+    }
+
+  protected:
+    void exposeEvent(QExposeEvent*) override { ++frames; }
+};
 
 class AccessibilityControlsTest final : public QObject {
     Q_OBJECT
@@ -161,6 +266,110 @@ class AccessibilityControlsTest final : public QObject {
         QVERIFY(renderer->wait());
         // A stuck frame must delay the resize only briefly, never block it.
         QCOMPARE(ranAfterFrame, std::optional<bool>(finishes));
+    }
+
+    void firstFrameWaitsForFullScreen()
+    {
+        OpeningWindow window;
+        window.open();
+        window.confirm(Qt::WindowNoState);
+        window.askForFrame();
+        QCOMPARE(window.frames, 0);
+
+        window.confirm(Qt::WindowFullScreen);
+        window.askForFrame();
+        QVERIFY(window.frames > 0);
+        window.frames = 0;
+        window.askForFrame();
+        QCOMPARE(window.frames, 1);
+    }
+    void firstFrameIsDrawnWithoutConfirmation()
+    {
+        OpeningWindow window;
+        window.open();
+        QCOMPARE(window.frames, 0);
+        QTRY_COMPARE(window.frames, 1);
+    }
+    void clicksOfARestingPointerReachThePhoto()
+    {
+        const QPointF photo(300, 200);
+        const QPointF inOldWindow(1280, 764);
+        PointerWindow window;
+        window.appear();
+        QCOMPARE(window.mouse(QEvent::MouseMove, inOldWindow, Qt::NoButton), inOldWindow);
+        window.switchedSize();
+
+        // A double-click, and a wheel step.
+        QCOMPARE(window.mouse(QEvent::MouseButtonPress, inOldWindow), photo);
+        QCOMPARE(window.mouse(QEvent::MouseButtonRelease, inOldWindow, Qt::NoButton), photo);
+        QCOMPARE(window.mouse(QEvent::MouseButtonPress, inOldWindow), photo);
+        QCOMPARE(window.mouse(QEvent::MouseButtonDblClick, inOldWindow), photo);
+        QCOMPARE(window.mouse(QEvent::MouseButtonRelease, inOldWindow, Qt::NoButton), photo);
+        QCOMPARE(window.wheel(inOldWindow), photo);
+
+        // A drag. Its first move reveals the pointer's real place, which must not count as moving.
+        QCOMPARE(window.mouse(QEvent::MouseButtonPress, inOldWindow), photo);
+        QCOMPARE(window.mouse(QEvent::MouseMove, QPointF(27, 336)), photo);
+        QCOMPARE(window.mouse(QEvent::MouseMove, QPointF(39, 340)), photo + QPointF(12, 4));
+        QCOMPARE(window.mouse(QEvent::MouseButtonPress, QPointF(39, 340),
+                              Qt::LeftButton | Qt::RightButton, Qt::RightButton),
+                 photo + QPointF(12, 4));
+        QCOMPARE(window.mouse(QEvent::MouseButtonRelease, QPointF(39, 340), Qt::NoButton),
+                 photo + QPointF(12, 4));
+        QCOMPARE(window.mouse(QEvent::MouseMove, QPointF(40, 341), Qt::NoButton), QPointF(40, 341));
+    }
+
+    void pointerPlaceIsTrustedOnceTheSizeHasSettled_data()
+    {
+        QTest::addColumn<bool>("enters");
+        QTest::newRow("moves") << false;
+        QTest::newRow("enters") << true;
+    }
+    void pointerPlaceIsTrustedOnceTheSizeHasSettled()
+    {
+        QFETCH(bool, enters);
+        const QPointF photo(300, 200);
+        PointerWindow window;
+        window.appear();
+        window.switchedSize();
+        const auto report = [&](QPointF place) {
+            if (enters) {
+                window.enter(place);
+            } else {
+                window.mouse(QEvent::MouseMove, place, Qt::NoButton);
+            }
+        };
+        // GNOME reports places in the shrinking window while it animates the change.
+        report(QPointF(249, 253));
+        QCOMPARE(window.wheel(QPointF(249, 253)), photo);
+        QTest::qWait(260);
+        QCOMPARE(window.wheel(QPointF(249, 253)), photo);
+        report(QPointF(27, 336));
+        QCOMPARE(window.wheel(QPointF(27, 336)), QPointF(27, 336));
+        QCOMPARE(window.mouse(QEvent::MouseButtonPress, QPointF(27, 336)), QPointF(27, 336));
+    }
+
+    void pointerIsLeftAloneWhereItsPlaceIsKnown()
+    {
+        const QPointF place(1280, 764);
+        PointerWindow window;
+        // A window that appears in full screen changes its state as well.
+        window.switchedSize();
+        QCOMPARE(window.mouse(QEvent::MouseButtonPress, place), place);
+        QCOMPARE(window.mouse(QEvent::MouseButtonRelease, place, Qt::NoButton), place);
+        window.appear();
+        // The press that causes the change ends where it began.
+        QCOMPARE(window.mouse(QEvent::MouseButtonPress, place), place);
+        window.switchedSize();
+        QCOMPARE(window.mouse(QEvent::MouseButtonRelease, place, Qt::NoButton), place);
+        // A question is open, which a guess must not answer.
+        window.setTarget("undefined");
+        QCOMPARE(window.mouse(QEvent::MouseButtonPress, place), place);
+        QCOMPARE(window.wheel(place), place);
+        // GNOME kept the release of the last press to move the window with it.
+        window.setTarget("Qt.point(300, 200)");
+        QCOMPARE(window.mouse(QEvent::MouseButtonPress, place), QPointF(300, 200));
+        QCOMPARE(window.mouse(QEvent::MouseMove, QPointF(27, 336), Qt::NoButton), QPointF(27, 336));
     }
 
     void disabledSettingsSliderRejectsAccessibleEdits()

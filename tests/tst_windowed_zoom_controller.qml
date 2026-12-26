@@ -453,6 +453,27 @@ Item {
             compare(controller.restoreGeometry, Qt.rect(350, 325, 300, 150));
         }
 
+        function test_hiddenFullscreenWindowTakesItsFloatingSizeBeforeItAppears() {
+            controller.reset();
+            nativeOps.nativeGeometry = Qt.rect(0, 0, 1360, 860);
+            host.fullScreenMode = true;
+            controller.prepareFloatingSize();
+            const prepared = nativeOps.nativeGeometry;
+            compare(prepared, Qt.rect(350, 325, 300, 150));
+            compare(controller.geometryAnchorActive, false);
+            compare(controller.stateValid, false);
+
+            host.fullScreenMode = false;
+            controller.restore();
+            compare(nativeOps.nativeGeometry, prepared);
+
+            host.fullScreenMode = true;
+            host.imageReady = false;
+            nativeOps.nativeGeometry = Qt.rect(0, 0, 1360, 860);
+            controller.prepareFloatingSize();
+            compare(nativeOps.nativeGeometry, Qt.rect(0, 0, 1360, 860));
+        }
+
         function test_lateWindowedConfigureRetainsImageSizedBounds_data() {
             return [{tag: "during-capture-suppression", delay: 40},
                     {tag: "after-capture-suppression", delay: 290}];
