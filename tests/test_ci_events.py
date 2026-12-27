@@ -193,20 +193,22 @@ class Receipts(unittest.TestCase):
 
     def test_metadata_edits_preserve_inflight_checks_and_retargets_replace_them(self):
         concurrency=yaml.load((ROOT/'.github/workflows/ci.yml').read_text(),Loader=yaml.BaseLoader)['concurrency']
-        def actual(event='pull_request',action='synchronize',base=False,run='100',ref='refs/pull/7/merge'):
+        def actual(event='pull_request',action='synchronize',base=None,run='100',ref='refs/pull/7/merge'):
             values={'github.event_name':event,'github.event.action':action,'github.event.changes.base':base,
                     'github.event.pull_request.number':7,'github.workflow':'Verify','github.run_id':run,'github.ref':ref}
             def evaluate(match):
                 expression=re.sub(r'github\.[a-zA-Z_.]+',lambda token:repr(values[token.group()]),match.group(1))
                 return eval(expression.replace('&&',' and ').replace('||',' or '),
-                            {'__builtins__':{}},{'startsWith':lambda text,prefix:text.startswith(prefix)})
+                            {'__builtins__':{}},{'null':None,'startsWith':lambda text,prefix:text.startswith(prefix)})
             group=re.sub(r'\$\{\{(.*?)\}\}',lambda match:str(evaluate(match)),concurrency['group'])
             cancel=evaluate(re.fullmatch(r'\$\{\{(.*?)\}\}',concurrency['cancel-in-progress']))
-            return group,bool(cancel)
+            # GitHub rejects the whole run unless this is a boolean.
+            self.assertIsInstance(cancel,bool)
+            return group,cancel
         running,cancel=actual();self.assertTrue(cancel)
         for action in ('opened','synchronize','ready_for_review','converted_to_draft','closed'):
             self.assertEqual(actual(action=action,run='101'),(running,True))
-        self.assertEqual(actual(action='edited',base=True,run='102'),(running,True))
+        self.assertEqual(actual(action='edited',base={'ref':{'from':'work'}},run='102'),(running,True))
         metadata,cancel=actual(action='edited',run='103')
         self.assertNotEqual(metadata,running);self.assertFalse(cancel)
         self.assertNotEqual(metadata,actual(action='edited',run='104')[0])
