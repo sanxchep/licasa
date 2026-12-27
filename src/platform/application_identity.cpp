@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QRegularExpression>
 
 #if defined(LICASA_EXECUTABLE_HASH_OPENSSL)
 #include <array>
@@ -83,6 +84,62 @@ bool isHeadlessLifecycleControl(const QByteArray& commandLine)
         "stop-for-update", "cancel-update", "quit"};
     return operations.contains(arguments.at(2));
 }
+
+// Field 22 of /proc/<pid>/stat, the start time in clock ticks since boot; empty for a zombie or a
+// process that has gone.
+QByteArray startTicks(qint64 pid)
+{
+#if defined(Q_OS_LINUX)
+    QFile stat(QStringLiteral("/proc/%1/stat").arg(pid));
+    if (!stat.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    const QByteArray record = stat.read(8192);
+    const qsizetype endName = record.lastIndexOf(')');
+    if (endName < 0) {
+        return {};
+    }
+    const auto fields = record.mid(endName + 2).simplified().split(' ');
+    // Field 3 is the first field after the parenthesized command name.
+    if (fields.size() <= 19 || fields.at(0) == "Z") {
+        return {};
+    }
+    return fields.at(19);
+#else
+    Q_UNUSED(pid);
+    return {};
+#endif
+}
+
+#if defined(Q_OS_LINUX)
+// A launch that is not yet a copy: it is too new to have reached the launch lock, or it has that
+// file open because it holds the lock or waits for it. One that has since gone is not one either.
+bool launchStillStarting(qint64 pid, const QString& lockPath, int startingSeconds)
+{
+    const QByteArray start = startTicks(pid);
+    if (start.isEmpty()) {
+        return true;
+    }
+    const qulonglong ours = startTicks(QCoreApplication::applicationPid()).toULongLong();
+    const qulonglong theirs = start.toULongLong();
+    if (theirs + qulonglong(startingSeconds) * qulonglong(::sysconf(_SC_CLK_TCK)) > ours) {
+        return true;
+    }
+    struct stat lock {};
+    if (lockPath.isEmpty() || ::stat(QFile::encodeName(lockPath).constData(), &lock) != 0) {
+        return false;
+    }
+    const QDir descriptors(QStringLiteral("/proc/%1/fd").arg(pid));
+    for (const QString& entry : descriptors.entryList(QDir::AllEntries | QDir::NoDotAndDotDot)) {
+        struct stat held {};
+        if (::stat(QFile::encodeName(descriptors.filePath(entry)).constData(), &held) == 0 &&
+            held.st_dev == lock.st_dev && held.st_ino == lock.st_ino) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 
 } // namespace
 
@@ -181,22 +238,12 @@ bool canReuseExecutableGeneration(qint64 firstPid, qint64 secondPid)
 QString processStartIdentity(qint64 pid)
 {
 #if defined(Q_OS_LINUX)
-    QFile stat(QStringLiteral("/proc/%1/stat").arg(pid));
+    const QByteArray ticks = startTicks(pid);
     QFile boot(QStringLiteral("/proc/sys/kernel/random/boot_id"));
-    if (!stat.open(QIODevice::ReadOnly) || !boot.open(QIODevice::ReadOnly)) {
+    if (ticks.isEmpty() || !boot.open(QIODevice::ReadOnly)) {
         return {};
     }
-    const QByteArray record = stat.read(8192);
-    const qsizetype endName = record.lastIndexOf(')');
-    if (endName < 0) {
-        return {};
-    }
-    const auto fields = record.mid(endName + 2).simplified().split(' ');
-    // Field 3 is the first field after the parenthesized command name.
-    if (fields.size() <= 19 || fields.at(0) == "Z") {
-        return {};
-    }
-    return QString::fromLatin1(boot.read(128).trimmed() + ':' + fields.at(19));
+    return QString::fromLatin1(boot.read(128).trimmed() + ':' + ticks);
 #else
     Q_UNUSED(pid);
     return {};
@@ -305,6 +352,34 @@ QString applicationLaunchPath()
     return identity.executablePath;
 }
 
+QString runningSnapDirectory()
+{
+    const QString snap = QDir::cleanPath(qEnvironmentVariable("SNAP"));
+    const QString executable = processExecutablePath(QCoreApplication::applicationPid());
+    return QDir::isAbsolutePath(snap) && executable.startsWith(snap + QLatin1Char('/')) ? snap
+                                                                                        : QString{};
+}
+
+bool snapRevisionIsCurrent(const QString& snapDirectory)
+{
+    const QFileInfo revision(snapDirectory);
+    const QString current =
+        QFile::symLinkTarget(revision.dir().filePath(QStringLiteral("current")));
+    return !current.isEmpty() && QFileInfo(current).fileName() == revision.fileName();
+}
+
+bool snapRevisionInstalled(const QString& snapDirectory, const QString& revision)
+{
+    // Store revisions are numbers; locally installed ones are numbers after an x.
+    static const QRegularExpression name(
+        QRegularExpression::anchoredPattern(QStringLiteral("x?[0-9]{1,9}")));
+    if (snapDirectory.isEmpty() || !name.match(revision).hasMatch()) {
+        return false;
+    }
+    const QDir snap = QFileInfo(snapDirectory).dir();
+    return QFileInfo(snap.filePath(revision + QStringLiteral("/meta/snap.yaml"))).isFile();
+}
+
 QJsonObject ApplicationIdentity::toJson() const
 {
     return {{QStringLiteral("protocol"), 1},
@@ -345,13 +420,20 @@ QString lifecycleEndpointName()
     return name;
 }
 
+QString launchLockPath()
+{
+    const QString endpoint = lifecycleEndpointName();
+    return endpoint.isEmpty() ? QString{} : endpoint + QStringLiteral(".launch");
+}
+
 namespace {
 
 enum class ProcessProbeMode { StrictAbsence, ScopedAbsence, GuiStartup };
 
+// startingSeconds, when not negative, leaves out launches that are still starting.
 bool installationProcessExists(QString* reason, ProcessProbeMode mode,
                                int* unknownProcessCount = nullptr,
-                               bool* controlClientPending = nullptr)
+                               bool* controlClientPending = nullptr, int startingSeconds = -1)
 {
     if (unknownProcessCount) {
         *unknownProcessCount = 0;
@@ -361,6 +443,7 @@ bool installationProcessExists(QString* reason, ProcessProbeMode mode,
     }
 #if defined(Q_OS_LINUX)
     const QString self = processExecutablePath(QCoreApplication::applicationPid());
+    const QString launchLock = startingSeconds < 0 ? QString{} : launchLockPath();
     const auto entries = QDir(QStringLiteral("/proc")).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     for (const QString& entry : entries) {
         bool numeric = false;
@@ -502,6 +585,9 @@ bool installationProcessExists(QString* reason, ProcessProbeMode mode,
                 }
                 return true;
             }
+            if (startingSeconds >= 0 && launchStillStarting(pid, launchLock, startingSeconds)) {
+                continue;
+            }
             if (reason) {
                 *reason =
                     QStringLiteral("An existing process (%1) could not be identified through "
@@ -514,6 +600,7 @@ bool installationProcessExists(QString* reason, ProcessProbeMode mode,
 #else
     Q_UNUSED(reason);
     Q_UNUSED(mode);
+    Q_UNUSED(startingSeconds);
 #endif
     return false;
 }
@@ -525,6 +612,12 @@ bool sameInstallationProcessExists(QString* reason, bool requireCompleteInspecti
     return installationProcessExists(reason, requireCompleteInspection
                                                  ? ProcessProbeMode::StrictAbsence
                                                  : ProcessProbeMode::GuiStartup);
+}
+
+bool establishedCopyExists(QString* reason, int startingSeconds)
+{
+    return installationProcessExists(reason, ProcessProbeMode::GuiStartup, nullptr, nullptr,
+                                     startingSeconds);
 }
 
 bool scopedInstallationProcessExists(QString* reason, int* unknownProcessCount,

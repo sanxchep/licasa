@@ -1,5 +1,6 @@
 #include "imaging/early_decode.h"
 
+#include "imaging/compressed_input.h"
 #include "imaging/image_decode_contract.h"
 
 #include <QDeadlineTimer>
@@ -91,11 +92,11 @@ void EarlyDecode::run()
 {
     QElapsedTimer timer;
     timer.start();
-    std::optional<Result> result;
+    std::optional<Result> decoded;
     QImageReader reader(path_);
     ImageDecodeContract::configure(reader, maximumPixels_, &cancelled_, true);
     reader.setAutoTransform(true);
-    QSize size = ImageDecodeContract::rasterSize(reader);
+    QSize size = inflatesWithinLimit(path_) ? ImageDecodeContract::rasterSize(reader) : QSize();
     // The identity of the file the reader actually opened, not of whatever the path names later.
     const auto* file = qobject_cast<const QFile*>(reader.device());
     const auto opened = file ? externalFileIdentity(*file) : std::nullopt;
@@ -115,15 +116,15 @@ void EarlyDecode::run()
         // A change during the read gives the file another identity, which result() refuses.
         Result made{ImageDecodeContract::readRaster(reader), *opened};
         if (!made.full.isNull() && !cancelled_.load(std::memory_order_relaxed)) {
-            result = std::move(made);
+            decoded = std::move(made);
         }
     }
     if (qEnvironmentVariableIsSet("LICASA_TRACE_DECODE_PHASES")) {
         qInfo().noquote() << "[Licasa] Early decode: worker_ms=" << timer.nsecsElapsed() / 1e6
-                          << "full=" << (result ? result->full.size() : QSize());
+                          << "full=" << (decoded ? decoded->full.size() : QSize());
     }
     QMutexLocker lock(&mutex_);
-    result_ = std::move(result);
+    result_ = std::move(decoded);
     done_ = true;
     finished_.wakeAll();
 }

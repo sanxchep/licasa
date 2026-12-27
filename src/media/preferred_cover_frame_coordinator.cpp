@@ -12,6 +12,14 @@ bool PreferredCoverFrameCoordinator::currentIsPreferred() const noexcept
     return hasCurrentValue_ && preferredValue_ && currentValue_ == *preferredValue_;
 }
 
+qreal PreferredCoverFrameCoordinator::preferredPosition() const noexcept
+{
+    if (!preferredValue_ || span_ <= 0 || *preferredValue_ < 0 || *preferredValue_ > span_) {
+        return -1;
+    }
+    return qreal(*preferredValue_) / qreal(span_);
+}
+
 void PreferredCoverFrameCoordinator::setSource(const QUrl& sourceUrl, PreferredCoverFrameKind kind)
 {
     if (sourceUrl_ == sourceUrl && kind_ && *kind_ == kind) {
@@ -28,6 +36,13 @@ void PreferredCoverFrameCoordinator::setSource(const QUrl& sourceUrl, PreferredC
     maybeApplyPreferred();
 }
 
+void PreferredCoverFrameCoordinator::clearMotionSource()
+{
+    if (kind_ && *kind_ == PreferredCoverFrameKind::MotionTimestampUs) {
+        clearSource();
+    }
+}
+
 void PreferredCoverFrameCoordinator::clearSource()
 {
     const bool changed = !sourceUrl_.isEmpty() || kind_.has_value() ||
@@ -38,6 +53,7 @@ void PreferredCoverFrameCoordinator::clearSource()
     kind_.reset();
     preferredValue_.reset();
     currentValue_ = 0;
+    span_ = 0;
     hasCurrentValue_ = false;
     canSetCurrent_ = false;
     canApplyPreferred_ = false;
@@ -51,12 +67,14 @@ void PreferredCoverFrameCoordinator::clearSource()
 }
 
 void PreferredCoverFrameCoordinator::setCurrentState(qint64 value, bool canSetCurrent,
-                                                     bool canApplyPreferred)
+                                                     bool canApplyPreferred, qint64 span)
 {
     const bool oldIsPreferred = currentIsPreferred();
     const bool changed = currentValue_ != value || !hasCurrentValue_ ||
-                         canSetCurrent_ != canSetCurrent || canApplyPreferred_ != canApplyPreferred;
+                         canSetCurrent_ != canSetCurrent ||
+                         canApplyPreferred_ != canApplyPreferred || span_ != span;
 
+    span_ = span;
     currentValue_ = value;
     hasCurrentValue_ = true;
     canSetCurrent_ = canSetCurrent;

@@ -11,7 +11,10 @@
 
 namespace Licasa {
 
-inline constexpr quint32 kMotionPhotoBackendAbi = 4;
+inline constexpr quint32 kMotionPhotoBackendAbi = 5;
+
+// Why playback stopped, coarse enough to tell a person what to do about it.
+enum class MotionPhotoFailure { None, Busy, TooLarge, Unavailable, Unreadable };
 
 struct MotionPhotoBackendState {
     bool active = false;
@@ -20,6 +23,7 @@ struct MotionPhotoBackendState {
     qint64 durationMs = 0;
     bool seekable = false;
     QString errorString;
+    MotionPhotoFailure failure = MotionPhotoFailure::None;
 };
 
 class MotionPhotoBackend {
@@ -34,6 +38,8 @@ class MotionPhotoBackend {
     virtual void pause() = 0;
     virtual void resume() = 0;
     virtual void seek(qint64 positionMs) = 0;
+    // Pauses and shows the neighbouring video frame: -1 before, +1 after.
+    virtual void step(int direction) = 0;
     virtual std::optional<MotionPhotoFrameRaster> captureCurrentFrame() const = 0;
 };
 

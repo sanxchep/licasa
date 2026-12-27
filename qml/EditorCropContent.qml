@@ -20,6 +20,7 @@ Column {
     required property int buttonMotionDuration
     property real imageWidth: 0
     property real imageHeight: 0
+    readonly property real customAspectRatio: validatedCustomAspectRatio()
 
     signal cropStarted()
     signal cropPresetRequested(string presetName)
@@ -35,15 +36,32 @@ Column {
 
     spacing: 12
 
-    function customAspectRatioIsValid() {
-        const widthValue = Number(customAspectWidthText)
-        const heightValue = Number(customAspectHeightText)
-        if (!Number.isFinite(widthValue) || !Number.isFinite(heightValue)
-                || widthValue < 0.01 || widthValue > 9999
-                || heightValue < 0.01 || heightValue > 9999) return false
-        if (imageWidth <= 0 || imageHeight <= 0) return true
-        const normalized = (widthValue / heightValue) / (imageWidth / imageHeight)
-        return normalized >= .02 - 1e-10 && normalized <= 50 + 1e-10
+    function validatedCustomAspectRatio() {
+        if (!customWidthInput.acceptableInput || !customHeightInput.acceptableInput)
+            return 0
+
+        // The DoubleValidators and Qt.locale() use Qt's default numeric locale.
+        const locale = Qt.locale()
+        let ratio
+        try {
+            ratio = Number.fromLocaleString(locale, customWidthInput.text)
+                / Number.fromLocaleString(locale, customHeightInput.text)
+        } catch (error) {
+            return 0
+        }
+        if (!Number.isFinite(ratio) || ratio <= 0)
+            return 0
+        if (imageWidth <= 0 || imageHeight <= 0)
+            return ratio
+        const normalized = ratio / (imageWidth / imageHeight)
+        return normalized >= .02 - 1e-10 && normalized <= 50 + 1e-10 ? ratio : 0
+    }
+
+    function keepRatioEnterInField(event) {
+        // Even invalid input owns Enter while editing. The viewer's shortcut
+        // would otherwise commit the current crop draft.
+        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+            event.accepted = true
     }
 
     function openCustomAspectEditor() {
@@ -52,12 +70,8 @@ Column {
     }
 
     function applyCustomAspectRatio() {
-        if (!customAspectRatioIsValid())
-            return
-
-        const widthValue = Number(customAspectWidthText)
-        const heightValue = Number(customAspectHeightText)
-        customCropAspectRatioRequested(widthValue / heightValue)
+        if (customAspectRatio > 0)
+            customCropAspectRatioRequested(customAspectRatio)
     }
 
     Timer {
@@ -253,6 +267,7 @@ Column {
                                 decimals: 3
                                 notation: DoubleValidator.StandardNotation
                             }
+                            Keys.onShortcutOverride: function(event) { root.keepRatioEnterInField(event) }
                             onTextEdited: root.customAspectWidthTextEdited(text)
                             onAccepted: root.applyCustomAspectRatio()
                         }
@@ -314,6 +329,7 @@ Column {
                                 decimals: 3
                                 notation: DoubleValidator.StandardNotation
                             }
+                            Keys.onShortcutOverride: function(event) { root.keepRatioEnterInField(event) }
                             onTextEdited: root.customAspectHeightTextEdited(text)
                             onAccepted: root.applyCustomAspectRatio()
                         }
@@ -330,7 +346,7 @@ Column {
                     sectionStyle: true
                     textAlignment: Text.AlignHCenter
                     affirmative: true
-                    enabled: root.customAspectRatioIsValid()
+                    enabled: root.customAspectRatio > 0
                     animationDuration: root.buttonMotionDuration
                     onClicked: root.applyCustomAspectRatio()
                 }

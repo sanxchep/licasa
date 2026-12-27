@@ -18,6 +18,8 @@ noextract=("${_appimage}")
 
 prepare() {
     chmod +x "${srcdir}/${_appimage}"
+    # A rebuild in the same directory must not package files left by the last one.
+    rm -rf -- "${srcdir}/squashfs-root"
     (cd "${srcdir}" && "./${_appimage}" --appimage-extract >/dev/null)
     test -f "${srcdir}/squashfs-root/AppRun"
     test -f "${srcdir}/squashfs-root/usr/share/applications/licasa.desktop"

@@ -235,6 +235,9 @@ bool WindowManager::createWindow(const QUrl& initialUrl, bool startHidden, bool 
         if (motionSessionGuard) {
             motionSessionGuard->clearAsset();
         }
+        if (mediaState->coverCoordinator) {
+            mediaState->coverCoordinator->clearMotionSource();
+        }
         if (mediaState->motionService) {
             mediaState->motionService->clearAsset();
         }
@@ -411,16 +414,29 @@ bool WindowManager::openInNewWindow(const QUrl& url)
             continue;
         }
 
+        const QVariant requiresNewWindow = window->property("openRequiresNewWindow");
+        if (!requiresNewWindow.isValid() || requiresNewWindow.toBool()) {
+            continue;
+        }
         const QUrl residentUrl = window->property("residentImageUrl").toUrl();
-        const bool uneditedDefault =
-            residentUrl == defaultImageUrl() && !window->property("editorHasAdjustments").toBool();
-        if (!window->isVisible() || residentUrl.isEmpty() || uneditedDefault) {
+        if (!window->isVisible() || residentUrl.isEmpty() || residentUrl == defaultImageUrl()) {
             session->requestOpen(url);
             return true;
         }
     }
 
     return createWindow(url, false, false);
+}
+
+void WindowManager::openInNewWindows(QList<QUrl> urls)
+{
+    if (urls.isEmpty()) {
+        return;
+    }
+    QTimer::singleShot(0, this, [this, urls]() mutable {
+        openInNewWindow(urls.takeFirst());
+        openInNewWindows(std::move(urls));
+    });
 }
 
 void WindowManager::destroyWindow(QObject* object)
@@ -430,22 +446,39 @@ void WindowManager::destroyWindow(QObject* object)
         return;
     }
 
-    releasePictureResources();
+    releasePictureResources(window);
     window->hide();
     window->deleteLater();
 }
 
-void WindowManager::releasePictureResources()
+QSet<QString> WindowManager::picturesShownBesides(const QObject* releasing) const
+{
+    QSet<QString> paths;
+    if (!releasing) {
+        return paths;
+    }
+    for (const QPointer<QQuickWindow>& window : windows_) {
+        if (window && window != releasing) {
+            const QUrl url = window->property("residentImageUrl").toUrl();
+            if (url.isLocalFile()) {
+                paths.insert(url.toLocalFile());
+            }
+        }
+    }
+    return paths;
+}
+
+void WindowManager::releasePictureResources(QObject* releasing)
 {
     if (imageProvider_) {
-        imageProvider_->releasePictureResources();
+        imageProvider_->releasePictureResources(false, {}, picturesShownBesides(releasing));
     }
 }
 
-void WindowManager::releasePictureResourcesForNavigation(const QUrl& nextImage)
+void WindowManager::releasePictureResourcesForNavigation(const QUrl& nextImage, QObject* releasing)
 {
     if (imageProvider_) {
-        imageProvider_->releasePictureResources(true, nextImage);
+        imageProvider_->releasePictureResources(true, nextImage, picturesShownBesides(releasing));
     }
 }
 
@@ -577,7 +610,7 @@ void WindowManager::registerWindow(QQuickWindow* window)
         }
         QTimer::singleShot(0, window, [this, window] {
             if (!window->isVisible() && window->property("residentImageUrl").toUrl().isEmpty()) {
-                releasePictureResources();
+                releasePictureResources(window);
             }
             const auto* session =
                 window->findChild<WindowSession*>(QString(), Qt::FindDirectChildrenOnly);

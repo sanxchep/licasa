@@ -432,12 +432,23 @@ def inspect_recovery(gate: InstallationGate, journal: dict, binary: Path, family
         raise LifecycleError("Recovery found an owned or registered viewer; fully Quit it before retrying. No recovery files were replaced.")
 
 
+def _nothing_to_restore(journal: dict) -> bool:
+    # No installed file is touched before "replacing" is recorded, and an
+    # interrupted installer may already have removed the directory named here.
+    work = journal.get("recoveryRoot")
+    return (journal["state"] in {"preflight", "prepared", "stopped"}
+            and not (work and os.path.lexists(work)))
+
+
 def recover_appimage(gate: InstallationGate) -> None:
     journal = gate.read()
     if not journal:
         return
     if journal["state"] == "verified":
         cleanup_completed_recovery(gate, journal, ".licasa-appimage.")
+        return
+    if _nothing_to_restore(journal):
+        gate.write("verified", outcome="recovered", restart="deferred", recoveryRoot="")
         return
     work = absolute(journal.get("recoveryRoot", ""))
     if work.parent != gate.root.parent or not work.name.startswith(".licasa-appimage."):
@@ -508,6 +519,9 @@ def recover_overlay(gate: InstallationGate) -> None:
     if journal["state"] == "verified":
         cleanup_completed_recovery(gate, journal, ".licasa-local.")
         return
+    if _nothing_to_restore(journal):
+        gate.write("verified", outcome="recovered", restart="deferred", recoveryRoot="")
+        return
     work = absolute(journal.get("recoveryRoot", ""))
     if work.parent != gate.root.parent or not work.name.startswith(".licasa-local."):
         raise LifecycleError("Invalid Local recovery directory.")
@@ -532,7 +546,7 @@ def recover_overlay(gate: InstallationGate) -> None:
         for value in reversed(journal.get("createdDirectories", [])):
             try:
                 (gate.root / _relative(value)).rmdir()
-            except (FileNotFoundError, OSError):
+            except OSError:
                 pass
     gate.write("verified", outcome="recovered", restart="deferred")
     shutil.rmtree(work)

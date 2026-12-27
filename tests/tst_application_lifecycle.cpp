@@ -1,65 +1,99 @@
 #include "app/application_lifecycle.h"
+#include "platform/application_identity.h"
 
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QScopeGuard>
+#include <QTemporaryDir>
 #include <QtTest>
 
 class ApplicationLifecycleTests final : public QObject {
     Q_OBJECT
 
   private slots:
-    void snapLoginBackgroundHasFiniteLifetime()
+    void visibleWindowAlwaysKeepsTheProcess()
     {
-        Licasa::BackgroundIdlePolicy policy;
-        QVERIFY(!policy.observe(500, 0, true, true));
-        QCOMPARE(policy.remainingMs(500), qint64(60000));
-        QVERIFY(!policy.observe(60499, 0, true, true));
-        QVERIFY(policy.observe(60500, 0, true, true));
-        QCOMPARE(policy.remainingMs(60500), qint64(0));
-    }
-
-    void probesAndMaintenanceCannotExtendDeadline()
-    {
-        Licasa::BackgroundIdlePolicy policy;
-        QVERIFY(!policy.observe(0, 0, true, true));
-        for (qint64 time = 1; time < 60000; time += 37) {
-            QVERIFY(!policy.observe(time, 0, true, true));
-            QCOMPARE(policy.remainingMs(time), qint64(60000) - time);
+        for (const bool background : {false, true}) {
+            for (const bool superseded : {false, true}) {
+                QVERIFY(!Licasa::hiddenInstanceShouldExit(1, background, superseded));
+                QVERIFY(!Licasa::hiddenInstanceShouldExit(2, background, superseded));
+            }
         }
-        QVERIFY(policy.observe(60000, 0, true, true));
-        QVERIFY(policy.observe(70000, 0, true, true));
     }
 
-    void visibleUserActivityStartsNextPeriodOnlyAfterClose()
+    // There is no idle deadline: an enabled background copy of the current revision stays.
+    void hiddenProcessStaysOnlyWhileEnabledAndCurrent()
     {
-        Licasa::BackgroundIdlePolicy policy;
-        QVERIFY(!policy.observe(0, 0, true, true));
-        QVERIFY(!policy.observe(59000, 1, true, true));
-        QCOMPARE(policy.remainingMs(59000), qint64(-1));
-        QVERIFY(!policy.observe(120000, 2, true, true));
-        QVERIFY(!policy.observe(120001, 1, true, true));
-        QVERIFY(!policy.observe(120002, 0, true, true));
-        QCOMPARE(policy.remainingMs(120002), qint64(60000));
-        QVERIFY(!policy.observe(180001, 0, true, true));
-        QVERIFY(policy.observe(180002, 0, true, true));
+        QVERIFY(!Licasa::hiddenInstanceShouldExit(0, true, false));
+        QVERIFY(Licasa::hiddenInstanceShouldExit(0, false, false));
+        QVERIFY(Licasa::hiddenInstanceShouldExit(0, true, true));
+        QVERIFY(Licasa::hiddenInstanceShouldExit(0, false, true));
     }
 
-    void disabledBackgroundRetiresOnlyHiddenInstance()
+    void snapRevisionFollowsTheCurrentLink()
     {
-        Licasa::BackgroundIdlePolicy policy;
-        QVERIFY(!policy.observe(0, 1, false, true));
-        QCOMPARE(policy.remainingMs(0), qint64(-1));
-        QVERIFY(policy.observe(1, 0, false, true));
-        QCOMPARE(policy.remainingMs(1), qint64(0));
-        QVERIFY(!policy.observe(2, 1, false, false));
-        QVERIFY(policy.observe(3, 0, false, false));
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QDir snap(root.path());
+        QVERIFY(snap.mkpath(QStringLiteral("7")));
+        QVERIFY(snap.mkpath(QStringLiteral("x2")));
+        const QString running = snap.filePath(QStringLiteral("7"));
+        const QString current = snap.filePath(QStringLiteral("current"));
+        QVERIFY(!Licasa::snapRevisionIsCurrent(running));   // No link: the snap was removed.
+        QVERIFY(QFile::link(QStringLiteral("7"), current)); // Relative, as snapd writes it.
+        QVERIFY(Licasa::snapRevisionIsCurrent(running));
+        QVERIFY(QFile::remove(current));
+        QVERIFY(QFile::link(QStringLiteral("x2"), current));
+        QVERIFY(!Licasa::snapRevisionIsCurrent(running));
     }
 
-    void nonSnapKeepsOptedInBackgroundBehavior()
+    void onlyMountedRevisionsOfThisSnapCountAsInstalled()
     {
-        Licasa::BackgroundIdlePolicy policy;
-        QVERIFY(!policy.observe(0, 0, true, false));
-        QVERIFY(!policy.observe(86400000, 0, true, false));
-        QCOMPARE(policy.remainingMs(86400000), qint64(-1));
-        QVERIFY(policy.observe(86400001, 0, false, false));
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QDir snap(root.path());
+        for (const auto& revision : {QStringLiteral("7"), QStringLiteral("x2")}) {
+            QVERIFY(snap.mkpath(revision + QStringLiteral("/meta")));
+            QFile manifest(snap.filePath(revision + QStringLiteral("/meta/snap.yaml")));
+            QVERIFY(manifest.open(QIODevice::WriteOnly));
+        }
+        QVERIFY(QFile::link(QStringLiteral("x2"), snap.filePath(QStringLiteral("current"))));
+        const QString running = snap.filePath(QStringLiteral("7"));
+        QVERIFY(Licasa::snapRevisionInstalled(running, QStringLiteral("7")));
+        QVERIFY(Licasa::snapRevisionInstalled(running, QStringLiteral("x2")));
+        QVERIFY(!Licasa::snapRevisionInstalled(running, QStringLiteral("8")));
+        QVERIFY(!Licasa::snapRevisionInstalled({}, QStringLiteral("7")));
+        // A revision is a number, or x and a number; anything else is not looked up.
+        for (const char* name : {"", "x", "current", "7/", "../x2", "x-2"}) {
+            QVERIFY2(!Licasa::snapRevisionInstalled(running, QString::fromLatin1(name)), name);
+        }
+    }
+
+    void onlyTheSnapRunningThisExecutableCounts()
+    {
+        const bool hadSnap = qEnvironmentVariableIsSet("SNAP");
+        const QByteArray savedSnap = qgetenv("SNAP");
+        const auto restore = qScopeGuard([&] {
+            if (hadSnap) {
+                qputenv("SNAP", savedSnap);
+            } else {
+                qunsetenv("SNAP");
+            }
+        });
+        const QString directory = QFileInfo(QCoreApplication::applicationFilePath()).absolutePath();
+        qunsetenv("SNAP");
+        QVERIFY(Licasa::runningSnapDirectory().isEmpty());
+        qputenv("SNAP", QFile::encodeName(directory + QLatin1Char('/')));
+        QCOMPARE(Licasa::runningSnapDirectory(), directory);
+        // Variables inherited from another snap, such as an editor's terminal.
+        for (const auto& other :
+             {QStringLiteral("/snap/code/123"), directory + QStringLiteral("-other"),
+              QStringLiteral("relative"), QString()}) {
+            qputenv("SNAP", QFile::encodeName(other));
+            QVERIFY2(Licasa::runningSnapDirectory().isEmpty(), qPrintable(other));
+        }
     }
 };
 

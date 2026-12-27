@@ -103,7 +103,8 @@ void MotionPhotoSession::play()
         return;
     }
 
-    setErrorString(QString());
+    setFailure(MotionPhotoFailure::None, QString());
+    setLoading(true);
     backend_->play(*asset_);
 }
 
@@ -131,6 +132,14 @@ void MotionPhotoSession::seek(qint64 positionMs)
     backend_->seek(positionMs);
 }
 
+void MotionPhotoSession::step(int delta)
+{
+    if (!backend_ || !active_ || !seekable_ || delta == 0) {
+        return;
+    }
+    backend_->step(delta < 0 ? -1 : 1);
+}
+
 void MotionPhotoSession::stop()
 {
     // Stop is a hard playback lifecycle boundary. MotionPhotoPlayback::stop()
@@ -149,7 +158,8 @@ bool MotionPhotoSession::ensureBackend()
         return true;
     }
     if (!resourcePolicy_) {
-        setErrorString(QStringLiteral("Motion Photo playback has no resource policy."));
+        setFailure(MotionPhotoFailure::Unavailable,
+                   QStringLiteral("Motion Photo playback has no resource policy."));
         return false;
     }
 
@@ -196,7 +206,8 @@ bool MotionPhotoSession::ensureBackend()
     } else {
         qWarning() << "Motion Photo backend module was not found";
     }
-    setErrorString(QStringLiteral("Motion Photo playback backend is unavailable."));
+    setFailure(MotionPhotoFailure::Unavailable,
+               QStringLiteral("Motion Photo playback backend is unavailable."));
     return false;
 }
 
@@ -239,13 +250,20 @@ void MotionPhotoSession::applyBackendState(const MotionPhotoBackendState& state)
         seekable_ = state.seekable;
         emit seekableChanged();
     }
-    setErrorString(state.errorString);
+    setFailure(state.failure, state.errorString);
+    if (!state.errorString.isEmpty()) {
+        setLoading(false);
+    }
     if (becameInactive) {
         clearPresentationFrame();
     }
 }
 
-void MotionPhotoSession::resetPlaybackState() { applyBackendState({}); }
+void MotionPhotoSession::resetPlaybackState()
+{
+    setLoading(false);
+    applyBackendState({});
+}
 
 void MotionPhotoSession::setAvailable(bool value)
 {
@@ -256,13 +274,40 @@ void MotionPhotoSession::setAvailable(bool value)
     emit availableChanged();
 }
 
-void MotionPhotoSession::setErrorString(const QString& value)
+void MotionPhotoSession::setFailure(MotionPhotoFailure failure, const QString& error)
 {
-    if (errorString_ == value) {
+    if (failure_ == failure && errorString_ == error) {
         return;
     }
-    errorString_ = value;
+    failure_ = failure;
+    errorString_ = error;
     emit errorChanged();
+}
+
+void MotionPhotoSession::setLoading(bool value)
+{
+    if (loading_ == value) {
+        return;
+    }
+    loading_ = value;
+    emit loadingChanged();
+}
+
+QString MotionPhotoSession::failureMessage() const
+{
+    switch (failure_) {
+    case MotionPhotoFailure::None:
+        return {};
+    case MotionPhotoFailure::Busy:
+        return tr("Licasa is still working on this picture. Try again in a moment.");
+    case MotionPhotoFailure::TooLarge:
+        return tr("This video is larger than the image limit in Settings allows.");
+    case MotionPhotoFailure::Unavailable:
+        return tr("Video playback is not available in this installation.");
+    case MotionPhotoFailure::Unreadable:
+        break;
+    }
+    return tr("The video could not be played. The photo itself is not affected.");
 }
 
 void MotionPhotoSession::acceptPresentationFrame(MotionPhotoFrameRaster frame)
@@ -271,6 +316,7 @@ void MotionPhotoSession::acceptPresentationFrame(MotionPhotoFrameRaster frame)
         return;
     }
     presentationFrame_ = std::move(frame);
+    setLoading(false);
     emit frameChanged();
 }
 

@@ -5,6 +5,7 @@
 #include "export/image_save_service.h"
 #include <QtEndian>
 #if defined(Q_OS_UNIX)
+#include "file_size_limit.h"
 #include <unistd.h>
 #endif
 #include "imaging/async_image_provider.h"
@@ -28,6 +29,7 @@
 #include <QPointer>
 #include <QQuickTextureFactory>
 #include <QRandomGenerator>
+#include <QRegularExpression>
 #include <QSemaphore>
 #include <QSettings>
 #include <QSignalSpy>
@@ -44,6 +46,12 @@
 
 class ImageSaveServiceTest final : public QObject {
     Q_OBJECT
+
+    static QByteArray contentsOf(const QString& path)
+    {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+    }
 
     static Licasa::MotionPhotoFrameRaster frameFromImage(const QImage& image)
     {
@@ -414,6 +422,102 @@ class ImageSaveServiceTest final : public QObject {
         QVERIFY(!QFile::exists(directory.filePath("ambiguous.jpg")));
     }
 
+    // The window that asked can stop a save before it replaces anything.
+    void cancelledSaveKeepsTheDestination()
+    {
+        QTemporaryDir directory;
+        const QString path = directory.filePath("source.png");
+        QImage image(64, 64, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        QVERIFY(image.save(path));
+        const QString destination = directory.filePath("copy.png");
+        QFile existing(destination);
+        QVERIFY(existing.open(QIODevice::WriteOnly));
+        QCOMPARE(existing.write("keep"), qint64(4));
+        existing.close();
+
+        Licasa::ImageSaveService service(*resourcePolicy_);
+        QSignalSpy saved(&service, &Licasa::ImageSaveService::saveCompleted);
+        QSignalSpy failed(&service, &Licasa::ImageSaveService::saveFailed);
+        QSignalSpy cancelled(&service, &Licasa::ImageSaveService::saveCancelled);
+        QObject owner, other;
+        QVERIFY(!service.cancelSave(&owner));
+        // Held here, so the save is cancelled while it waits for the decode gate.
+        QMutexLocker gate(&resourcePolicy_->processingMutex());
+        QVERIFY(service.save(QUrl::fromLocalFile(path), QUrl::fromLocalFile(destination), {},
+                             {{"format", "png"}, {"copyOnly", true}}, &owner));
+        QVERIFY(!service.cancelSave(&other));
+        QVERIFY(!service.cancelSave());
+        QVERIFY(service.cancelSave(&owner));
+        QTRY_COMPARE_WITH_TIMEOUT(cancelled.count(), 1, 10000);
+        QCOMPARE(cancelled.first().at(1).value<QObject*>(), &owner);
+        QCOMPARE(saved.count(), 0);
+        QCOMPARE(failed.count(), 0);
+        QVERIFY(!service.busy());
+        QVERIFY(!service.cancelSave(&owner));
+        QCOMPARE(contentsOf(destination), QByteArray("keep"));
+    }
+
+    void cancellationBeforeCommitKeepsTheDestination()
+    {
+        QTemporaryDir directory;
+        const QString path = directory.filePath("source.png");
+        QImage image(64, 64, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        QVERIFY(image.save(path));
+        const QString destination = directory.filePath("copy.png");
+        QFile existing(destination);
+        QVERIFY(existing.open(QIODevice::WriteOnly));
+        QCOMPARE(existing.write("keep"), qint64(4));
+        existing.close();
+        std::atomic_bool cancelled{false};
+
+        const auto result = Licasa::ImageSaveOperations::writeEditedImage(
+            path, destination, {},
+            Licasa::exportOptionsFromMap({{"format", "png"}, {"copyOnly", true}}), 100, {},
+            [&cancelled] { cancelled = true; }, &cancelled);
+        QCOMPARE(result.errorMessage, QStringLiteral("The save was cancelled."));
+        QCOMPARE(contentsOf(destination), QByteArray("keep"));
+        QCOMPARE(QDir(directory.path()).entryList(QDir::Files | QDir::Hidden),
+                 QStringList({"copy.png", "source.png"}));
+    }
+
+    // A failed save must leave one line in the error log, without the paths involved.
+    void failedSaveIsLoggedOnce()
+    {
+        QTemporaryDir directory;
+        const QString path = directory.filePath("source.png");
+        QImage image(64, 64, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        QVERIFY(image.save(path));
+        QFile original(path);
+        QVERIFY(original.open(QIODevice::ReadOnly));
+        const QByteArray before = original.readAll();
+        original.close();
+        Licasa::ImageSaveService service(*resourcePolicy_);
+        QSignalSpy failed(&service, &Licasa::ImageSaveService::saveFailed);
+        const QRegularExpression line(QStringLiteral("^Image save failed: ."));
+        QTest::failOnWarning(QRegularExpression(QStringLiteral("Image save failed")));
+
+        // Refused at once: the destination is not a local file.
+        QTest::ignoreMessage(QtWarningMsg, line);
+        QVERIFY(!service.save(QUrl::fromLocalFile(path), QUrl("https://example.invalid/copy.png"),
+                              {}, {{"format", "png"}}));
+        QCOMPARE(failed.count(), 1);
+
+        // Fails in the writer: the destination folder does not exist.
+        QTest::ignoreMessage(QtWarningMsg, line);
+        QVERIFY(service.save(QUrl::fromLocalFile(path),
+                             QUrl::fromLocalFile(directory.filePath("missing/copy.png")), {},
+                             {{"format", "png"}}));
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 2, 10000);
+        const QString message = failed.last().at(1).toString();
+        QVERIFY(!message.isEmpty());
+        QVERIFY2(!message.contains(directory.path()), qPrintable(message));
+        QVERIFY(original.open(QIODevice::ReadOnly));
+        QCOMPARE(original.readAll(), before);
+    }
+
     void estimatesIdentifyOwnersAndCoalesceIndependently()
     {
         QTemporaryDir directory;
@@ -432,20 +536,18 @@ class ImageSaveServiceTest final : public QObject {
                              &a);
         service.cancelSizeEstimate(&b);
         service.estimateSize(QUrl::fromLocalFile(path), 3, {}, {{"format", "jpeg"}}, &b);
+        service.estimateSize(QUrl::fromLocalFile(path), 4, {}, {{"format", "png"}, {"scale", .25}},
+                             &a);
         policy.processingMutex().unlock();
-        QTRY_COMPARE_WITH_TIMEOUT(estimates.count(), 3, 10000);
-        QList<int> aIds, bIds;
-        for (const auto& args : estimates) {
+        const QList<int> expectedIds{1, 4, 3};
+        const QList<QObject*> expectedOwners{&a, &a, &b};
+        QTRY_COMPARE_WITH_TIMEOUT(estimates.count(), expectedIds.size(), 10000);
+        for (qsizetype i = 0; i < expectedIds.size(); ++i) {
+            const auto& args = estimates.at(i);
             QVERIFY(args[2].toLongLong() > 0);
-            if (args[4].value<QObject*>() == &a) {
-                aIds << args[1].toInt();
-            }
-            if (args[4].value<QObject*>() == &b) {
-                bIds << args[1].toInt();
-            }
+            QCOMPARE(args[1].toInt(), expectedIds.at(i));
+            QCOMPARE(args[4].value<QObject*>(), expectedOwners.at(i));
         }
-        QCOMPARE(aIds, QList<int>({1, 2}));
-        QCOMPARE(bIds, QList<int>({3}));
     }
 
     void editedCopyPreservesResolutionFormatAndDensity_data()
@@ -591,6 +693,8 @@ class ImageSaveServiceTest final : public QObject {
         QSignalSpy failed(&service, &Licasa::ImageSaveService::saveFailed);
         QSignalSpy frameCompleted(&service, &Licasa::ImageSaveService::frameSaveCompleted);
         QSignalSpy frameFailed(&service, &Licasa::ImageSaveService::frameSaveFailed);
+        // Refusing a second save while one runs is expected use, not an error to log.
+        QTest::failOnWarning(QRegularExpression(QStringLiteral("Image save failed")));
         QObject activeOwner;
         QObject rejectedOwner;
         QMutexLocker gate(&resourcePolicy_->processingMutex());
@@ -1393,6 +1497,77 @@ class ImageSaveServiceTest final : public QObject {
         preferences_->setMaximumImageMegapixels(Licasa::Constants::defaultImageLimitMegapixels);
     }
 
+    // A write that stops part way (a full disk or a quota) must fail and leave the
+    // original as it was: with output smaller than the write buffer, larger than it,
+    // and when only the last bytes do not fit.
+    void shortWriteNeverReplacesTheOriginal_data()
+    {
+        QTest::addColumn<QByteArray>("suffix");
+        QTest::addColumn<int>("side");
+        QTest::addColumn<bool>("onlyTheEnd");
+        for (const char* suffix : {"png", "jpg", "webp", "bmp", "tiff", "ppm"}) {
+            QTest::addRow("%s-small", suffix) << QByteArray(suffix) << 16 << false;
+            QTest::addRow("%s-large", suffix) << QByteArray(suffix) << 256 << false;
+            QTest::addRow("%s-large-end", suffix) << QByteArray(suffix) << 256 << true;
+        }
+    }
+
+    void shortWriteNeverReplacesTheOriginal()
+    {
+#if defined(Q_OS_UNIX)
+        QFETCH(QByteArray, suffix);
+        QFETCH(int, side);
+        QFETCH(bool, onlyTheEnd);
+        const QByteArray writer = suffix == "jpg" ? QByteArray("jpeg") : suffix;
+        if (!QImageWriter::supportedImageFormats().contains(writer)) {
+            QSKIP("This Qt installation has no writer for the format.");
+        }
+        QTemporaryDir directory;
+        const QString name = QStringLiteral("source.") + QString::fromLatin1(suffix);
+        const QString path = directory.filePath(name);
+        QImage image(side, side, QImage::Format_RGB32);
+        QRandomGenerator random(7);
+        for (int y = 0; y < side; ++y) {
+            for (int x = 0; x < side; ++x) {
+                image.setPixel(x, y, 0xff000000U | random.generate());
+            }
+        }
+        QVERIFY(image.save(path, writer.constData()));
+        const QByteArray original = contentsOf(path);
+        QVERIFY(original.size() > 48);
+
+        const auto save = [&](const QString& destination) {
+            return Licasa::ImageSaveOperations::writeEditedImage(path, destination,
+                                                                 Licasa::editParametersFromMap(
+                                                                     {{ "quarterTurns",
+                                                                        1 }}),
+                                                                 Licasa::exportOptionsFromMap({}),
+                                                                 100);
+        };
+        rlim_t room = 48;
+        if (onlyTheEnd) {
+            const QString preview =
+                directory.filePath(QStringLiteral("preview.") + QString::fromLatin1(suffix));
+            QVERIFY(save(preview).errorMessage.isEmpty());
+            room = rlim_t(QFileInfo(preview).size() - 16);
+            QVERIFY(QFile::remove(preview));
+        }
+
+        Licasa::ImageSaveOperations::ImageSaveResult result;
+        {
+            const FileSizeLimit limit(room);
+            QVERIFY(limit.active());
+            result = save(path);
+        }
+
+        QVERIFY2(!result.errorMessage.isEmpty(), "A truncated file was reported as saved");
+        QVERIFY2(contentsOf(path) == original, "The original was replaced");
+        QCOMPARE(QDir(directory.path()).entryList(QDir::Files | QDir::Hidden), QStringList{name});
+#else
+        QSKIP("Needs a POSIX file size limit.");
+#endif
+    }
+
     void overwritesOriginalAtomicallyWithRotation()
     {
         QTemporaryDir directory;
@@ -1521,7 +1696,7 @@ class ImageSaveServiceTest final : public QObject {
         QSignalSpy frameFailed(&service, &Licasa::ImageSaveService::frameSaveFailed);
 
         const QUrl sourceUrl = QUrl::fromLocalFile(sourcePath);
-        const QString requestedPath = directory.filePath(QStringLiteral("selected-frame"));
+        const QString requestedPath = directory.filePath(QStringLiteral("selected-frame.png"));
         QVERIFY(service.saveFrameCopy(
             sourceUrl, QUrl::fromLocalFile(requestedPath), std::move(frame),
             {{QStringLiteral("format"), QStringLiteral("png")}, {QStringLiteral("scale"), 0.5}}));
@@ -1542,6 +1717,104 @@ class ImageSaveServiceTest final : public QObject {
         QVERIFY(original.open(QIODevice::ReadOnly));
         QCOMPARE(original.readAll(), sentinel);
     }
+    void frameRejectsUnconfirmedResolvedDestination()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString base = directory.filePath("frame");
+        const QString target = base + ".png";
+        const QByteArray sentinel("existing frame must survive");
+        QFile existing(target);
+        QVERIFY(existing.open(QIODevice::WriteOnly));
+        QCOMPARE(existing.write(sentinel), sentinel.size());
+        existing.close();
+        QImage pixels(8, 8, QImage::Format_RGBA8888);
+        pixels.fill(Qt::red);
+        Licasa::ImageSaveService service(*resourcePolicy_);
+        QSignalSpy completed(&service, &Licasa::ImageSaveService::frameSaveCompleted);
+        QSignalSpy failed(&service, &Licasa::ImageSaveService::frameSaveFailed);
+        const QUrl source = QUrl::fromLocalFile(directory.filePath("source.jpg"));
+        QFile sourceFile(source.toLocalFile());
+        QVERIFY(sourceFile.open(QIODevice::WriteOnly));
+        QCOMPARE(sourceFile.write("source"), qint64(6));
+        sourceFile.close();
+        QVERIFY(
+            service.saveFrameCopy(source, QUrl::fromLocalFile(base), frameFromImage(pixels), {}));
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 5000);
+        QCOMPARE(completed.count(), 0);
+        QVERIFY(failed.first().at(1).toString().contains("extension"));
+        QVERIFY(existing.open(QIODevice::ReadOnly));
+        QCOMPARE(existing.readAll(), sentinel);
+        existing.close();
+        QVERIFY(
+            service.saveFrameCopy(source, QUrl::fromLocalFile(target), frameFromImage(pixels), {}));
+        QTRY_COMPARE_WITH_TIMEOUT(completed.count(), 1, 5000);
+        QCOMPARE(completed.first().at(1).toUrl(), QUrl::fromLocalFile(target));
+        QCOMPARE(QImage(target).pixelColor(0, 0), QColor(Qt::red));
+    }
+
+    void frameRejectsSourceAndAliases()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString path = directory.filePath("source.png");
+        const QByteArray sentinel("motion-photo source bytes");
+        QFile source(path);
+        QVERIFY(source.open(QIODevice::WriteOnly));
+        QCOMPARE(source.write(sentinel), sentinel.size());
+        source.close();
+        QStringList destinations{path, directory.filePath("./source.png")};
+#if defined(Q_OS_UNIX)
+        const QString symbolic = directory.filePath("symbolic.png");
+        const QString hard = directory.filePath("hard.png");
+        QCOMPARE(
+            ::symlink(QFile::encodeName(path).constData(), QFile::encodeName(symbolic).constData()),
+            0);
+        QCOMPARE(::link(QFile::encodeName(path).constData(), QFile::encodeName(hard).constData()),
+                 0);
+        destinations << symbolic << hard;
+#endif
+        QImage pixels(8, 8, QImage::Format_RGBA8888);
+        pixels.fill(Qt::red);
+        Licasa::ImageSaveService service(*resourcePolicy_);
+        QSignalSpy completed(&service, &Licasa::ImageSaveService::frameSaveCompleted);
+        QSignalSpy failed(&service, &Licasa::ImageSaveService::frameSaveFailed);
+        for (const QString& destination : destinations) {
+            QVERIFY(service.saveFrameCopy(QUrl::fromLocalFile(path),
+                                          QUrl::fromLocalFile(destination), frameFromImage(pixels),
+                                          {}));
+            QTRY_VERIFY_WITH_TIMEOUT(!service.busy(), 5000);
+            QVERIFY(!failed.isEmpty());
+            QCOMPARE(completed.count(), 0);
+            QVERIFY(source.open(QIODevice::ReadOnly));
+            QCOMPARE(source.readAll(), sentinel);
+            source.close();
+        }
+        QCOMPARE(failed.count(), destinations.size());
+    }
+
+    void editedCopyRejectsSuffixlessWithoutTouchingExistingFile()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString source = directory.filePath("source.png");
+        QImage pixels(8, 8, QImage::Format_RGBA8888);
+        pixels.fill(Qt::red);
+        QVERIFY(pixels.save(source));
+        const QString target = directory.filePath("chosen.png");
+        const QByteArray sentinel("existing target");
+        QFile file(target);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(sentinel), sentinel.size());
+        file.close();
+        const auto result = Licasa::ImageSaveOperations::writeEditedImage(
+            source, directory.filePath("chosen"), {},
+            Licasa::exportOptionsFromMap({{"copyOnly", true}, {"format", "png"}}), 100);
+        QVERIFY(!result.errorMessage.isEmpty());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), sentinel);
+    }
+
     void exportDestinationAndRasterContract_data()
     {
         QTest::addColumn<bool>("frameExport");
@@ -1553,13 +1826,13 @@ class ImageSaveServiceTest final : public QObject {
         for (bool frame : {false, true}) {
             const QByteArray prefix = frame ? "frame-" : "edited-";
             QTest::newRow((prefix + "fallback").constData())
-                << frame << "jpg" << "copy" << "" << (frame ? "copy.png" : "copy.jpeg") << qreal(1);
+                << frame << "jpg" << "copy" << "" << (frame ? "" : "copy.jpeg") << qreal(1);
             QTest::newRow((prefix + "forced-jpeg").constData())
-                << frame << "png" << "copy.png" << "jpeg" << "copy.jpg" << qreal(.5);
+                << frame << "png" << "copy.png" << "jpeg" << (frame ? "" : "copy.jpg") << qreal(.5);
             QTest::newRow((prefix + "jpeg-alias").constData())
                 << frame << "png" << "copy.JPEG" << "jpg" << "copy.JPEG" << qreal(1);
             QTest::newRow((prefix + "explicit-png").constData())
-                << frame << "png" << "copy" << "png" << "copy.png" << qreal(2);
+                << frame << "png" << "copy" << "png" << (frame ? "" : "copy.png") << qreal(2);
             QTest::newRow((prefix + "inferred-png").constData())
                 << frame << "png" << "copy.png" << "" << "copy.png" << qreal(.5);
             QTest::newRow((prefix + "unsupported-suffix").constData())

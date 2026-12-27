@@ -9,6 +9,9 @@ namespace Licasa {
 
 QString defaultRuntimeErrorLogPath();
 
+// One per process, owned by main() and declared before the application object, so it is
+// destroyed after the engine, image provider and services have joined their workers.
+// handleMessage() takes no lifetime lock: destroy it only when no other thread can log.
 class RuntimeErrorLog final {
   public:
     explicit RuntimeErrorLog(QString path = {});

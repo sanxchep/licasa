@@ -19,6 +19,9 @@
 namespace Licasa {
 namespace {
 
+// A running copy that is busy opening a large selection needs longer than a status check does.
+constexpr int launchReplyTimeoutMs = 5000;
+
 bool runningInstanceExists()
 {
     const auto reply = lifecycleRequest(QStringLiteral("status"));
@@ -34,39 +37,62 @@ LaunchOptions parseLaunchOptions(const QStringList& arguments)
         const QString argument = arguments.at(index);
         if (argument == QStringLiteral("--background")) {
             options.background = true;
-        } else if (argument != QStringLiteral("--quit") && options.initialUrl.isEmpty()) {
-            const QFileInfo fileInfo(argument);
-            options.initialUrl = fileInfo.exists() && fileInfo.isFile()
-                                     ? QUrl::fromLocalFile(fileInfo.absoluteFilePath())
-                                     : QUrl::fromUserInput(argument);
+            continue;
+        }
+        if (argument == QStringLiteral("--quit")) {
+            continue;
+        }
+        const QFileInfo fileInfo(argument);
+        const bool isFile = fileInfo.exists() && fileInfo.isFile();
+        const QUrl url = isFile ? QUrl::fromLocalFile(fileInfo.absoluteFilePath())
+                                : QUrl::fromUserInput(argument);
+        if (options.initialUrl.isEmpty()) {
+            options.initialUrl = url;
+        } else if (!url.isEmpty() && (isFile || !argument.startsWith(QLatin1Char('-')))) {
+            options.additionalUrls.append(url);
         }
     }
     return options;
 }
 
-ForwardLaunchResult forwardLaunchToExistingInstance(const LaunchOptions& options, LaunchPhase phase)
+ForwardLaunchResult forwardLaunchToExistingInstance(const LaunchOptions& options, LaunchPhase phase,
+                                                    qsizetype* handedOver)
 {
-    if (lifecycleEndpointName().isEmpty()) {
-        QString reason;
-        if (sameInstallationProcessExists(&reason, false)) {
+    // A Snap never leaves a launch unanswered: when the running copy cannot take it, the file is
+    // shown here. The other formats stop and say why.
+    const QString snapDirectory = runningSnapDirectory();
+    const auto notForwarded = [&](const QString& reason) {
+        if (snapDirectory.isEmpty()) {
             qCritical().noquote() << reason;
             return ForwardLaunchResult::Blocked;
         }
+        if (options.background && options.initialUrl.isEmpty()) {
+            return ForwardLaunchResult::Forwarded; // A login start has nothing to show.
+        }
+        qWarning().noquote() << "Opening in a separate window:" << reason;
+        return ForwardLaunchResult::Standalone;
+    };
+    if (lifecycleEndpointName().isEmpty()) {
+        QString reason;
+        if (establishedCopyExists(&reason)) {
+            return notForwarded(reason);
+        }
         return ForwardLaunchResult::NoInstance;
     }
-    auto reply = lifecycleRequest(QStringLiteral("status"));
+    auto reply = lifecycleRequest(QStringLiteral("status"), {}, launchReplyTimeoutMs);
     if (reply.value(QStringLiteral("result")).toString() == QStringLiteral("absent")) {
+        // In a Snap every copy that can take a launch holds the socket, and none does. Other
+        // processes are separate windows or launches waiting for this one.
         QString reason;
-        if (sameInstallationProcessExists(&reason, false)) {
-            qCritical().noquote() << reason;
-            return ForwardLaunchResult::Blocked;
+        if (snapDirectory.isEmpty() && establishedCopyExists(&reason)) {
+            return notForwarded(reason);
         }
         return ForwardLaunchResult::NoInstance;
     }
     if (lifecycleResultExitCode(reply) != 0) {
-        qCritical().noquote() << "Cannot safely contact the existing Licasa installation:"
-                              << reply.value(QStringLiteral("message")).toString();
-        return ForwardLaunchResult::Blocked;
+        return notForwarded(
+            QStringLiteral("Cannot safely contact the existing Licasa installation: ") +
+            reply.value(QStringLiteral("message")).toString());
     }
     const QString residentGeneration = reply.value(QStringLiteral("generation")).toString();
     const qint64 residentPid = qint64(reply.value(QStringLiteral("pid")).toDouble());
@@ -79,37 +105,48 @@ ForwardLaunchResult forwardLaunchToExistingInstance(const LaunchOptions& options
         }
         QString reason;
         if (processStartIdentity(residentPid) == residentStart) {
-            qCritical("The existing Licasa instance is still exiting. Retry when it completes.");
-            return ForwardLaunchResult::Blocked;
+            return notForwarded(QStringLiteral(
+                "The existing Licasa instance is still exiting. Retry when it completes."));
         }
-        if (sameInstallationProcessExists(&reason, false)) {
-            qCritical().noquote() << reason;
-            return ForwardLaunchResult::Blocked;
+        if (snapDirectory.isEmpty() && establishedCopyExists(&reason)) {
+            return notForwarded(reason);
         }
         return ForwardLaunchResult::NoInstance;
     };
-    if (phase == LaunchPhase::BeforeGui &&
+    // A Snap copy that noticed an update leaves on its own; take its place once it has.
+    const bool mayReplaceLeaving = phase == LaunchPhase::BeforeGui || !snapDirectory.isEmpty();
+    if (mayReplaceLeaving &&
         reply.value(QStringLiteral("state")).toString() == QStringLiteral("stopping")) {
         return afterResidentExit();
     }
-    if (!canReuseExecutableGeneration(QCoreApplication::applicationPid(), residentPid) &&
-        residentGeneration != applicationIdentity().generation) {
-        // A newer (or intentionally older) binary may take over only an empty
-        // cooperative predecessor. Never route user work into stale code.
+    // Each Snap revision has its own files, even when the executable is byte-identical.
+    const QString residentRevision = reply.value(QStringLiteral("packageRevision")).toString();
+    const bool otherRevision =
+        !snapDirectory.isEmpty() && residentRevision != applicationIdentity(false).packageRevision;
+    if (otherRevision ||
+        (!canReuseExecutableGeneration(QCoreApplication::applicationPid(), residentPid) &&
+         residentGeneration != applicationIdentity().generation)) {
+        // A newer (or intentionally older) binary may take over only an empty cooperative
+        // predecessor. Otherwise user work never goes to stale code: deb, RPM and AppImage
+        // replace files under a running copy. A Snap revision is a read-only image that stays
+        // whole until snapd removes it, so a busy copy of an installed one can take the file.
         reply = lifecycleRequest(QStringLiteral("prepare-update"));
-        if (lifecycleResultExitCode(reply) != 0) {
-            qCritical()
-                << "Another generation has active work. Finish it and Quit Licasa before retrying.";
-            return ForwardLaunchResult::Blocked;
-        }
-        if (runLifecycleControl(QStringLiteral("stop-for-update")) != 0) {
+        const bool prepared = lifecycleResultExitCode(reply) == 0;
+        if (prepared) {
+            if (runLifecycleControl(QStringLiteral("stop-for-update")) == 0) {
+                return ForwardLaunchResult::NoInstance;
+            }
             (void)lifecycleRequest(QStringLiteral("cancel-update"));
-            return ForwardLaunchResult::Blocked;
         }
-        return ForwardLaunchResult::NoInstance;
+        if (!snapRevisionInstalled(snapDirectory, residentRevision)) {
+            return notForwarded(
+                prepared ? QStringLiteral("The existing Licasa instance did not stop.")
+                         : QStringLiteral("Another generation has active work. Finish it and Quit "
+                                          "Licasa before retrying."));
+        }
     }
     if (options.background && options.initialUrl.isEmpty()) {
-        // Duplicate login/background probes cannot reset the hidden idle clock.
+        // A duplicate login or background start has nothing to show.
         return ForwardLaunchResult::Forwarded;
     }
     QJsonObject arguments{
@@ -118,15 +155,26 @@ ForwardLaunchResult forwardLaunchToExistingInstance(const LaunchOptions& options
          applicationIdentity(false).toJson().value(QStringLiteral("desktopSessionId"))}};
     const QString operation =
         options.initialUrl.isEmpty() ? QStringLiteral("show") : QStringLiteral("open");
-    if (!options.initialUrl.isEmpty()) {
-        arguments.insert(QStringLiteral("url"), options.initialUrl.toString(QUrl::FullyEncoded));
-    }
+    // One request for each file. A launch without a file sends one, to show the running copy.
+    const QList<QUrl> urls = QList<QUrl>{options.initialUrl} + options.additionalUrls;
     bool writeAttempted = false;
-    reply = lifecycleRequest(operation, arguments, 1000, &writeAttempted);
-    if (lifecycleResultExitCode(reply) == 0) {
+    qsizetype taken = 0;
+    for (; taken < urls.size(); ++taken) {
+        if (!options.initialUrl.isEmpty()) {
+            arguments.insert(QStringLiteral("url"), urls.at(taken).toString(QUrl::FullyEncoded));
+        }
+        reply = lifecycleRequest(operation, arguments, launchReplyTimeoutMs, &writeAttempted);
+        if (lifecycleResultExitCode(reply) != 0) {
+            break;
+        }
+    }
+    if (handedOver) {
+        *handedOver = taken;
+    }
+    if (taken == urls.size()) {
         return ForwardLaunchResult::Forwarded;
     }
-    if (phase == LaunchPhase::BeforeGui &&
+    if (mayReplaceLeaving &&
         ((!writeAttempted &&
           reply.value(QStringLiteral("result")).toString() == QStringLiteral("absent")) ||
          (reply.value(QStringLiteral("result")).toString() == QStringLiteral("busy") &&
@@ -135,7 +183,16 @@ ForwardLaunchResult forwardLaunchToExistingInstance(const LaunchOptions& options
           reply.value(QStringLiteral("startIdentity")).toString() == residentStart))) {
         return afterResidentExit();
     }
-    qCritical() << "The existing Licasa instance is preparing an update. Retry when it completes.";
+    const QString refusal = QStringLiteral(
+        "The existing Licasa instance is preparing an update. Retry when it completes.");
+    // A refused or unsent request was not acted on. An unanswered one may still be shown by
+    // the running copy, so it is not opened a second time.
+    const QString result = reply.value(QStringLiteral("result")).toString();
+    if (!writeAttempted || result == QStringLiteral("busy") ||
+        result == QStringLiteral("wrong-installation")) {
+        return notForwarded(refusal);
+    }
+    qCritical().noquote() << refusal;
     return ForwardLaunchResult::Blocked;
 }
 

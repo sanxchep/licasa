@@ -7,12 +7,14 @@ import subprocess
 
 
 PRIVATE_DIRECTORIES = {"docs", ".agents", ".codex", ".idea", "private-validation"}
-DOCUMENT_EXTENSIONS = {".md", ".mdx", ".markdown", ".mdown", ".rst", ".adoc", ".org"}
+DOCUMENT_EXTENSIONS = {".md", ".mdx", ".markdown", ".mdown", ".rst", ".adoc", ".org",
+                       ".pdf", ".doc", ".docx", ".odt", ".rtf", ".xls", ".xlsx", ".ods",
+                       ".ppt", ".pptx", ".odp"}
 
 
 def public_path(name):
     path = PurePosixPath(name)
-    if PRIVATE_DIRECTORIES.intersection(path.parts):
+    if PRIVATE_DIRECTORIES.intersection(part.lower() for part in path.parts):
         return False
     if path.suffix.lower() not in DOCUMENT_EXTENSIONS:
         return True

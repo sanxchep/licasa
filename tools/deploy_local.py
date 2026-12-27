@@ -61,6 +61,7 @@ def main() -> None:
     parser.add_argument("--build-dir", required=True, type=Path)
     parser.add_argument("--prefix", type=Path, default=Path.home() / ".local")
     parser.add_argument("--launch", action="store_true")
+    parser.add_argument("--strip", action="store_true", help="Strip the installed binaries")
     parser.add_argument("--allow-disable-motion-playback", action="store_true",
                         help="Allow replacing a motion-enabled local install with a build without playback")
     args = parser.parse_args()
@@ -88,7 +89,8 @@ def main() -> None:
     # stop. DESTDIR keeps this operation away from the active viewer.
     with tempfile.TemporaryDirectory(prefix=".licasa-local-stage.", dir=prefix.parent) as temporary:
         staging = Path(temporary)
-        subprocess.run(["cmake", "--install", str(build_dir), "--prefix", str(prefix)],
+        install = ["cmake", "--install", str(build_dir), "--prefix", str(prefix)]
+        subprocess.run(install + (["--strip"] if args.strip else []),
                        env=dict(os.environ, DESTDIR=str(staging)), check=True)
         staged_prefix = staging / str(prefix).lstrip("/")
         if not (staged_prefix / "bin/licasa").is_file():
@@ -101,7 +103,7 @@ def main() -> None:
             entries = desktop_file.read_text(encoding="utf-8").splitlines()
             launcher = prefix / "bin/licasa-launch"
             replacements = {"Name": "Licasa (Local)", "TryExec": str(launcher),
-                            "Exec": f'bash {desktop_exec_argument(launcher)} %f'}
+                            "Exec": f'bash {desktop_exec_argument(launcher)} %F'}
             updated = []
             for entry in entries:
                 key = entry.partition("=")[0]

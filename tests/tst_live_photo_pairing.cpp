@@ -171,6 +171,76 @@ class LivePhotoPairingTest final : public QObject {
     Q_OBJECT
 
   private slots:
+    void movieExtensionCases_data()
+    {
+        QTest::addColumn<QString>("extension");
+        for (const char* extension : {"MOV", "mov", "MOv", "MoV", "Mov", "mOV", "mOv", "moV"}) {
+            QTest::newRow(extension) << QString::fromLatin1(extension);
+        }
+    }
+
+    void movieExtensionCases()
+    {
+        QFETCH(QString, extension);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QByteArray identifier("CASE-IDENTIFIER");
+        const QString still =
+            write(directory, QStringLiteral("IMG.JPG"), jpegWithAppleIdentifier(identifier));
+        const QString movie = write(directory, QStringLiteral("IMG.") + extension,
+                                    movieWithContentIdentifier(identifier));
+        QVERIFY(!still.isEmpty());
+        QVERIFY(!movie.isEmpty());
+        QVERIFY(hasAppleLivePhotoMovieCandidate(still));
+        const auto detection = detectAppleLivePhotoPair(still);
+        QCOMPARE(int(detection.status), int(AppleLivePhotoPairStatus::Valid));
+        QVERIFY(detection.metadata.has_value());
+        QCOMPARE(detection.metadata->videoUrl, QUrl::fromLocalFile(movie));
+    }
+
+    void movieExtensionPrecedenceAndFirstCandidate()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QByteArray identifier("CASE-IDENTIFIER");
+        const QString still =
+            write(directory, QStringLiteral("IMG.JPG"), jpegWithAppleIdentifier(identifier));
+        QVERIFY(!still.isEmpty());
+        const QStringList extensions = {QStringLiteral("MOV"), QStringLiteral("mov"),
+                                        QStringLiteral("MOv"), QStringLiteral("MoV"),
+                                        QStringLiteral("Mov"), QStringLiteral("mOV"),
+                                        QStringLiteral("mOv"), QStringLiteral("moV")};
+        QStringList paths;
+        for (const QString& extension : extensions) {
+            const QString path = write(directory, QStringLiteral("IMG.") + extension,
+                                       movieWithContentIdentifier(identifier));
+            QVERIFY(!path.isEmpty());
+            paths.append(path);
+        }
+        // Distinct names are required to test precedence on a case-sensitive filesystem.
+        if (QFileInfo(paths.first()).canonicalFilePath() ==
+            QFileInfo(paths.last()).canonicalFilePath()) {
+            QSKIP("Extension precedence requires a case-sensitive filesystem");
+        }
+        for (const QString& path : paths) {
+            const auto detection = detectAppleLivePhotoPair(still);
+            QCOMPARE(int(detection.status), int(AppleLivePhotoPairStatus::Valid));
+            QVERIFY(detection.metadata.has_value());
+            QCOMPARE(detection.metadata->videoUrl, QUrl::fromLocalFile(path));
+            QVERIFY(QFile::remove(path));
+        }
+
+        QVERIFY(!write(directory, QStringLiteral("IMG.MoV"),
+                       movieWithContentIdentifier("OTHER-IDENTIFIER"))
+                     .isEmpty());
+        QVERIFY(!write(directory, QStringLiteral("IMG.mOV"), movieWithContentIdentifier(identifier))
+                     .isEmpty());
+        QVERIFY(hasAppleLivePhotoMovieCandidate(still));
+        const auto unmatched = detectAppleLivePhotoPair(still);
+        QCOMPARE(int(unmatched.status), int(AppleLivePhotoPairStatus::NotPaired));
+        QVERIFY(!unmatched.metadata.has_value());
+    }
+
     void matchingJpegAndMovAreValidated()
     {
         QTemporaryDir directory;
@@ -417,7 +487,7 @@ class LivePhotoPairingTest final : public QObject {
     void generatedPlayableMovUsesRealMdtaLayout()
     {
 #ifndef LICASA_APPLE_EXTERNAL_MOV_FIXTURE
-        QSKIP("Configure the generated Apple external MOV fixture for qualification");
+        QSKIP("Apple external MOV fixture definition is absent; current CMake does not wire it");
 #else
         const QString fixture = QStringLiteral(LICASA_APPLE_EXTERNAL_MOV_FIXTURE);
         const QByteArray identifier(LICASA_APPLE_EXTERNAL_MOV_IDENTIFIER);

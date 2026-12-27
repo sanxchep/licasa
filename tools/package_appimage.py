@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 
 from qt_runtime import module_directory, requirements, validate_runtime
 from lifecycle_update import install_appimage_launcher
+from reproducible_build import set_tree_times, source_date_epoch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,6 +51,19 @@ TOOLS = {
         "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d",
     ),
 }
+# The pinned tools are 0.9 to 18.5 MiB. The bound stops a runaway response from
+# filling the disk and the memory used to hash it before the digest can reject it.
+MAX_TOOL_BYTES = 64 * 1024 * 1024
+
+
+def _copy_bounded(source, target, limit: int, name: str) -> None:
+    """Copy a download, refusing it as soon as it is one byte longer than limit."""
+    remaining = limit
+    while block := source.read(min(1024 * 1024, remaining + 1)):
+        remaining -= len(block)
+        if remaining < 0:
+            raise RuntimeError(f"Oversized AppImage tool: {name} exceeds {limit} bytes")
+        target.write(block)
 
 
 def fetch_tools(directory: Path, *, offline: bool = False) -> None:
@@ -64,7 +78,7 @@ def fetch_tools(directory: Path, *, offline: bool = False) -> None:
             try:
                 request = Request(url, headers={"User-Agent": "Licasa-packager"})
                 with urlopen(request, timeout=120) as source, temporary.open("wb") as target:
-                    shutil.copyfileobj(source, target)
+                    _copy_bounded(source, target, MAX_TOOL_BYTES, name)
                 if hashlib.sha256(temporary.read_bytes()).hexdigest() != expected:
                     raise RuntimeError(f"Checksum mismatch for {name}")
                 temporary.replace(path)
@@ -377,6 +391,11 @@ def main() -> None:
         # copytree preserves the private build payload's 0700 root. SquashFS
         # records it as root-owned, so other users must be able to traverse it.
         appdir.chmod(0o755)
+        epoch = source_date_epoch()
+        if epoch is not None:
+            # mksquashfs only lowers newer times; older ones depend on how each
+            # file reached the AppDir.
+            set_tree_times(appdir, epoch)
         run([str(tools_dir / "appimagetool-x86_64.AppImage"), "--runtime-file",
              str(tools_dir / "runtime-x86_64"), str(appdir), str(built)],
             env=env, cwd=work)

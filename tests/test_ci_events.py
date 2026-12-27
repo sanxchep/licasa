@@ -90,7 +90,7 @@ class Events(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             work=Path(directory);root=work/'source';root.mkdir()
             def git(*args):return subprocess.check_output(['git',*args],cwd=root,text=True,stderr=subprocess.DEVNULL).strip()
-            git('init','-b','main');git('config','user.email','fixture@example.invalid');git('config','user.name','Fixture')
+            git('init','-b','main');git('config','user.email','fixture@example.invalid');git('config','user.name','Fixture');git('config','commit.gpgsign','false')
             (root/'README.md').write_text('Introduction\n')
             (root/'CMakeLists.txt').write_text('project(Licasa VERSION 0.9.0 LANGUAGES CXX)\n')
             (root/'snap').mkdir();(root/'snap/snapcraft.yaml').write_text("version: '0.9.0'\n")
@@ -128,7 +128,7 @@ class WorkflowPolicyArchive(unittest.TestCase):
             (root/'snap').mkdir();(root/'snap/snapcraft.yaml').write_text("version: '0.9.0'\n")
             def git(*args):
                 return subprocess.check_output(['git',*args],cwd=root,text=True,stderr=subprocess.DEVNULL).strip()
-            git('init','-b','main');git('config','user.email','fixture@example.invalid');git('config','user.name','Fixture')
+            git('init','-b','main');git('config','user.email','fixture@example.invalid');git('config','user.name','Fixture');git('config','commit.gpgsign','false')
             git('add','.');git('commit','-qm','reviewed policy');policy=git('rev-parse','HEAD')
             (root/'tools/ci_events.py').write_text('raise RuntimeError("candidate policy must not execute")\n')
             git('commit','-qam','proposed policy');source=git('rev-parse','HEAD')

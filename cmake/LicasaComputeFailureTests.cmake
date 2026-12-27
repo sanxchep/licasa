@@ -12,8 +12,12 @@ endforeach()
 
 add_executable(licasa_edit_compute_failure_tests
         tests/tst_edit_compute_failures.cpp
+        src/imaging/compute/edit_compute.cpp
+        src/imaging/image_edit_pipeline.cpp
         src/imaging/compute/opencl_edit_device.cpp
         src/imaging/compute/cuda_edit_device.cpp)
+target_compile_definitions(licasa_edit_compute_failure_tests PRIVATE
+        LICASA_HAVE_OPENCL_EDITS LICASA_HAVE_CUDA_EDITS LICASA_TEST_COMPUTE_CLOCK)
 target_include_directories(licasa_edit_compute_failure_tests PRIVATE tests/compute_fixtures src)
 target_link_libraries(licasa_edit_compute_failure_tests PRIVATE Qt6::Core Qt6::Gui Qt6::Test)
 add_dependencies(licasa_edit_compute_failure_tests licasa_fake_OpenCL licasa_fake_cuda)

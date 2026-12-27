@@ -38,6 +38,15 @@ struct IsoBox {
 };
 
 constexpr quint32 kMaximumIsoMetadataWorkItems = 8192;
+// How long a request to play or move in a clip waits for another decode.
+constexpr int kGateRetryMs = 20;
+constexpr int kGateWaitMs = 5000;
+
+QString busyError()
+{
+    return QStringLiteral(
+        "Image processing is busy; request motion playback again when it finishes.");
+}
 
 enum class IsoScanStatus {
     Complete,
@@ -337,7 +346,13 @@ std::optional<MotionPhotoFrameRaster> rasterFromVideoFrame(const QVideoFrame& fr
 struct MotionPhotoPlayback::Session {
     struct PreviewSeekState {
         std::mutex mutex;
+        // The answer is the first frame reaching targetUs (by its end time too
+        // when endTimes is set), or, when beforeUs is not negative, the last
+        // frame that starts before beforeUs.
         qint64 targetUs = 0;
+        qint64 beforeUs = -1;
+        bool endTimes = true;
+        QVideoFrame candidate;
         quint64 request = 0;
         bool active = false;
         bool completing = false;
@@ -346,6 +361,7 @@ struct MotionPhotoPlayback::Session {
     struct PendingFrame {
         QVideoFrame frame;
         qint64 timestampUs = -1;
+        qint64 endTimestampUs = -1;
         quint64 previewRequest = 0;
         bool completesPreview = false;
     };
@@ -370,6 +386,14 @@ struct MotionPhotoPlayback::Session {
     // resumes/seeks/stops instead of letting that stale EOS tear it down.
     bool pauseRequested = false;
     bool previewedEnd = false;
+    bool previewPending = false;
+    // Times of the frame on screen; -1 before the first one.
+    qint64 shownStartUs = -1;
+    qint64 shownEndUs = -1;
+    // Direction of a step that is still decoding, otherwise 0.
+    int stepping = 0;
+    quint64 stepSerial = 0;
+    qint64 lookBackUs = 0;
     std::optional<qint64> pausedPreviewPositionMs;
     std::optional<MotionPhotoFrameRaster> pausedPreviewFrame;
     bool lockHeld = false;
@@ -453,9 +477,13 @@ void MotionPhotoPlayback::clear()
     }
     {
         // stop() drains the decoder callbacks. Release their last retained
-        // frame before destroying the sink/device or releasing admission.
+        // frames before destroying the sink/device or releasing admission.
         std::lock_guard<std::mutex> lock(session_->frameHandoff->mutex);
         session_->frameHandoff->latest.reset();
+    }
+    {
+        std::lock_guard<std::mutex> lock(session_->previewSeek->mutex);
+        session_->previewSeek->candidate = {};
     }
     session_->sink.reset();
     session_->device.reset();
@@ -465,11 +493,12 @@ void MotionPhotoPlayback::clear()
     session_.reset();
 }
 
-void MotionPhotoPlayback::fail(const QString& message)
+void MotionPhotoPlayback::fail(MotionPhotoFailure failure, const QString& message)
 {
     ++generation_;
     clear();
     error_ = message;
+    failure_ = failure;
     emit changed();
 }
 
@@ -484,19 +513,23 @@ void MotionPhotoPlayback::play(const PhotoAssetInfo& asset)
     });
 }
 
-void MotionPhotoPlayback::start(const PhotoAssetInfo& asset, quint64 generation)
+void MotionPhotoPlayback::start(const PhotoAssetInfo& asset, quint64 generation,
+                                std::unique_lock<QMutex> gate)
 {
     clear();
     error_.clear();
+    failure_ = MotionPhotoFailure::None;
     if (asset.kind != PhotoAssetKind::MotionPhoto || !asset.motion ||
         !asset.sourceUrl.isLocalFile()) {
-        fail(QStringLiteral("Playback requires a validated local Motion Photo asset."));
+        fail(MotionPhotoFailure::Unreadable,
+             QStringLiteral("Playback requires a validated local Motion Photo asset."));
         return;
     }
     const bool embedded = asset.motion->hasEmbeddedVideo();
     const bool external = asset.motion->hasExternalVideo();
     if (embedded == external) {
-        fail(QStringLiteral("Motion Photo playback requires exactly one validated video source."));
+        fail(MotionPhotoFailure::Unreadable,
+             QStringLiteral("Motion Photo playback requires exactly one validated video source."));
         return;
     }
     QString videoPath;
@@ -506,19 +539,22 @@ void MotionPhotoPlayback::start(const PhotoAssetInfo& asset, quint64 generation)
     QUrl formatHint;
     if (embedded) {
         if (asset.motion->mimeType != QStringLiteral("video/mp4")) {
-            fail(QStringLiteral("Embedded Motion Photo playback requires a validated MP4 range."));
+            fail(MotionPhotoFailure::Unreadable,
+                 QStringLiteral("Embedded Motion Photo playback requires a validated MP4 range."));
             return;
         }
         videoPath = asset.sourceUrl.toLocalFile();
         videoOffset = asset.motion->embedded.offset;
         videoLength = asset.motion->embedded.length;
+        expectedIdentity = asset.motion->embeddedSourceIdentity;
         formatHint = QUrl(QStringLiteral("file:///licasa-bounded-motion-photo.mp4"));
     } else {
         if (asset.motion->mimeType != QStringLiteral("video/quicktime") ||
             !asset.motion->externalVideoIdentity ||
             asset.motion->externalVideoIdentity->size == 0) {
-            fail(QStringLiteral(
-                "External Live Photo playback requires a pinned validated MOV identity."));
+            fail(MotionPhotoFailure::Unreadable,
+                 QStringLiteral(
+                     "External Live Photo playback requires a pinned validated MOV identity."));
             return;
         }
         videoPath = asset.motion->externalVideoUrl.toLocalFile();
@@ -533,7 +569,8 @@ void MotionPhotoPlayback::start(const PhotoAssetInfo& asset, quint64 generation)
     // overrides by rejecting an unqualified backend instead of silently changing it.
     const QByteArray backend = qgetenv("QT_MEDIA_BACKEND");
     if (!backend.isEmpty() && backend != "ffmpeg") {
-        fail(QStringLiteral("Bounded Motion Photo playback requires the Qt FFmpeg backend."));
+        fail(MotionPhotoFailure::Unavailable,
+             QStringLiteral("Bounded Motion Photo playback requires the Qt FFmpeg backend."));
         return;
     }
     session_ = std::make_unique<Session>();
@@ -545,16 +582,19 @@ void MotionPhotoPlayback::start(const PhotoAssetInfo& asset, quint64 generation)
         session_->device = std::make_unique<ByteRangeDevice>(videoPath, videoOffset, videoLength);
     }
     if (!session_->device->open(QIODevice::ReadOnly)) {
-        fail(session_->device->errorString());
+        fail(MotionPhotoFailure::Unreadable, session_->device->errorString());
         return;
     }
-    // Never wait for a still decode on the GUI thread. One playback session
-    // owns the existing heavy-operation gate until stop/error/end/destruction.
-    if (!policy_.processingMutex().tryLock()) {
-        fail(QStringLiteral(
-            "Image processing is busy; request motion playback again when it finishes."));
+    // Never wait for a still decode on the GUI thread. A session holds the
+    // existing heavy-operation gate while it decodes, not while it is paused.
+    if (!gate.owns_lock()) {
+        gate = std::unique_lock(policy_.processingMutex(), std::try_to_lock);
+    }
+    if (!gate.owns_lock()) {
+        fail(MotionPhotoFailure::Busy, busyError());
         return;
     }
+    gate.release();
     session_->lockHeld = true;
     session_->pixels = quint64(policy_.prepareForProcessing()) * 1000000;
     // Inspect only checked ISO-BMFF box headers/sample-table metadata first.
@@ -562,12 +602,14 @@ void MotionPhotoPlayback::start(const PhotoAssetInfo& asset, quint64 generation)
     // declared video cannot activate FFmpeg or allocate decoder surfaces.
     const auto declaredDimensions = declaredVideoDimensions(*session_->device);
     if (declaredDimensions.status == IsoScanStatus::WorkLimitExceeded) {
-        fail(QStringLiteral("Motion Photo metadata exceeds the playback complexity limit."));
+        fail(MotionPhotoFailure::Unreadable,
+             QStringLiteral("Motion Photo metadata exceeds the playback complexity limit."));
         return;
     }
     if (declaredDimensions.size &&
         !ImageDecodeContract::allows(*declaredDimensions.size, session_->pixels)) {
-        fail(QStringLiteral("Video dimensions exceed the image resource policy before playback."));
+        fail(MotionPhotoFailure::TooLarge,
+             QStringLiteral("Video dimensions exceed the image resource policy before playback."));
         return;
     }
     session_->presentationRotationDegrees =
@@ -586,12 +628,14 @@ void MotionPhotoPlayback::start(const PhotoAssetInfo& asset, quint64 generation)
     // path that was validated by the background pairing probe.
     player->setSourceDevice(session_->device.get(), formatHint);
     if (player->sourceDevice() != session_->device.get()) {
-        fail(QStringLiteral("The media backend did not retain the bounded source device."));
+        fail(MotionPhotoFailure::Unavailable,
+             QStringLiteral("The media backend did not retain the bounded source device."));
         return;
     }
     QTimer::singleShot(10000, this, [this, generation] {
         if (generation == generation_ && session_ && !session_->frameSeen) {
-            fail(QStringLiteral("Timed out waiting for the first video frame."));
+            fail(MotionPhotoFailure::Unreadable,
+                 QStringLiteral("Timed out waiting for the first video frame."));
         }
     });
     // FFmpeg 6.4.2 can finish metadata synchronously inside setSourceDevice.
@@ -607,7 +651,7 @@ void MotionPhotoPlayback::connectPlayerSignals(quint64 generation)
         player, &QMediaPlayer::errorOccurred, this,
         [this, generation](QMediaPlayer::Error, const QString& message) {
             if (generation == generation_) {
-                fail(message);
+                fail(MotionPhotoFailure::Unreadable, message);
             }
         },
         Qt::QueuedConnection);
@@ -622,18 +666,33 @@ void MotionPhotoPlayback::connectPlayerSignals(quint64 generation)
                 // the admitted player, bounded source device and last owned
                 // presentation frame alive so the visible controls can remain
                 // at the end position and the user can seek or replay. Explicit
-                // stop/lifecycle transitions still release the decoder and the
-                // heavy-processing gate. This also removes the tiny window in
-                // which a short clip could end between the visible-frame check
-                // and a Pause click, causing the controls to disappear.
+                // stop/lifecycle transitions still release the decoder; the
+                // heavy-processing gate is free until something decodes again.
+                // This also removes the tiny window in which a short clip could
+                // end between the visible-frame check and a Pause click,
+                // causing the controls to disappear.
                 if (!session_ || !session_->player) {
                     return;
+                }
+                if (session_->player->mediaStatus() == QMediaPlayer::EndOfMedia) {
+                    if (session_->previewPending) {
+                        // A preview that ran off the end, such as a step past
+                        // the last frame, keeps the picture on screen. Play
+                        // then starts over.
+                        session_->previewedEnd = session_->previewedEnd || session_->stepping > 0;
+                        abandonPreview();
+                    } else if (session_->admitted &&
+                               session_->player->playbackState() != QMediaPlayer::PlayingState) {
+                        // The clip is over: paused, as far as the gate goes.
+                        session_->pauseRequested = true;
+                        releaseGateIfIdle();
+                    }
                 }
                 emit changed();
                 return;
             }
             if (status == QMediaPlayer::InvalidMedia) {
-                fail(session_->player->errorString());
+                fail(MotionPhotoFailure::Unreadable, session_->player->errorString());
                 return;
             }
             admitAndPlay();
@@ -715,6 +774,7 @@ void MotionPhotoPlayback::connectFrameSink(quint64 generation)
 
             const qint64 timestamp = frame.startTime();
             const qint64 endTimestamp = frame.endTime();
+            QVideoFrame answer = frame;
             quint64 previewRequest = 0;
             bool completesPreview = false;
             {
@@ -724,12 +784,22 @@ void MotionPhotoPlayback::connectFrameSink(quint64 generation)
                 }
                 previewRequest = previewSeek->request;
                 if (previewSeek->active) {
-                    const bool reachesTarget =
-                        timestamp >= previewSeek->targetUs ||
-                        // Frame intervals are half-open: a frame ending at
-                        // the target belongs before it, not at the seek point.
-                        (endTimestamp >= 0 && endTimestamp > previewSeek->targetUs);
-                    if (!reachesTarget) {
+                    if (previewSeek->beforeUs >= 0) {
+                        if (timestamp < previewSeek->beforeUs) {
+                            previewSeek->candidate = frame;
+                            return;
+                        }
+                        // Empty when no earlier frame came.
+                        answer = std::exchange(previewSeek->candidate, QVideoFrame());
+                    } else if (timestamp < previewSeek->targetUs &&
+                               // A target is a whole millisecond. A frame that
+                               // starts before it answers only when it lasts
+                               // that millisecond through; otherwise the frame
+                               // starting within it does, as after a cover was
+                               // stored from that frame. Qt 6.8 delivers the
+                               // earlier frame, Qt 6.4 does not.
+                               !(previewSeek->endTimes && endTimestamp >= 0 &&
+                                 endTimestamp >= previewSeek->targetUs + 1000)) {
                         return;
                     }
                     previewSeek->active = false;
@@ -750,8 +820,8 @@ void MotionPhotoPlayback::connectFrameSink(quint64 generation)
             bool queueCallback = false;
             {
                 std::lock_guard<std::mutex> lock(frameHandoff->mutex);
-                frameHandoff->latest =
-                    Session::PendingFrame{frame, timestamp, previewRequest, completesPreview};
+                frameHandoff->latest = Session::PendingFrame{
+                    answer, answer.startTime(), answer.endTime(), previewRequest, completesPreview};
                 if (!frameHandoff->callbackQueued) {
                     frameHandoff->callbackQueued = true;
                     queueCallback = true;
@@ -776,8 +846,9 @@ void MotionPhotoPlayback::connectFrameSink(quint64 generation)
                         return;
                     }
                     if (invalidFrame->load()) {
-                        fail(QStringLiteral(
-                            "Decoded video frame exceeds the image resource policy."));
+                        fail(MotionPhotoFailure::TooLarge,
+                             QStringLiteral(
+                                 "Decoded video frame exceeds the image resource policy."));
                         return;
                     }
                     bool pauseAfterPreview = false;
@@ -789,6 +860,18 @@ void MotionPhotoPlayback::connectFrameSink(quint64 generation)
                         }
                         pauseAfterPreview = pending->completesPreview && previewSeek->completing;
                     }
+                    if (pauseAfterPreview && !pending->frame.isValid()) {
+                        // Nothing came before the frame on screen. Look further
+                        // back once; long gaps between frames are rare.
+                        if (session_->stepping < 0 && session_->lookBackUs < 1000000 &&
+                            session_->lookBackUs < session_->shownStartUs) {
+                            startStep(1500000);
+                        } else {
+                            abandonPreview();
+                            emit changed();
+                        }
+                        return;
+                    }
                     const bool needsRaster = copyPresentationFrames || pending->completesPreview;
                     auto raster = needsRaster ? rasterFromVideoFrame(pending->frame, admittedPixels,
                                                                      presentationRotationDegrees)
@@ -799,8 +882,9 @@ void MotionPhotoPlayback::connectFrameSink(quint64 generation)
                         return;
                     }
                     if (needsRaster && !raster) {
-                        fail(QStringLiteral(
-                            "Decoded video frame could not be converted for presentation."));
+                        fail(MotionPhotoFailure::Unreadable,
+                             QStringLiteral(
+                                 "Decoded video frame could not be converted for presentation."));
                         return;
                     }
                     if (pauseAfterPreview) {
@@ -811,9 +895,20 @@ void MotionPhotoPlayback::connectFrameSink(quint64 generation)
                         // Share the accepted raster for explicit capture;
                         // QVideoSink's raw frame can still advance underneath.
                         session_->pausedPreviewFrame = raster;
+                        if (session_->stepping != 0) {
+                            // Rounded down, so that a cover stored from this
+                            // value shows the same frame again: Qt 6.4 drops
+                            // frames that start before a seek position.
+                            session_->pausedPreviewPositionMs =
+                                std::max<qint64>(0, pending->timestampUs) / 1000;
+                        }
+                        session_->previewPending = false;
+                        session_->stepping = 0;
                     }
 
                     session_->frameSeen = true;
+                    session_->shownStartUs = pending->timestampUs;
+                    session_->shownEndUs = pending->endTimestampUs;
                     emit frameDecoded(presentationSize, pending->timestampUs);
                     if (raster && frameReadyCallback_) {
                         frameReadyCallback_(std::move(*raster));
@@ -830,6 +925,7 @@ void MotionPhotoPlayback::connectFrameSink(quint64 generation)
                         }
                         session_->pauseRequested = true;
                         session_->player->pause();
+                        releaseGateIfIdle();
                         emit changed();
                     }
                 },
@@ -849,8 +945,9 @@ void MotionPhotoPlayback::admitAndPlay()
         return;
     }
     if (!player->hasVideo() || !ImageDecodeContract::allows(size, session_->pixels)) {
-        fail(QStringLiteral(
-            "Video dimensions are unavailable or exceed the image resource policy."));
+        fail(size.isValid() ? MotionPhotoFailure::TooLarge : MotionPhotoFailure::Unreadable,
+             QStringLiteral(
+                 "Video dimensions are unavailable or exceed the image resource policy."));
         return;
     }
     session_->admitted = true;
@@ -867,7 +964,14 @@ void MotionPhotoPlayback::admitAndPlay()
 
 void MotionPhotoPlayback::pause()
 {
+    pauseTransport();
+    releaseGateIfIdle();
+}
+
+void MotionPhotoPlayback::pauseTransport()
+{
     Q_ASSERT(thread() == QThread::currentThread());
+    ++resumeRequest_;
     // User transport intent already arrives on the owning GUI thread, while
     // every QMediaPlayer callback above is queued before it can re-enter this
     // controller. Pause synchronously so a short Motion Photo cannot reach an
@@ -885,8 +989,56 @@ void MotionPhotoPlayback::pause()
                 session_->pausedPreviewPositionMs.reset();
             }
         }
+        session_->previewPending = false;
+        session_->stepping = 0;
         session_->pauseRequested = true;
         session_->player->pause();
+    }
+}
+
+void MotionPhotoPlayback::whenGateHeld(std::function<void(bool)> request,
+                                       std::function<bool()> wanted, int waitedMs)
+{
+    if (wanted && !wanted()) {
+        return;
+    }
+    // A new request withdraws the notice about one that was given up.
+    if (waitedMs == 0 && failure_ == MotionPhotoFailure::Busy) {
+        error_.clear();
+        failure_ = MotionPhotoFailure::None;
+        emit changed();
+    }
+    if (!session_->lockHeld) {
+        session_->lockHeld = policy_.processingMutex().tryLock();
+    }
+    // Blocking here would freeze the window behind another one's decode.
+    if (!session_->lockHeld && waitedMs < kGateWaitMs) {
+        QTimer::singleShot(kGateRetryMs, this,
+                           [this, generation = generation_, request, wanted, waitedMs] {
+                               if (generation == generation_ && session_) {
+                                   whenGateHeld(request, wanted, waitedMs + kGateRetryMs);
+                               }
+                           });
+        return;
+    }
+    const bool held = session_->lockHeld;
+    if (!held) {
+        error_ = busyError();
+        failure_ = MotionPhotoFailure::Busy;
+        emit changed();
+    }
+    request(held);
+    releaseGateIfIdle();
+}
+
+void MotionPhotoPlayback::releaseGateIfIdle()
+{
+    // A paused or finished clip decodes nothing, so pictures opened meanwhile,
+    // here or in another window, must not wait for it.
+    if (session_ && session_->lockHeld && session_->admitted && session_->pauseRequested &&
+        !session_->previewPending && session_->stepping == 0) {
+        session_->lockHeld = false;
+        policy_.processingMutex().unlock();
     }
 }
 
@@ -894,47 +1046,59 @@ void MotionPhotoPlayback::resume()
 {
     Q_ASSERT(thread() == QThread::currentThread());
     const quint64 generation = generation_;
-    QTimer::singleShot(0, this, [this, generation] {
-        if (generation != generation_ || !session_ || !session_->admitted) {
+    const quint64 request = ++resumeRequest_;
+    QTimer::singleShot(0, this, [this, generation, request] {
+        if (generation != generation_ || !session_ || !session_->admitted ||
+            request != resumeRequest_) {
             return;
         }
-
-        auto* player = session_->player.get();
-        const auto previewPosition = session_->pausedPreviewPositionMs;
-        session_->pausedPreviewPositionMs.reset();
-        session_->pausedPreviewFrame.reset();
-        {
-            std::lock_guard<std::mutex> lock(session_->previewSeek->mutex);
-            ++session_->previewSeek->request;
-            session_->previewSeek->active = false;
-            session_->previewSeek->completing = false;
-        }
-        session_->pauseRequested = false;
-        const qint64 mediaDuration = player->duration();
-        const bool replayFromEnd =
-            session_->previewedEnd ||
-            (!previewPosition && (player->mediaStatus() == QMediaPlayer::EndOfMedia ||
-                                  (mediaDuration > 0 && player->position() >= mediaDuration)));
-        if (!replayFromEnd) {
-            // Restore the selected position if Qt advanced its raw clock
-            // while settling the paused preview. A stale EOF must not turn a
-            // midpoint resume into a replay from zero.
-            if (previewPosition && (player->position() != *previewPosition ||
-                                    player->mediaStatus() == QMediaPlayer::EndOfMedia)) {
-                player->setPosition(*previewPosition);
+        const auto resumeNow = [this](bool held) {
+            if (!held) {
+                return;
             }
-            player->play();
-            return;
-        }
 
-        // Qt 6.4's bounded-device FFmpeg path can keep presenting the stale
-        // final frame after a rewind. Recreate the bounded player/session from
-        // the already-validated asset; this is the same clean lifecycle used
-        // for reopening and guarantees replay begins with a fresh decoder.
-        const std::optional<PhotoAssetInfo> asset = session_->asset;
-        if (asset) {
-            play(*asset);
-        }
+            auto* player = session_->player.get();
+            const auto previewPosition = session_->pausedPreviewPositionMs;
+            session_->pausedPreviewPositionMs.reset();
+            session_->pausedPreviewFrame.reset();
+            {
+                std::lock_guard<std::mutex> lock(session_->previewSeek->mutex);
+                ++session_->previewSeek->request;
+                session_->previewSeek->active = false;
+                session_->previewSeek->completing = false;
+            }
+            session_->previewPending = false;
+            session_->stepping = 0;
+            session_->pauseRequested = false;
+            const qint64 mediaDuration = player->duration();
+            const bool replayFromEnd =
+                session_->previewedEnd ||
+                (!previewPosition && (player->mediaStatus() == QMediaPlayer::EndOfMedia ||
+                                      (mediaDuration > 0 && player->position() >= mediaDuration)));
+            if (!replayFromEnd) {
+                // Seek back to the frame on screen: the decoder has run past it
+                // while settling the paused preview, whatever its clock says. A
+                // stale EOF must not turn a midpoint resume into a replay.
+                if (previewPosition) {
+                    player->setPosition(*previewPosition);
+                }
+                player->play();
+                return;
+            }
+
+            // Qt 6.4's bounded-device FFmpeg path can keep presenting the stale
+            // final frame after a rewind. Recreate the bounded player/session from
+            // the already-validated asset; this is the same clean lifecycle used
+            // for reopening and guarantees replay begins with a fresh decoder.
+            const std::optional<PhotoAssetInfo> asset = session_->asset;
+            if (asset) {
+                // Hand the gate on, so no other decode gets in between.
+                session_->lockHeld = false;
+                start(*asset, ++generation_,
+                      std::unique_lock(policy_.processingMutex(), std::adopt_lock));
+            }
+        };
+        whenGateHeld(resumeNow, [this, request] { return request == resumeRequest_; });
     });
 }
 
@@ -951,54 +1115,164 @@ void MotionPhotoPlayback::seek(qint64 milliseconds)
         if (generation != generation_) {
             return;
         }
-        seekQueued_ = false;
         if (!seekable()) {
+            seekQueued_ = false;
             return;
         }
+        whenGateHeld([this](bool held) {
+            seekQueued_ = false;
+            if (!held || !seekable()) {
+                return;
+            }
 
-        auto* player = session_->player.get();
-        const bool resumeAfterSeek =
-            !session_->pauseRequested && player->playbackState() == QMediaPlayer::PlayingState;
-        const qint64 target = std::min(pendingSeek_, duration());
+            auto* player = session_->player.get();
+            const bool resumeAfterSeek =
+                !session_->pauseRequested && player->playbackState() == QMediaPlayer::PlayingState;
+            const qint64 target = std::min(pendingSeek_, duration());
 
-        // Qt 6.4's FFmpeg backend does not reliably publish a replacement
-        // QVideoSink frame for setPosition() while paused. For a paused scrub,
-        // run the decoder only until it reaches the requested frame, suppress
-        // catch-up/keyframes from presentation, then synchronously return to
-        // PausedState after publishing the target frame. Playing seeks retain
-        // the normal pause/reposition/resume transition.
-        if (!resumeAfterSeek) {
-            session_->pausedPreviewPositionMs = target;
-            session_->pausedPreviewFrame.reset();
-            session_->previewedEnd = duration() > 0 && target >= duration();
-            const qint64 previewTarget =
-                session_->previewedEnd ? std::max<qint64>(0, duration() - 100) : target;
+            // Qt 6.4's FFmpeg backend does not reliably publish a replacement
+            // QVideoSink frame for setPosition() while paused. For a paused scrub,
+            // run the decoder only until it reaches the requested frame, suppress
+            // catch-up/keyframes from presentation, then synchronously return to
+            // PausedState after publishing the target frame. Playing seeks retain
+            // the normal pause/reposition/resume transition.
+            if (!resumeAfterSeek) {
+                session_->pausedPreviewPositionMs = target;
+                session_->pausedPreviewFrame.reset();
+                session_->previewedEnd = duration() > 0 && target >= duration();
+                const qint64 previewTarget =
+                    session_->previewedEnd ? std::max<qint64>(0, duration() - 100) : target;
+                session_->stepping = 0;
+                startPreview(previewTarget, previewTarget * 1000, -1, true);
+                return;
+            }
+
             {
                 std::lock_guard<std::mutex> lock(session_->previewSeek->mutex);
                 ++session_->previewSeek->request;
-                session_->previewSeek->targetUs = previewTarget * 1000;
-                session_->previewSeek->active = true;
+                session_->previewSeek->active = false;
                 session_->previewSeek->completing = false;
             }
-            session_->pauseRequested = true;
+            session_->previewedEnd = false;
+            session_->previewPending = false;
+            session_->stepping = 0;
+            session_->pausedPreviewPositionMs.reset();
+            session_->pausedPreviewFrame.reset();
             player->pause();
-            player->setPosition(previewTarget);
+            player->setPosition(target);
             player->play();
-            return;
-        }
+        });
+    });
+}
 
+void MotionPhotoPlayback::startPreview(qint64 positionMs, qint64 targetUs, qint64 beforeUs,
+                                       bool endTimes)
+{
+    {
+        std::lock_guard<std::mutex> lock(session_->previewSeek->mutex);
+        ++session_->previewSeek->request;
+        session_->previewSeek->targetUs = targetUs;
+        session_->previewSeek->beforeUs = beforeUs;
+        session_->previewSeek->endTimes = endTimes;
+        session_->previewSeek->candidate = {};
+        session_->previewSeek->active = true;
+        session_->previewSeek->completing = false;
+    }
+    session_->previewPending = true;
+    session_->pauseRequested = true;
+    auto* player = session_->player.get();
+    player->pause();
+    player->setPosition(positionMs);
+    player->play();
+}
+
+void MotionPhotoPlayback::abandonPreview()
+{
+    {
+        std::lock_guard<std::mutex> lock(session_->previewSeek->mutex);
+        ++session_->previewSeek->request;
+        session_->previewSeek->active = false;
+        session_->previewSeek->candidate = {};
+        // Keep the latch closed so that later frames cannot replace the picture.
+        session_->previewSeek->completing = true;
+    }
+    session_->previewPending = false;
+    session_->stepping = 0;
+    session_->pauseRequested = true;
+    session_->player->pause();
+    releaseGateIfIdle();
+}
+
+void MotionPhotoPlayback::startStep(qint64 lookBackUs)
+{
+    // Qt drops the frames before a seek position and shows the rest at their
+    // own pace, so decode from just before the frame that is wanted.
+    const qint64 shown = session_->shownStartUs;
+    if (session_->stepping > 0) {
+        startPreview(shown / 1000, shown + 1, -1, false);
+    } else {
+        session_->lookBackUs = lookBackUs;
+        startPreview(std::max<qint64>(0, shown - lookBackUs) / 1000, shown, shown, false);
+    }
+}
+
+void MotionPhotoPlayback::step(int direction)
+{
+    Q_ASSERT(thread() == QThread::currentThread());
+    const int way = direction < 0 ? -1 : 1;
+    // The frame being decoded is not on screen yet, so a held key steps as fast
+    // as frames arrive. The opposite direction replaces a pending step.
+    if (direction == 0 || !seekable() || seekQueued_ || session_->stepping == way ||
+        (session_->previewPending && session_->stepping == 0)) {
+        return;
+    }
+    pauseTransport();
+    session_->stepping = way;
+    if (session_->shownStartUs >= 0) {
+        // Hold the picture and its time until the step has its own answer.
+        // Pausing a video that played to its end rewinds the decoder.
         {
             std::lock_guard<std::mutex> lock(session_->previewSeek->mutex);
-            ++session_->previewSeek->request;
-            session_->previewSeek->active = false;
-            session_->previewSeek->completing = false;
+            session_->previewSeek->completing = true;
         }
-        session_->previewedEnd = false;
-        session_->pausedPreviewPositionMs.reset();
-        session_->pausedPreviewFrame.reset();
-        player->pause();
-        player->setPosition(target);
-        player->play();
+        if (!session_->pausedPreviewPositionMs) {
+            session_->pausedPreviewPositionMs = session_->shownStartUs / 1000;
+        }
+    }
+    const quint64 generation = generation_;
+    const quint64 serial = ++session_->stepSerial;
+    QTimer::singleShot(0, this, [this, generation, serial] {
+        if (generation != generation_ || !session_ || session_->stepSerial != serial ||
+            session_->stepping == 0) {
+            return;
+        }
+        const qint64 shown = session_->shownStartUs;
+        if (shown < 0 || (session_->stepping < 0 && shown == 0)) {
+            session_->stepping = 0;
+            releaseGateIfIdle();
+            return;
+        }
+        const auto stepNow = [this, generation, serial, shown](bool held) {
+            if (!held) {
+                session_->stepping = 0;
+                return;
+            }
+            session_->previewedEnd = false;
+            // A tenth of a second holds the frame before in almost any video.
+            startStep(std::max<qint64>(100000, 3 * (session_->shownEndUs - shown)));
+            // A step that finds no frame must not leave the controls waiting.
+            QTimer::singleShot(3000, this, [this, generation, serial] {
+                if (generation == generation_ && session_ && session_->stepSerial == serial &&
+                    session_->stepping != 0) {
+                    abandonPreview();
+                    emit changed();
+                }
+            });
+            emit changed();
+        };
+        whenGateHeld(stepNow, [this, serial] {
+            return session_->stepSerial == serial && session_->stepping != 0;
+        });
     });
 }
 
@@ -1012,6 +1286,7 @@ void MotionPhotoPlayback::stop()
         }
         clear();
         error_.clear();
+        failure_ = MotionPhotoFailure::None;
         emit changed();
     });
 }

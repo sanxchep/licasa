@@ -1,4 +1,5 @@
 #include "imaging/async_image_provider.h"
+#include "imaging/compressed_input.h"
 #include "imaging/compute/edit_compute.h"
 #include "imaging/display_color.h"
 #include "imaging/early_decode.h"
@@ -15,6 +16,7 @@
 #include "imaging/parallel_decode_pair.h"
 #include "imaging/parallel_smooth_scale.h"
 #include "imaging/preview_decode_support.h"
+#include "imaging/still_source_stamp.h"
 #ifdef LICASA_HAVE_FAST_PNG_PREVIEW
 #include "imaging/fast_png_preview.h"
 #endif
@@ -48,13 +50,30 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <optional>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 namespace Licasa {
+static std::atomic<std::function<void(const char*)>*> asyncDecodeTestHook{nullptr};
+
+void setAsyncDecodeTestHook(std::function<void(const char*)>* hook)
+{
+    asyncDecodeTestHook.store(hook, std::memory_order_release);
+}
+
 namespace {
 using namespace PreviewDecodeSupport;
+
+void notifyAsyncDecodeTest(const char* phase)
+{
+    if (auto* hook = asyncDecodeTestHook.load(std::memory_order_acquire)) {
+        (*hook)(phase);
+    }
+}
 
 } // namespace
 
@@ -65,47 +84,35 @@ struct DecodedImageCache {
     }
 
     QMutex mutex;
-    QString filePath;
+    std::optional<StillSourceStamp> source;
     QSize requestedSize;
-    qint64 fileSize = -1;
-    QDateTime lastModified;
     int maximumMegapixels = 0;
     bool fullDetail = false;
     bool rawFastDevelopment = false;
     bool oneShot = false;
     QImage image;
     quint64 hitCount = 0;
-    // An adopted early read (N7) keeps the identity of the file it came from: the entry is used
-    // only while the path still names that file. Other entries are keyed as before.
-    std::optional<ExternalFileIdentity> pinned;
 
-    bool pinnedFileIsCurrent() const
+    bool matchesFile(const StillSourceStamp& file, int megapixels) const
     {
-        QFile file(filePath);
-        return file.open(QIODevice::ReadOnly) && externalFileIdentity(file) == pinned;
+        return !image.isNull() && source && source->matches(file) &&
+               maximumMegapixels == megapixels;
     }
 
-    bool matchesFile(const QFileInfo& file, int megapixels) const
-    {
-        return !image.isNull() && filePath == file.absoluteFilePath() && fileSize == file.size() &&
-               lastModified == file.lastModified() && maximumMegapixels == megapixels &&
-               (!pinned || pinnedFileIsCurrent());
-    }
-
-    bool preserveFullFor(const QFileInfo& file, int megapixels)
+    bool preserveFullFor(const StillSourceStamp& file, int megapixels)
     {
         QMutexLocker lock(&mutex);
         return fullDetail && matchesFile(file, megapixels);
     }
 
-    bool containsFullFor(const QFileInfo& file, int megapixels)
+    bool containsFullFor(const StillSourceStamp& file, int megapixels)
     {
         QMutexLocker lock(&mutex);
         return fullDetail && !rawFastDevelopment && requestedSize.isEmpty() &&
                matchesFile(file, megapixels);
     }
 
-    QImage lookup(const QFileInfo& file, const QSize& requested, int megapixels, bool full,
+    QImage lookup(const StillSourceStamp& file, const QSize& requested, int megapixels, bool full,
                   bool rawFast)
     {
         QMutexLocker lock(&mutex);
@@ -117,34 +124,32 @@ struct DecodedImageCache {
         return {};
     }
 
-    bool store(const QFileInfo& file, const QSize& requested, int megapixels, bool full,
-               bool rawFast, const QImage& decoded,
-               const std::optional<ExternalFileIdentity>& identity = std::nullopt)
+    bool store(const StillSourceStamp& file, const QSize& requested, int megapixels, bool full,
+               bool rawFast, const QImage& decoded, const std::atomic_bool* cancelled)
     {
+        notifyAsyncDecodeTest("cache-before-lock");
         QMutexLocker lock(&mutex);
         // A late preview edit must not evict the full sensor base that later
         // full-detail edits need. This can race with the speculative reader.
-        if (!full && fullDetail && matchesFile(file, megapixels)) {
+        if (cancelled->load(std::memory_order_relaxed) ||
+            (!full && fullDetail && matchesFile(file, megapixels)) || !file.isCurrent()) {
             return false;
         }
-        filePath = file.absoluteFilePath();
+        source = file;
         requestedSize = normalizedRequestedSize(requested);
-        fileSize = file.size();
-        lastModified = file.lastModified();
         maximumMegapixels = megapixels;
         fullDetail = full;
         rawFastDevelopment = rawFast;
         oneShot =
             quint64(decoded.sizeInBytes()) > ImageDecodeContract::maximumDecodedBaseCacheBytes;
         image = decoded;
-        pinned = identity;
         return true;
     }
 
     void clearExcept(const QString& path)
     {
         QMutexLocker lock(&mutex);
-        if (path.isEmpty() || filePath != path) {
+        if (path.isEmpty() || !source || source->path != path) {
             clearLocked();
         }
     }
@@ -157,16 +162,13 @@ struct DecodedImageCache {
 
     void clearLocked()
     {
-        filePath.clear();
+        source.reset();
         requestedSize = {};
-        fileSize = -1;
-        lastModified = {};
         maximumMegapixels = 0;
         fullDetail = false;
         rawFastDevelopment = false;
         oneShot = false;
         image = {};
-        pinned.reset();
     }
 };
 
@@ -180,6 +182,19 @@ constexpr quint64 kMaximumPassingPngBytes = 64ULL * 1024 * 1024;
 constexpr qsizetype kMaximumFastPreviewBytes = 48 * 1024 * 1024;
 // How long a paired preview that started first waits for its full reader to take the gate.
 constexpr int kPartnerGateWaitMs = 30;
+
+// The keeper holds admission until the bypassing preview has finished, even
+// when the cancelled full response has already retired.
+struct PairedGateKeeper {
+    QMutex mutex;
+    QWaitCondition changed;
+    bool launchResolved = false;
+    bool launchAllowed = false;
+    bool admitted = false;
+    bool decodeFinished = false;
+    bool stopped = false;
+    int maximumMegapixels = 0;
+};
 
 bool traceDecodeCache() { return qEnvironmentVariableIsSet("LICASA_TRACE_DECODE_CACHE"); }
 
@@ -247,6 +262,7 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
 
     void run() override
     {
+        bool keeperStarted = false;
         const bool tracing = traceDecodePhases();
         const auto startedAt = tracing ? Clock::now() : Clock::time_point{};
         Clock::duration gateWait{};
@@ -273,10 +289,11 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
                     parallelPair_->fullGateCondition.wait(&parallelPair_->mutex, partnerDeadline)) {
                 }
                 recordGateWait(partnerAt);
-                bypassGate = parallelPair_->fullOwnsGate;
+                bypassGate = parallelPair_->fullOwnsGate && !parallelPair_->fullEnded;
                 if (bypassGate) {
                     pairedMaximumMegapixels = parallelPair_->maximumMegapixels;
                     parallelPair_->previewBypassedGate = true;
+                    bypassedGate_ = true;
                 }
             }
             if (!priorityPreviewReady && !isCancelled()) {
@@ -290,14 +307,17 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
                 while (!bypassGate && !isCancelled() &&
                        !processingLock.try_lock_for(std::chrono::milliseconds(5))) {
                     QMutexLocker pairLock(&parallelPair_->mutex);
-                    if (parallelPair_->fullOwnsGate) {
+                    if (parallelPair_->fullOwnsGate && !parallelPair_->fullEnded) {
                         bypassGate = true;
                         pairedMaximumMegapixels = parallelPair_->maximumMegapixels;
                         parallelPair_->previewBypassedGate = true;
+                        bypassedGate_ = true;
                     }
                 }
                 recordGateWait(waitingAt);
-                bypassedGate_ = bypassGate;
+                if (bypassedGate_) {
+                    notifyAsyncDecodeTest("preview-bypassed");
+                }
                 if (!isCancelled()) {
                     // The paired full reader owns the heavy gate until this
                     // preview ends, including cache publication.
@@ -305,26 +325,167 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
                                            : resourcePolicy_.prepareForProcessing());
                 }
             }
+            if (bypassedGate_) {
+                notifyAsyncDecodeTest("preview-before-finish");
+            }
             parallelPair_->finishPreview(isCancelled() || !error_.isEmpty());
+            if (bypassedGate_) {
+                QMutexLocker pairLock(&parallelPair_->mutex);
+                while (parallelPair_->fullEnded && parallelPair_->fullOwnsGate) {
+                    parallelPair_->fullGateCondition.wait(&parallelPair_->mutex);
+                }
+            }
         } else if (priorityPreviewReady) {
             // A bounded selected preview can be shown while the cancelled old
             // full reader is still retiring from LibRaw.
         } else if (!isCancelled() && speculativeFull_ && parallelPair_) {
             const auto waitingAt = tracing ? Clock::now() : Clock::time_point{};
-            QMutexLocker processingLock(&resourcePolicy_.processingMutex());
+            const auto keeper = std::make_shared<PairedGateKeeper>();
+            const auto pair = parallelPair_;
+            const auto cancelled = cancelled_;
+            auto* policy = &resourcePolicy_;
+            try {
+                notifyAsyncDecodeTest("keeper-before-create");
+                std::thread keeperThread([keeper, pair, cancelled, policy] {
+                    {
+                        QMutexLocker lock(&keeper->mutex);
+                        while (!keeper->launchResolved) {
+                            keeper->changed.wait(&keeper->mutex);
+                        }
+                        if (!keeper->launchAllowed) {
+                            notifyAsyncDecodeTest("keeper-launch-aborted");
+                            keeper->stopped = true;
+                            keeper->changed.wakeAll();
+                            return;
+                        }
+                    }
+                    std::unique_lock<QMutex> gate(policy->processingMutex(), std::defer_lock);
+                    notifyAsyncDecodeTest("keeper-waiting");
+                    while (!cancelled->load(std::memory_order_relaxed) &&
+                           !gate.try_lock_for(std::chrono::milliseconds(5))) {
+                    }
+                    if (!gate.owns_lock()) {
+                        pair->endFull();
+                        QMutexLocker lock(&keeper->mutex);
+                        keeper->stopped = true;
+                        keeper->changed.wakeAll();
+                        return;
+                    }
+                    const int maximumMegapixels = policy->prepareForProcessing();
+                    {
+                        QMutexLocker lock(&pair->mutex);
+                        pair->maximumMegapixels = maximumMegapixels;
+                        pair->fullOwnsGate = true;
+                        pair->fullGateCondition.wakeAll();
+                    }
+                    {
+                        QMutexLocker lock(&keeper->mutex);
+                        keeper->maximumMegapixels = maximumMegapixels;
+                        keeper->admitted = true;
+                        keeper->changed.wakeAll();
+                        while (!keeper->decodeFinished) {
+                            keeper->changed.wait(&keeper->mutex);
+                        }
+                    }
+                    {
+                        QMutexLocker lock(&pair->mutex);
+                        pair->fullEnded = true;
+                        pair->fullGateCondition.wakeAll();
+                        while (pair->previewBypassedGate && !pair->previewFinished) {
+                            pair->previewFinishedCondition.wait(&pair->mutex);
+                        }
+                    }
+                    gate.unlock();
+                    {
+                        QMutexLocker lock(&pair->mutex);
+                        pair->fullOwnsGate = false;
+                        pair->fullGateCondition.wakeAll();
+                    }
+                    {
+                        QMutexLocker lock(&keeper->mutex);
+                        keeper->stopped = true;
+                        keeper->changed.wakeAll();
+                    }
+                });
+                try {
+                    notifyAsyncDecodeTest("keeper-before-detach");
+                    keeperThread.detach();
+                } catch (...) {
+                    {
+                        QMutexLocker lock(&keeper->mutex);
+                        keeper->launchResolved = true;
+                        keeper->changed.wakeAll();
+                    }
+                    if (keeperThread.joinable()) {
+                        keeperThread.join();
+                    } else {
+                        QMutexLocker lock(&keeper->mutex);
+                        while (!keeper->stopped) {
+                            keeper->changed.wait(&keeper->mutex);
+                        }
+                    }
+                    throw;
+                }
+                {
+                    QMutexLocker lock(&keeper->mutex);
+                    keeper->launchAllowed = true;
+                    keeper->launchResolved = true;
+                    keeper->changed.wakeAll();
+                }
+                keeperStarted = true;
+            } catch (const std::system_error&) {
+                serializedFallback_ = true;
+                pair->endFull();
+                notifyAsyncDecodeTest("serial-full-waiting");
+                std::unique_lock<QMutex> gate(policy->processingMutex(), std::defer_lock);
+                while (!isCancelled() && !gate.try_lock_for(std::chrono::milliseconds(5))) {
+                }
+                if (gate.owns_lock() && !isCancelled()) {
+                    notifyAsyncDecodeTest("serial-full-admitted");
+                    decodeImage(policy->prepareForProcessing());
+                }
+                QMutexLocker lock(&keeper->mutex);
+                keeper->stopped = true;
+            }
+            int maximumMegapixels = 0;
+            {
+                QMutexLocker lock(&keeper->mutex);
+                while (!keeper->admitted && !keeper->stopped) {
+                    keeper->changed.wait(&keeper->mutex);
+                }
+                maximumMegapixels = keeper->maximumMegapixels;
+            }
             recordGateWait(waitingAt);
-            const int maximumMegapixels = resourcePolicy_.prepareForProcessing();
+            if (maximumMegapixels > 0) {
+                notifyAsyncDecodeTest("full-admitted");
+                if (!isCancelled()) {
+                    decodeImage(maximumMegapixels);
+                }
+                {
+                    QMutexLocker lock(&parallelPair_->mutex);
+                    parallelPair_->fullEnded = true;
+                    parallelPair_->fullGateCondition.wakeAll();
+                }
+                QMutexLocker lock(&keeper->mutex);
+                keeper->decodeFinished = true;
+                keeper->changed.wakeAll();
+            }
+            bool previewKeepsKeeperAlive = false;
             {
                 QMutexLocker pairLock(&parallelPair_->mutex);
-                parallelPair_->maximumMegapixels = maximumMegapixels;
-                parallelPair_->fullOwnsGate = true;
-                parallelPair_->fullGateCondition.wakeAll();
+                while (parallelPair_->previewBypassedGate && !parallelPair_->previewFinished &&
+                       !isCancelled()) {
+                    notifyAsyncDecodeTest("full-waiting");
+                    parallelPair_->previewFinishedCondition.wait(&parallelPair_->mutex, 20);
+                }
+                previewKeepsKeeperAlive = isCancelled() && parallelPair_->previewBypassedGate &&
+                                          !parallelPair_->previewFinished;
             }
-            decodeImage(maximumMegapixels);
-            parallelPair_->endFull();
-            QMutexLocker pairLock(&parallelPair_->mutex);
-            while (parallelPair_->previewBypassedGate && !parallelPair_->previewFinished) {
-                parallelPair_->previewFinishedCondition.wait(&parallelPair_->mutex);
+            if (!previewKeepsKeeperAlive) {
+                QMutexLocker lock(&keeper->mutex);
+                while (!keeper->stopped) {
+                    keeper->changed.wait(&keeper->mutex);
+                }
             }
         } else if (!isCancelled()) {
             const auto waitingAt = tracing ? Clock::now() : Clock::time_point{};
@@ -334,12 +495,14 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
                 decodeImage(resourcePolicy_.prepareForProcessing());
             }
         }
-        if (speculativeFull_ && parallelPair_) {
+        if (speculativeFull_ && parallelPair_ && !keeperStarted) {
             // A cancelled full reader never takes the gate: its preview stops waiting.
             parallelPair_->endFull();
         }
-        // Destroy the reader and release the processing gate before publishing
-        // completion: a consumer may start the next heavy operation immediately.
+        if (isCancelled()) {
+            image_ = {};
+        }
+        // A cancelled full response can finish while its preview retains admission.
         const bool prewarm = prewarmAfterRawDecode_ && !isCancelled() &&
                              !qEnvironmentVariableIsSet("LICASA_DISABLE_RAW_EDIT_PREWARM");
         if (tracing) {
@@ -445,6 +608,9 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
 
         bool safe = false;
         {
+            if (!inflatesWithinLimit(filePath_)) {
+                return false;
+            }
             QImageReader reader(filePath_);
             ImageDecodeContract::configure(reader, previewPixels, cancelled_.get());
             if (!reader.canRead() || isCancelled()) {
@@ -496,25 +662,27 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
                          .arg(filePath_);
             return;
         }
+        // Cached pixels are keyed by the file as it was before anything read it.
+        const StillSourceStamp source(fileInfo);
 
         QImage image = std::move(preparedNeighbor);
         // A cold start may already be decoding this photo while the interface is built (N7):
         // wait for it and use what it made instead of decoding the file again.
         if (image.isNull() && earlyDecode_ && !rawFastDevelopment_ && !rawInteractiveDevelopment_) {
             const auto early = earlyDecode_->result(cancelled_.get());
-            // Only the file this request found: its size and time key the cache entry, which
-            // keeps the identity of the file that was read.
-            const bool sameFile = early && fileInfo.size() == qint64(early->identity.size) &&
-                                  fileInfo.lastModified().toMSecsSinceEpoch() ==
-                                      early->identity.modifiedSeconds * 1000 +
-                                          early->identity.modifiedNanoseconds / 1'000'000;
+            // Only the file this request found.
+#if defined(Q_OS_UNIX)
+            const bool sameFile = early && source.identity == early->identity;
+#else
+            const bool sameFile = false;
+#endif
             // Within the user's current image limit, as a decode of this request would be.
             if (sameFile && ImageDecodeContract::allows(early->full.size(),
                                                         resourcePolicy_.maximumImagePixels())) {
                 if (fullDetail_) {
                     image = early->full;
-                    decodedImageCache_->store(fileInfo, QSize(), maximumMegapixels, true, false,
-                                              image, early->identity);
+                    decodedImageCache_->store(source, QSize(), maximumMegapixels, true, false,
+                                              image, cancelled_.get());
                 } else {
                     QSize wanted = early->full.size();
                     const QSize bounded = boundedPreviewSize(requestedSize_, maximumPixels);
@@ -538,7 +706,7 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
             image = nearbyPreviewCache_->lookup(filePath_);
         }
         if (image.isNull() && !parallelPreview_) {
-            image = decodedImageCache_->lookup(fileInfo, requestedSize_, maximumMegapixels,
+            image = decodedImageCache_->lookup(source, requestedSize_, maximumMegapixels,
                                                fullDetail_, rawFastDevelopment_);
         }
 #ifdef LICASA_HAVE_FAST_TIFF_PREVIEW
@@ -564,8 +732,8 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
             // Do not retain a stale large base raster while LibRaw or another
             // decoder allocates the next one. The active scene-graph texture is
             // independent of this CPU-side edit cache.
-            if (!parallelPreview_ && (fullDetail_ || !decodedImageCache_->preserveFullFor(
-                                                         fileInfo, maximumMegapixels))) {
+            if (!parallelPreview_ &&
+                (fullDetail_ || !decodedImageCache_->preserveFullFor(source, maximumMegapixels))) {
                 decodedImageCache_->clear();
             }
             const QString suffix = fileInfo.suffix().toLower();
@@ -584,6 +752,12 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
                 }
             }
 #endif
+            // What the fast path above inflated, it has measured.
+            if (!svgInput.isOpen() && !inflatesWithinLimit(filePath_)) {
+                error_ = QCoreApplication::translate("ImageProcessing",
+                                                     "The image could not be decoded.");
+                return;
+            }
             QImageReader reader(filePath_);
             if (svgInput.isOpen()) {
                 reader.setDevice(&svgInput);
@@ -606,10 +780,15 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
                                                  QVariant::fromValue(streamedBaseBytes));
                 }
             }
-            if (speculativeFull_ && parallelPair_ && reader.device()) {
+            if (speculativeFull_ && !serializedFallback_ && parallelPair_ && reader.device()) {
                 reader.device()->setProperty(ImageDecodeContract::previewPresentedProperty,
                                              QVariant::fromValue(reinterpret_cast<quintptr>(
                                                  &parallelPair_->previewPresented)));
+            }
+            if (reader.device() && reader.device()
+                                       ->property(ImageDecodeContract::previewPresentedProperty)
+                                       .isValid()) {
+                notifyAsyncDecodeTest("reader-preview-property-present");
             }
             reader.setAutoTransform(true);
 
@@ -620,7 +799,7 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
                 return;
             }
 
-            if (speculativeFull_) {
+            if (speculativeFull_ && !serializedFallback_) {
                 // Two readers may allocate concurrently. Reserve room for two
                 // conservative full-raster estimates under the one image budget.
                 // Unknown dimensions and near-limit images use the serial path.
@@ -698,8 +877,8 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
                     // This is limited to an admitted 400 MiB source. QML
                     // serializes this range so the full request consumes it.
                     rasterKept = decodedImageCache_->store(
-                        fileInfo, QSize(), keepsWebpRaster ? fullBaseMegapixels : maximumMegapixels,
-                        true, false, fullBase);
+                        source, QSize(), keepsWebpRaster ? fullBaseMegapixels : maximumMegapixels,
+                        true, false, fullBase, cancelled_.get());
                 }
             }
             if (fullDetail_ && suffix == QStringLiteral("webp") &&
@@ -760,8 +939,8 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
                                 ? parallelSmoothScale(base, reader.scaledSize())
                                 : base;
                     if (qtReuseXpmBase && !image.isNull()) {
-                        decodedImageCache_->store(fileInfo, QSize(), maximumMegapixels, true, false,
-                                                  base);
+                        decodedImageCache_->store(source, QSize(), maximumMegapixels, true, false,
+                                                  base, cancelled_.get());
                     }
                 }
             }
@@ -799,8 +978,9 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
                                        8 * 1024 * 1024, cancelled_.get(), streamedBaseBytes);
                 if (!decoded.preview.isNull() && !decoded.fullBase.isNull() && !isCancelled()) {
                     image = std::move(decoded.preview);
-                    const bool stored = decodedImageCache_->store(
-                        fileInfo, QSize(), maximumMegapixels, true, false, decoded.fullBase);
+                    const bool stored =
+                        decodedImageCache_->store(source, QSize(), maximumMegapixels, true, false,
+                                                  decoded.fullBase, cancelled_.get());
                     if (traceDecodeCache() && stored) {
                         qInfo().noquote()
                             << QStringLiteral("[Licasa] Decoded full PNG base retained from "
@@ -835,9 +1015,9 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
                         fullBase.sizeInBytes() > 0 &&
                         quint64(fullBase.sizeInBytes()) <= maximumFullBaseBytes) {
                         const bool stored = decodedImageCache_->store(
-                            fileInfo, QSize(),
+                            source, QSize(),
                             keepsReaderRaster ? fullBaseMegapixels : maximumMegapixels, true, false,
-                            fullBase);
+                            fullBase, cancelled_.get());
                         rasterKept = stored;
                         if (traceDecodeCache() && stored) {
                             qInfo().noquote()
@@ -893,8 +1073,9 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
                     quint64(fullBase.sizeInBytes()) <= maximumFullBaseBytes &&
                     ImageDecodeContract::allows(fullBase.size(), maximumPixels) &&
                     fullBase.size() == reader.size()) {
-                    const bool stored = decodedImageCache_->store(
-                        fileInfo, QSize(), maximumMegapixels, true, false, fullBase);
+                    const bool stored =
+                        decodedImageCache_->store(source, QSize(), maximumMegapixels, true, false,
+                                                  fullBase, cancelled_.get());
                     if (traceDecodeCache() && stored) {
                         qInfo().noquote()
                             << QStringLiteral("[Licasa] Decoded full base retained from preview: "
@@ -915,14 +1096,14 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
             if (keepsNativeRaster && !rasterKept &&
                 (image.size() == native || image.size() == native.transposed()) &&
                 quint64(image.sizeInBytes()) <= maximumFullBaseBytes) {
-                rasterKept = decodedImageCache_->store(fileInfo, QSize(), fullBaseMegapixels, true,
-                                                       false, image);
+                rasterKept = decodedImageCache_->store(source, QSize(), fullBaseMegapixels, true,
+                                                       false, image, cancelled_.get());
             }
             if (!parallelPreview_ && !rasterKept && image.sizeInBytes() > 0 &&
                 image.sizeInBytes() <= kMaximumDecodedBaseCacheBytes) {
-                const bool stored =
-                    decodedImageCache_->store(fileInfo, requestedSize_, maximumMegapixels,
-                                              fullDetail_, rawFastDevelopment_, image);
+                const bool stored = decodedImageCache_->store(
+                    source, requestedSize_, maximumMegapixels, fullDetail_, rawFastDevelopment_,
+                    image, cancelled_.get());
                 if (traceDecodeCache() && stored) {
                     qInfo().noquote()
                         << QStringLiteral("[Licasa] Decoded base cached: %1 MiB (%2x%3, %4)")
@@ -1055,6 +1236,7 @@ class AsyncDecodeResponse final : public QQuickImageResponse, public QRunnable {
     bool editWarmupRequested_ = false;
     bool parallelPreview_ = false;
     bool speculativeFull_ = false;
+    bool serializedFallback_ = false;
     std::shared_ptr<ParallelDecodePair> parallelPair_;
     // A paired preview that ran beside its full reader without the gate (traced).
     bool bypassedGate_ = false;
@@ -1113,23 +1295,30 @@ void AsyncImageProvider::waitForPendingWork()
 
 void AsyncImageProvider::enqueueWork(std::function<void()> work) { pool_.start(std::move(work)); }
 
-void AsyncImageProvider::releasePictureResources(bool retainNearbyPreviews, const QUrl& nextImage)
+void AsyncImageProvider::releasePictureResources(bool retainNearbyPreviews, const QUrl& nextImage,
+                                                 const QSet<QString>& keptPaths)
 {
     // Navigation can happen while a full RAW reader still owns the processing
     // gate. Cancel its native decode before the next image requests a preview.
     // Keep the already-presented QML texture; only in-flight readers stop.
     {
         QMutexLocker requestsLock(&requestsMutex_);
-        for (const auto& request : activeRequests_) {
-            if (const auto cancelled = request.lock()) {
+        const auto released = [&keptPaths](const ActiveRequest& request) {
+            if (keptPaths.contains(request.path)) {
+                return false;
+            }
+            if (const auto cancelled = request.cancelled.lock()) {
                 cancelled->store(true, std::memory_order_relaxed);
             }
-        }
-        activeRequests_.clear();
-        pendingPairs_->clear();
+            return true;
+        };
+        activeRequests_.erase(
+            std::remove_if(activeRequests_.begin(), activeRequests_.end(), released),
+            activeRequests_.end());
+        pendingPairs_->clear(keptPaths);
         // The cold start's photo is left: let its raster go. Joining a reader that is still
         // running would hold the window, so a worker drops the last reference.
-        if (earlyDecode_) {
+        if (earlyDecode_ && !keptPaths.contains(earlyDecode_->path())) {
             earlyDecode_->cancel();
             QThreadPool::globalInstance()->start(
                 [retired = std::move(earlyDecode_)]() mutable { retired.reset(); });
@@ -1189,7 +1378,7 @@ quint64 AsyncImageProvider::decodedBaseCacheHitCount() const
 bool AsyncImageProvider::hasDecodedFullBase(const QUrl& url) const
 {
     return url.isLocalFile() &&
-           decodedImageCache_->containsFullFor(QFileInfo(url.toLocalFile()),
+           decodedImageCache_->containsFullFor(StillSourceStamp(QFileInfo(url.toLocalFile())),
                                                resourcePolicy_.maximumImageMegapixels());
 }
 
@@ -1272,12 +1461,14 @@ QQuickImageResponse* AsyncImageProvider::requestImageResponse(const QString& id,
         if (!pairFingerprint.isEmpty()) {
             pair = pendingPairs_->claim(pairId, pairFingerprint,
                                         parallelPreview ? ParallelDecodePairRegistry::Role::Preview
-                                                        : ParallelDecodePairRegistry::Role::Full);
+                                                        : ParallelDecodePairRegistry::Role::Full,
+                                        filePath);
         }
-        activeRequests_.erase(std::remove_if(activeRequests_.begin(), activeRequests_.end(),
-                                             [](const auto& request) { return request.expired(); }),
-                              activeRequests_.end());
-        activeRequests_.push_back(cancelled);
+        activeRequests_.erase(
+            std::remove_if(activeRequests_.begin(), activeRequests_.end(),
+                           [](const auto& request) { return request.cancelled.expired(); }),
+            activeRequests_.end());
+        activeRequests_.push_back({filePath, cancelled});
         const bool selectedImage = nextNavigationPath_.isEmpty() || filePath == nextNavigationPath_;
         if (!fullDetail && nextNavigationPreview_ && selectedImage) {
             navigationPriority = true;

@@ -19,6 +19,8 @@ class PreferredCoverFrameCoordinator final : public QObject {
     Q_PROPERTY(bool canSetCurrent READ canSetCurrent NOTIFY stateChanged)
     Q_PROPERTY(bool hasPreferred READ hasPreferred NOTIFY stateChanged)
     Q_PROPERTY(bool currentIsPreferred READ currentIsPreferred NOTIFY stateChanged)
+    // Where the stored cover sits on the timeline, 0 to 1, or -1 when unknown.
+    Q_PROPERTY(qreal preferredPosition READ preferredPosition NOTIFY stateChanged)
     Q_PROPERTY(QString errorString READ errorString NOTIFY errorChanged)
 
   public:
@@ -27,13 +29,16 @@ class PreferredCoverFrameCoordinator final : public QObject {
     bool canSetCurrent() const noexcept { return canSetCurrent_; }
     bool hasPreferred() const noexcept { return preferredValue_.has_value(); }
     bool currentIsPreferred() const noexcept;
+    qreal preferredPosition() const noexcept;
     QString errorString() const { return errorString_; }
 
     // Native-only authority updates. These deliberately are not slots or
     // invokables, so QML cannot inject source identities or raw temporal values.
     void setSource(const QUrl& sourceUrl, PreferredCoverFrameKind kind);
     void clearSource();
-    void setCurrentState(qint64 value, bool canSetCurrent, bool canApplyPreferred);
+    void clearMotionSource();
+    // span is the value at the end of the timeline; 0 when it is not known.
+    void setCurrentState(qint64 value, bool canSetCurrent, bool canApplyPreferred, qint64 span = 0);
     void setApplyHandler(std::function<bool(qint64)> handler);
 
     Q_INVOKABLE void makeCurrentPreferred();
@@ -54,6 +59,7 @@ class PreferredCoverFrameCoordinator final : public QObject {
     std::optional<PreferredCoverFrameKind> kind_;
     std::optional<qint64> preferredValue_;
     qint64 currentValue_ = 0;
+    qint64 span_ = 0;
     bool hasCurrentValue_ = false;
     bool canSetCurrent_ = false;
     bool canApplyPreferred_ = false;

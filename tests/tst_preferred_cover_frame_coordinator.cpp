@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QFile>
 #include <QSettings>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -19,6 +20,8 @@ class PreferredCoverFrameCoordinatorTest final : public QObject {
     void currentMotionPositionCanBecomePreferred();
     void currentPreferredChoiceCanBeCleared();
     void kindMismatchDoesNotApplyPersistedChoice();
+    void motionReopenAndAnimationRetention();
+    void storedChoiceIsAShareOfTheTimeline();
 
   private:
     QUrl makeSource(const QString& name, const QByteArray& contents);
@@ -150,6 +153,65 @@ void PreferredCoverFrameCoordinatorTest::kindMismatchDoesNotApplyPersistedChoice
 
     QVERIFY(!coordinator.hasPreferred());
     QCOMPARE(applyCalls, 0);
+}
+
+void PreferredCoverFrameCoordinatorTest::motionReopenAndAnimationRetention()
+{
+    const QUrl motion = makeSource(QStringLiteral("reopen.jpg"), QByteArray("motion"));
+    const QUrl animation = makeSource(QStringLiteral("keep.webp"), QByteArray("animation"));
+    PreferredCoverFrameStore store;
+    QVERIFY(store.storeMotionTimestampUs(motion, 466'689));
+    QVERIFY(store.storeAnimationFrameIndex(animation, 5));
+    PreferredCoverFrameCoordinator coordinator;
+    QList<qint64> applied;
+    const auto apply = [&](qint64 value) {
+        applied.append(value);
+        return true;
+    };
+    coordinator.setApplyHandler(apply);
+    coordinator.setCurrentState(0, true, true);
+    coordinator.setSource(motion, PreferredCoverFrameKind::MotionTimestampUs);
+    QCOMPARE(applied, QList<qint64>{466'689});
+    coordinator.clearMotionSource();
+    coordinator.setApplyHandler(apply);
+    coordinator.setCurrentState(0, true, true);
+    coordinator.setSource(motion, PreferredCoverFrameKind::MotionTimestampUs);
+    QCOMPARE(applied, (QList<qint64>{466'689, 466'689}));
+    coordinator.setSource(animation, PreferredCoverFrameKind::AnimationFrameIndex);
+    QCOMPARE(applied.size(), 3);
+    coordinator.clearMotionSource();
+    QVERIFY(coordinator.hasPreferred());
+    coordinator.setSource(animation, PreferredCoverFrameKind::AnimationFrameIndex);
+    QCOMPARE(applied.size(), 3);
+}
+
+void PreferredCoverFrameCoordinatorTest::storedChoiceIsAShareOfTheTimeline()
+{
+    const QUrl source = makeSource(QStringLiteral("marker.webp"), QByteArray("marker"));
+    QVERIFY(source.isValid());
+
+    PreferredCoverFrameCoordinator coordinator;
+    coordinator.setSource(source, PreferredCoverFrameKind::AnimationFrameIndex);
+    coordinator.setCurrentState(3, true, false, 12);
+    QCOMPARE(coordinator.preferredPosition(), -1.0);
+    coordinator.makeCurrentPreferred();
+    QCOMPARE(coordinator.preferredPosition(), 0.25);
+
+    // The mark stays put while the shown frame moves.
+    coordinator.setCurrentState(6, true, false, 12);
+    QCOMPARE(coordinator.preferredPosition(), 0.25);
+
+    // It is not drawn while the end of the timeline is unknown or too early.
+    QSignalSpy changed(&coordinator, &PreferredCoverFrameCoordinator::stateChanged);
+    coordinator.setCurrentState(6, true, false, 0);
+    QCOMPARE(changed.count(), 1);
+    QCOMPARE(coordinator.preferredPosition(), -1.0);
+    coordinator.setCurrentState(2, true, false, 2);
+    QCOMPARE(coordinator.preferredPosition(), -1.0);
+    coordinator.setCurrentState(2, true, false, 3);
+    QCOMPARE(coordinator.preferredPosition(), 1.0);
+    coordinator.clearPreferred();
+    QCOMPARE(coordinator.preferredPosition(), -1.0);
 }
 
 QTEST_GUILESS_MAIN(PreferredCoverFrameCoordinatorTest)

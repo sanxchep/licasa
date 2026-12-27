@@ -270,6 +270,8 @@ Item {
     onCropModeChanged: {
         if (cropMode)
             activateTool("crop")
+        else
+            customAspectEditorOpen = false
         if (cropMode && (saveButton.activeFocus || saveCopyButton.activeFocus))
             cropCancelButton.forceActiveFocus()
         else if (!cropMode && (cropCancelButton.activeFocus || cropApplyButton.activeFocus))

@@ -249,6 +249,8 @@ jobs:
           test "$(cat build/candidate-packages/deb/source-commit.txt)" = "$SOURCE_SHA"
           (cd build/candidate-packages/appimage && sha256sum --check "Licasa-${VERSION}-x86_64.AppImage.sha256")
           appimage="build/candidate-packages/appimage/Licasa-${VERSION}-x86_64.AppImage"
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
           python3 tools/package_rpm.py "$appimage" --output-dir build/candidate-wrappers/rpm
           python3 tools/package_arch.py "$appimage" --output-dir build/candidate-wrappers/arch
       - uses: actions/upload-artifact@v7

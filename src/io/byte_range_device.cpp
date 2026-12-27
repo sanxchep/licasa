@@ -234,8 +234,7 @@ bool ByteRangeDevice::validateCurrentSource(QString* reason) const
         }
         if (*current != *expectedIdentity_) {
             if (reason) {
-                *reason = QStringLiteral(
-                    "External video file changed after Live Photo pairing validation");
+                *reason = QStringLiteral("Source file changed after it was validated");
             }
             return false;
         }

@@ -339,17 +339,19 @@ void PhotoAssetProbeTest::motionJpegIsDetectedFromStandardApp1Xmp()
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const QByteArray bytes = motionJpeg();
-    const QString path = write(directory, bytes, QStringLiteral("sampleMP.jpg"));
-    QVERIFY(!path.isEmpty());
-
-    const PhotoAssetInfo info = probePhotoAsset(QUrl::fromLocalFile(path));
-    QVERIFY(info.kind == PhotoAssetKind::MotionPhoto);
-    QVERIFY(info.motion.has_value());
-    QCOMPARE(info.motion->mimeType, QStringLiteral("video/mp4"));
-    QCOMPARE(info.motion->embedded.length, quint64(makeVideo().size()));
-    QCOMPARE(info.motion->embedded.offset, quint64(bytes.size() - makeVideo().size()));
-    QVERIFY(info.motion->presentationTimestampUs.has_value());
-    QCOMPARE(*info.motion->presentationTimestampUs, qint64(123456));
+    for (const auto& suffix : {"jpg", "jpeg", "jpe", "jfif"}) {
+        const QString path =
+            write(directory, bytes, QStringLiteral("sampleMP.") + QLatin1String(suffix));
+        QVERIFY(!path.isEmpty());
+        const PhotoAssetInfo info = probePhotoAsset(QUrl::fromLocalFile(path));
+        QVERIFY2(info.kind == PhotoAssetKind::MotionPhoto, suffix);
+        QVERIFY(info.motion.has_value());
+        QCOMPARE(info.motion->mimeType, QStringLiteral("video/mp4"));
+        QCOMPARE(info.motion->embedded.length, quint64(makeVideo().size()));
+        QCOMPARE(info.motion->embedded.offset, quint64(bytes.size() - makeVideo().size()));
+        QVERIFY(info.motion->presentationTimestampUs.has_value());
+        QCOMPARE(*info.motion->presentationTimestampUs, qint64(123456));
+    }
 }
 
 void PhotoAssetProbeTest::legacyPixelMicroVideoJpegIsDetectedFromStandardApp1Xmp()
@@ -369,6 +371,9 @@ void PhotoAssetProbeTest::legacyPixelMicroVideoJpegIsDetectedFromStandardApp1Xmp
     QCOMPARE(info.motion->embedded.offset, quint64(bytes.size() - makeVideo().size()));
     QVERIFY(info.motion->presentationTimestampUs.has_value());
     QCOMPARE(*info.motion->presentationTimestampUs, qint64(1331607));
+    QFile source(path);
+    QVERIFY(source.open(QIODevice::ReadOnly));
+    QVERIFY(info.motion->embeddedSourceIdentity == externalFileIdentity(source));
 }
 
 void PhotoAssetProbeTest::samsungSeftJpegWithoutXmpIsDetected()
@@ -637,21 +642,23 @@ void PhotoAssetProbeTest::appleJpegPairIsIntegratedAsExternalMotion()
     const QByteArray identifier("1B82C8F5-2640-4E98-B2D5-88A9A1F6307C");
     const QString still =
         write(directory, applePairJpeg(identifier), QStringLiteral("IMG_7000.JPG"));
-    const QString movie =
-        write(directory, applePairMov(identifier), QStringLiteral("IMG_7000.MOV"));
     QVERIFY(!still.isEmpty());
-    QVERIFY(!movie.isEmpty());
-
-    const PhotoAssetInfo info = probePhotoAsset(QUrl::fromLocalFile(still));
-    QVERIFY2(info.metadataError.isEmpty(), qPrintable(info.metadataError));
-    QVERIFY(info.kind == PhotoAssetKind::MotionPhoto);
-    QVERIFY(info.motion.has_value());
-    QVERIFY(!info.motion->hasEmbeddedVideo());
-    QVERIFY(info.motion->hasExternalVideo());
-    QCOMPARE(info.motion->externalVideoUrl, QUrl::fromLocalFile(movie));
-    QVERIFY(info.motion->externalVideoIdentity.has_value());
-    QCOMPARE(info.motion->externalVideoIdentity->size, quint64(QFileInfo(movie).size()));
-    QCOMPARE(info.motion->mimeType, QStringLiteral("video/quicktime"));
+    for (const auto& extension : {"MOV", "MoV"}) {
+        const QString movie = write(directory, applePairMov(identifier),
+                                    QStringLiteral("IMG_7000.") + QLatin1String(extension));
+        QVERIFY(!movie.isEmpty());
+        const PhotoAssetInfo info = probePhotoAsset(QUrl::fromLocalFile(still));
+        QVERIFY2(info.metadataError.isEmpty(), qPrintable(info.metadataError));
+        QVERIFY(info.kind == PhotoAssetKind::MotionPhoto);
+        QVERIFY(info.motion.has_value());
+        QVERIFY(!info.motion->hasEmbeddedVideo());
+        QVERIFY(info.motion->hasExternalVideo());
+        QCOMPARE(info.motion->externalVideoUrl, QUrl::fromLocalFile(movie));
+        QVERIFY(info.motion->externalVideoIdentity.has_value());
+        QCOMPARE(info.motion->externalVideoIdentity->size, quint64(QFileInfo(movie).size()));
+        QCOMPARE(info.motion->mimeType, QStringLiteral("video/quicktime"));
+        QVERIFY(QFile::remove(movie));
+    }
 }
 
 void PhotoAssetProbeTest::appleJpegMismatchedPairStaysStill()

@@ -17,6 +17,7 @@
 #include <atomic>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <system_error>
 #include <thread>
@@ -131,6 +132,16 @@ OPJ_CODEC_FORMAT formatFromSignature(QIODevice* device)
 
 void ignoreOpenJpegMessage(const char*, void*) {}
 
+// Keeps OpenJPEG's last error, shortened, to explain a failed read. Decoder threads may report
+// at the same time.
+void keepOpenJpegError(const char* message, void* cause)
+{
+    static std::mutex mutex;
+    const std::lock_guard<std::mutex> lock(mutex);
+    *static_cast<QByteArray*>(cause) =
+        QByteArray(message, qsizetype(qstrnlen(message, 200))).trimmed();
+}
+
 OPJ_SIZE_T readFile(void* buffer, OPJ_SIZE_T count, void* userData)
 {
     auto* file = static_cast<QFile*>(userData);
@@ -155,6 +166,9 @@ OPJ_BOOL seekFile(OPJ_OFF_T position, void* userData)
 }
 
 struct Decoder {
+    // Declared before the codec, which writes to them.
+    QByteArray cause;
+    bool overBudget = false;
     std::unique_ptr<opj_stream_t, decltype(&opj_stream_destroy)> stream{nullptr,
                                                                         &opj_stream_destroy};
     std::unique_ptr<opj_codec_t, decltype(&opj_destroy_codec)> codec{nullptr, &opj_destroy_codec};
@@ -178,7 +192,7 @@ struct Decoder {
         opj_stream_set_user_data_length(stream.get(), OPJ_UINT64(file->size()));
         opj_set_info_handler(codec.get(), ignoreOpenJpegMessage, nullptr);
         opj_set_warning_handler(codec.get(), ignoreOpenJpegMessage, nullptr);
-        opj_set_error_handler(codec.get(), ignoreOpenJpegMessage, nullptr);
+        opj_set_error_handler(codec.get(), keepOpenJpegError, &cause);
         opj_dparameters_t parameters;
         opj_set_default_decoder_parameters(&parameters);
         parameters.cp_reduce = OPJ_UINT32(reduce);
@@ -206,6 +220,7 @@ struct Decoder {
             const quint64 width = (quint64(component.w) + divisor - 1) / divisor;
             const quint64 height = (quint64(component.h) + divisor - 1) / divisor;
             if (width == 0 || height == 0 || width * height > maximumDecodedPixels) {
+                overBudget = width * height > maximumDecodedPixels;
                 return false;
             }
         }
@@ -476,16 +491,18 @@ class Jp2Handler final : public QImageIOHandler {
         if (!output || !device() || Licasa::ImageDecodeContract::cancelled(device())) {
             return false;
         }
+        // An earlier failure on this device must not explain this read.
+        device()->setProperty(Licasa::ImageDecodeContract::errorProperty, {});
         auto* file = qobject_cast<QFile*>(device());
         const OPJ_CODEC_FORMAT format = formatFromSignature(device());
         if (!file || format == OPJ_CODEC_UNKNOWN) {
-            return false;
+            return fail("The JPEG 2000 signature is invalid.");
         }
         // Re-read SIZ for every decode. A prior size() query may have cached
         // dimensions before a caller changed the contents of the open file.
         const QSize sourceSize = codestreamSize(file, format);
         if (!sourceSize.isValid()) {
-            return false;
+            return fail("The JPEG 2000 file is damaged or not supported.");
         }
         const quint64 budget = Licasa::ImageDecodeContract::pixelBudget(device());
         const QVariant scaledBudgetValue =
@@ -504,11 +521,11 @@ class Jp2Handler final : public QImageIOHandler {
                                       ? std::min(16, std::max(1, QThread::idealThreadCount()))
                                       : 8;
         if (!Licasa::ImageDecodeContract::allows(sourceSize, budget)) {
-            return false;
+            return fail(overLimit);
         }
         const QSize target = scaledSize_.isValid() ? scaledSize_ : sourceSize;
         if (!Licasa::ImageDecodeContract::allows(target, budget)) {
-            return false;
+            return fail(overLimit);
         }
         int reduce = 0;
         while (scaledSize_.isValid() && reduce < 5 &&
@@ -538,17 +555,22 @@ class Jp2Handler final : public QImageIOHandler {
         if (reduce == 0) {
             if (std::optional<QImage> tiled =
                     readTiles(file, format, decodedBudget, decodeThreads)) {
-                if (tiled->isNull() || Licasa::ImageDecodeContract::cancelled(device())) {
+                if (Licasa::ImageDecodeContract::cancelled(device())) {
                     return false;
+                }
+                if (tiled->isNull()) {
+                    return fail(noMemory);
                 }
                 *output =
                     scaledSize_.isValid() && tiled->size() != scaledSize_
                         ? tiled->scaled(scaledSize_, Qt::IgnoreAspectRatio, Qt::FastTransformation)
                         : std::move(*tiled);
-                return !output->isNull();
+                return !output->isNull() || fail(noMemory);
             }
         }
         std::unique_ptr<Decoder> decoder;
+        bool overBudget = false;
+        QByteArray cause; // The last attempt speaks for the read.
         for (int attempt = reduce; attempt >= 0; --attempt) {
             auto candidate = std::make_unique<Decoder>();
             if (candidate->open(file, format, attempt, decodedBudget, decodeThreads) &&
@@ -556,25 +578,33 @@ class Jp2Handler final : public QImageIOHandler {
                 decoder = std::move(candidate);
                 break;
             }
+            overBudget = candidate->overBudget;
+            cause = candidate->cause;
         }
-        if (!decoder || Licasa::ImageDecodeContract::cancelled(device()) ||
-            decoder->image->numcomps == 0 || decoder->image->numcomps == 2 ||
-            decoder->image->numcomps > 4) {
+        if (Licasa::ImageDecodeContract::cancelled(device())) {
             return false;
+        }
+        if (!decoder) {
+            if (overBudget) {
+                return fail(overLimit);
+            }
+            return fail(cause.isEmpty() ? QByteArray("JPEG 2000 decoding failed.")
+                                        : "JPEG 2000 decoding failed: " + cause);
         }
         const opj_image_t& source = *decoder->image;
-        if (source.color_space == OPJ_CLRSPC_EYCC || source.color_space == OPJ_CLRSPC_CMYK) {
-            return false;
+        if (source.numcomps == 0 || source.numcomps == 2 || source.numcomps > 4 ||
+            source.color_space == OPJ_CLRSPC_EYCC || source.color_space == OPJ_CLRSPC_CMYK) {
+            return fail("This JPEG 2000 color layout is not supported.");
         }
         const int width = int(source.comps[0].w);
         const int height = int(source.comps[0].h);
         if (width <= 0 || height <= 0 || quint64(width) * height > maximumSourcePixels) {
-            return false;
+            return fail("The JPEG 2000 header is invalid.");
         }
         const bool alpha = source.numcomps == 4;
         QImage image(QSize(width, height), alpha ? QImage::Format_ARGB32 : QImage::Format_RGB32);
         if (image.isNull()) {
-            return false;
+            return fail(noMemory);
         }
         const bool directEightBit = source.color_space != OPJ_CLRSPC_SYCC &&
                                     (source.numcomps == 1 || source.numcomps >= 3) &&
@@ -712,10 +742,22 @@ class Jp2Handler final : public QImageIOHandler {
         *output = scaledSize_.isValid() && image.size() != scaledSize_
                       ? image.scaled(scaledSize_, Qt::IgnoreAspectRatio, Qt::FastTransformation)
                       : std::move(image);
-        return !output->isNull();
+        return !output->isNull() || fail(noMemory);
     }
 
   private:
+    static constexpr char overLimit[] =
+        "JPEG 2000 cannot decode this image within the selected image limit.";
+    static constexpr char noMemory[] = "JPEG 2000 cannot allocate this image.";
+
+    // The application shows this instead of Qt's "Unable to read image data".
+    bool fail(const QByteArray& message)
+    {
+        device()->setProperty(Licasa::ImageDecodeContract::errorProperty,
+                              QString::fromUtf8(message));
+        return false;
+    }
+
     QSize scaledSize_;
     mutable QSize originalSize_;
 };

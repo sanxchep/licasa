@@ -132,6 +132,15 @@ QSet<QRgb> colors(const QImage& image)
 class EditorExportContracts final : public QObject {
     Q_OBJECT
   private slots:
+    void metadataIsStrippedUnlessAskedToKeepIt()
+    {
+        auto source = fixture();
+        source.setText(QStringLiteral("Comment"), QStringLiteral("private"));
+        const auto stripped = encode(source, "png");
+        QVERIFY(!stripped.isEmpty());
+        QVERIFY(!stripped.contains("private"));
+        QVERIFY(encode(source, "png", {{"stripMetadata", false}}).contains("private"));
+    }
     void pngWriteFailuresRemainErrors_data()
     {
         QTest::addColumn<int>("limit");

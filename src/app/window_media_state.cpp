@@ -41,7 +41,8 @@ void WindowMediaState::bindAnimationCover(QQuickWindow* window, ImageAnimation* 
         }
         coordinatorGuard->setCurrentState(
             animationGuard->currentFrame(), animationGuard->currentFrame() >= 0,
-            animationGuard->active() && !animationGuard->source().isEmpty());
+            animationGuard->active() && !animationGuard->source().isEmpty(),
+            std::max(0, animationGuard->frameCount() - 1));
     };
 
     updateAnimationState();
@@ -93,7 +94,8 @@ void WindowMediaState::bindMotionCover()
         }
         coordinatorGuard->setCurrentState(motionGuard->positionMs() * 1000, motionGuard->active(),
                                           motionGuard->active() && motionGuard->seekable() &&
-                                              motionGuard->durationMs() > 0);
+                                              motionGuard->durationMs() > 0,
+                                          motionGuard->durationMs() * 1000);
     };
 
     updateMotionState();

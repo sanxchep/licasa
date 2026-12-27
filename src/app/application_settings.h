@@ -6,6 +6,12 @@
 
 namespace Licasa {
 
+// SNAP_USER_DATA belongs to one revision: a copy still running after an update cannot write its
+// own, and a revert brings back an older one. So a Snap keeps every setting in SNAP_USER_COMMON,
+// copied there once. Call after naming the application and before the first QSettings; outside a
+// Snap it does nothing.
+void useSharedSnapSettings();
+
 class BackgroundModeManager final : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool enabled READ enabled NOTIFY enabledChanged)
@@ -24,6 +30,8 @@ class BackgroundModeManager final : public QObject {
     void enabledChanged();
 
   private:
+    enum class AutostartRemoval { Complete, Preserved, Failed };
+
     static QString quoteDesktopExecArgument(QString argument);
     QString preferenceKey() const;
     QString autostartCommand() const;
@@ -33,7 +41,7 @@ class BackgroundModeManager final : public QObject {
     QString autostartEntryPath() const;
     void reportError(const QString& message);
     bool writeAutostart();
-    bool removeAutostart(const QString& path, bool includeCurrent);
+    AutostartRemoval removeAutostart(const QString& path, bool includeCurrent);
 
     QSettings backgroundSettings_;
 };

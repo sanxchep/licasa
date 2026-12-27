@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import "components"
 
@@ -33,11 +35,21 @@ Item {
         return false
     }
 
+    // A running operation's Cancel; its owner stops the work and reports the result.
+    signal cancelRequested(string key)
+
+    readonly property bool toastCancellable: {
+        const index = toastVisible ? pendingIndex(toastOperationKey) : -1
+        return index >= 0 && notifications[index].cancellable === true
+    }
+
     function categoryColor(category) {
         if (category === "success")
             return "#42D99B"
         if (category === "error")
             return "#FF727B"
+        if (category === "info")
+            return "#9DB7FF"
         return "#F5C451"
     }
 
@@ -105,10 +117,13 @@ Item {
             return
         toastOperationKey = key
         toastVisible = true
-        hideTimer.restart()
+        // Longer messages stay longer. A toast with Cancel stays until its work ends.
+        hideTimer.interval = Math.max(2000, Math.min(8000, (title.length + detail.length) * 45))
+        if (!toastCancellable)
+            hideTimer.restart()
     }
 
-    function begin(key, title, detail, toastDelayMs) {
+    function begin(key, title, detail, toastDelayMs, cancellable) {
         if (!sessionActive)
             return
         delayedToastTimer.stop()
@@ -117,7 +132,8 @@ Item {
         const index = pendingIndex(key)
         if (index >= 0) {
             const entries = notifications.slice()
-            entries[index] = Object.assign({}, entries[index], { "title": title, "detail": detail })
+            entries[index] = Object.assign({}, entries[index], { "title": title, "detail": detail,
+                "cancellable": cancellable === true, "cancelling": false })
             notifications = entries
         } else {
             const entries = notifications.slice()
@@ -127,7 +143,9 @@ Item {
                 "title": title,
                 "detail": detail,
                 "timeText": Qt.formatTime(new Date(), "hh:mm"),
-                "ongoing": true
+                "ongoing": true,
+                "cancellable": cancellable === true,
+                "cancelling": false
             })
             notifications = entries
         }
@@ -145,7 +163,7 @@ Item {
         if (!sessionActive)
             return
         const index = pendingIndex(key)
-        if (index < 0)
+        if (index < 0 || notifications[index].cancelling)
             return
         const entries = notifications.slice()
         entries[index] = Object.assign({}, entries[index], { "title": title, "detail": detail })
@@ -156,7 +174,24 @@ Item {
         }
     }
 
-    function finish(key, category, title, detail) {
+    // The work accepted a cancel; its result arrives later through finish().
+    function markCancelling(key) {
+        const index = pendingIndex(key)
+        if (index < 0)
+            return
+        const title = qsTr("Cancelling…")
+        const detail = qsTr("Waiting for the current step to finish.")
+        const entries = notifications.slice()
+        entries[index] = Object.assign({}, entries[index], { "title": title, "detail": detail,
+            "cancellable": false, "cancelling": true })
+        notifications = entries
+        if (toastVisible && toastOperationKey === key) {
+            toastTitle = title
+            toastDetail = detail
+        }
+    }
+
+    function finish(key, category, title, detail, showCompletionToast) {
         if (!sessionActive)
             return
         const index = pendingIndex(key)
@@ -173,9 +208,18 @@ Item {
         })
         notifications = retainRecent(entries)
         latestCategory = category
-        delayedToastTimer.stop()
-        delayedToastKey = ""
-        showToast(key, category, title, detail)
+        if (showCompletionToast === false) {
+            if (delayedToastKey === key) {
+                delayedToastTimer.stop()
+                delayedToastKey = ""
+            }
+            if (toastOperationKey === key)
+                hideToast()
+        } else {
+            delayedToastTimer.stop()
+            delayedToastKey = ""
+            showToast(key, category, title, detail)
+        }
     }
 
     function stop(key) {
@@ -291,6 +335,8 @@ Item {
             Text {
                 width: parent.width
                 text: root.toastTitle
+                // File names and decoder messages are never markup.
+                textFormat: Text.PlainText
                 color: "#FFFFFF"
                 font.pixelSize: 13
                 font.weight: Font.DemiBold
@@ -300,10 +346,18 @@ Item {
             Text {
                 width: parent.width
                 text: root.toastDetail
+                textFormat: Text.PlainText
                 visible: text.length > 0
                 color: "#C6CDD4"
                 font.pixelSize: 11
                 wrapMode: Text.Wrap
+            }
+
+            ActionChip {
+                objectName: "notificationCancel"
+                visible: root.toastCancellable
+                text: qsTr("Cancel")
+                onClicked: root.cancelRequested(root.toastOperationKey)
             }
         }
     }
@@ -375,9 +429,7 @@ Item {
                     width: 8
                     height: width
                     radius: width / 2
-                    color: notificationEntry.modelData.category === "success" ? "#42D99B"
-                        : notificationEntry.modelData.category === "error" ? "#FF727B"
-                        : "#F5C451"
+                    color: root.categoryColor(notificationEntry.modelData.category)
                 }
 
                 Column {
@@ -390,6 +442,7 @@ Item {
                     Text {
                         width: parent.width
                         text: notificationEntry.modelData.title
+                        textFormat: Text.PlainText
                         color: "white"
                         font.pixelSize: 12
                         font.weight: Font.DemiBold
@@ -399,10 +452,19 @@ Item {
                     Text {
                         width: parent.width
                         text: notificationEntry.modelData.detail
+                        textFormat: Text.PlainText
                         visible: text.length > 0
                         color: "#C6CDD4"
                         font.pixelSize: 11
                         wrapMode: Text.Wrap
+                    }
+
+                    ActionChip {
+                        objectName: "notificationHistoryCancel"
+                        visible: notificationEntry.modelData.ongoing
+                            && notificationEntry.modelData.cancellable === true
+                        text: qsTr("Cancel")
+                        onClicked: root.cancelRequested(notificationEntry.modelData.operationKey)
                     }
                 }
 

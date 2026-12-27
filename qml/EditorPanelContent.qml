@@ -58,7 +58,10 @@ Column {
         rotationQuarterTurns: content.editor.rotationQuarterTurns
         buttonMotionDuration: content.editor.buttonMotionDuration
         onCropStarted: content.editor.cropStarted()
-        onCropPresetRequested: function(presetName) { content.editor.cropPresetRequested(presetName) }
+        onCropPresetRequested: function(presetName) {
+            content.editor.customAspectEditorOpen = false
+            content.editor.cropPresetRequested(presetName)
+        }
         onCustomAspectEditorRequested: content.editor.customAspectEditorOpen = true
         onCustomAspectWidthTextEdited: function(value) { content.editor.customAspectWidthText = value }
         onCustomAspectHeightTextEdited: function(value) { content.editor.customAspectHeightText = value }

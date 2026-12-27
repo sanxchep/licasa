@@ -34,10 +34,11 @@ QByteArray readFastSvgzInput(const QString& path, quint64 maximumBytes,
     if (bytes == 0 || bytes > std::min(maximumBytes, maximumOutputBytes) || stopped()) {
         return {};
     }
-    const uchar* input = file.map(0, file.size());
-    if (!input) {
+    // Read, not mapped: a program rewriting the file in place would end a mapping with SIGBUS.
+    if (!file.seek(0)) {
         return {};
     }
+    const QByteArray input = file.read(file.size());
     std::unique_ptr<libdeflate_decompressor, decltype(&libdeflate_free_decompressor)> decoder(
         libdeflate_alloc_decompressor(), &libdeflate_free_decompressor);
     if (!decoder) {
@@ -46,9 +47,9 @@ QByteArray readFastSvgzInput(const QString& path, quint64 maximumBytes,
     QByteArray output(qsizetype(bytes), Qt::Uninitialized);
     size_t consumed = 0, written = 0;
     const auto status =
-        libdeflate_gzip_decompress_ex(decoder.get(), input, size_t(file.size()), output.data(),
-                                      size_t(output.size()), &consumed, &written);
-    if (status != LIBDEFLATE_SUCCESS || consumed != size_t(file.size()) ||
+        libdeflate_gzip_decompress_ex(decoder.get(), input.constData(), size_t(input.size()),
+                                      output.data(), size_t(output.size()), &consumed, &written);
+    if (status != LIBDEFLATE_SUCCESS || consumed != size_t(input.size()) ||
         written != size_t(output.size()) || stopped()) {
         return {};
     }

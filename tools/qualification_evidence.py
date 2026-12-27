@@ -84,6 +84,31 @@ def ensure_candidate_source(source_sha: str, verification_sha: str | None = None
     result = subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=ROOT, check=False)
     if result.returncode:
         raise ValueError("Qualification candidate source has uncommitted tracked changes")
+    # The standalone candidate workflow downloads packages and retains reports
+    # in these paths before running this check; they are not source inputs.
+    if subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "--", ".",
+                                ":(top,exclude)dist/", ":(top,exclude)reports/", ":(top,exclude)reports-install.json",
+                                ":(top,exclude)reports-install.cold-start.log",
+                                ":(top,exclude)reports-install.runtime-error-log.log"],
+                               cwd=ROOT, text=True).strip():
+        raise ValueError("Qualification candidate source has uncommitted or untracked files")
+
+
+def validate_report_identity(payload: dict, target: dict, package_sha256: str, source_sha: str) -> None:
+    """Require the identity actually produced by each primary qualifier."""
+    if target.get("desktop"):
+        required_field, required_value = "package_source_commit", source_sha
+    elif target.get("contract") in {"accessibility", "native-dialogs"}:
+        required_field, required_value = "artifact_sha256", package_sha256
+    else:
+        fields = {"ubuntu-deb": "package_sha256", "debian-deb": "package_sha256",
+                  "appimage": "appimage_sha256", "rpm": "rpm_sha256", "arch": "package_sha256"}
+        required_field, required_value = fields[target["artifact"]], package_sha256
+    if payload.get(required_field) != required_value:
+        raise ValueError(f"Qualifier report missing or mismatched {required_field}")
+    for field in ("package_source_commit", "source_commit"):
+        if field in payload and payload[field] != source_sha:
+            raise ValueError(f"Qualifier report mismatched {field}")
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -378,12 +403,7 @@ def run_target(args: argparse.Namespace) -> None:
         payload = json.loads(report.read_text())
         if not isinstance(payload, dict) or not payload or payload.get("status") in {"failed", "skipped", "unsupported"}:
             raise ValueError("Qualifier did not produce successful structured evidence")
-        reported_hash = payload.get("package_sha256", payload.get("appimage_sha256", payload.get("rpm_sha256", payload.get("artifact_sha256"))))
-        if reported_hash is not None and reported_hash != record["package_sha256"]:
-            raise ValueError("Qualifier report describes a different package")
-        reported_source = payload.get("package_source_commit", payload.get("source_commit"))
-        if reported_source is not None and reported_source != args.source_sha:
-            raise ValueError("Qualifier report describes different source")
+        validate_report_identity(payload, target, record["package_sha256"], args.source_sha)
         validate_report(payload, target, manifest)
         if target["status"] == "unsupported":
             rejected = {target["artifact"]: {"sha256": record["package_sha256"]}}
@@ -466,6 +486,7 @@ def validate(attestation: dict, manifest: dict, *, source_sha: str, build_run_id
         payload = json.loads(checked_path(evidence, report_path).read_text())
         if payload.get("status") in {"failed", "skipped", "unsupported"}:
             raise ValueError(f"{target_id}: primary qualifier report does not pass")
+        validate_report_identity(payload, target, row["package_sha256"], source_sha)
         validate_report(payload, target, manifest)
         if target["status"] == "unsupported":
             validate_rejected_artifacts(payload, target, attestation["packages"])

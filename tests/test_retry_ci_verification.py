@@ -92,6 +92,13 @@ class RetryVerificationTests(unittest.TestCase):
         jobs += [{"name": name, "status": "completed", "conclusion": "success"} for name in sorted(legacy)]
         plan = retry.retry_plan(self.run, jobs, self.artifacts, repository="owner/repo", branch="candidate", plan=self.original_plan)
         self.assertEqual(set(plan["targets"]), self.failed)
+        for status in ("failure", "cancelled", "timed_out"):
+            with self.subTest(comparison=status):
+                changed = copy.deepcopy(jobs)
+                next(row for row in changed if row["name"] == "reproducibility")["conclusion"] = status
+                with self.assertRaisesRegex(ValueError, "comparison"):
+                    retry.retry_plan(self.run, changed, self.artifacts,
+                                     repository="owner/repo", branch="candidate", plan=self.original_plan)
         for name in legacy:
             for status in ("failure", "skipped", "cancelled", None):
                 with self.subTest(name=name, status=status):
@@ -191,6 +198,7 @@ class RetryVerificationTests(unittest.TestCase):
             git("init", "-q")
             git("config", "user.name", "Test")
             git("config", "user.email", "test@example.invalid")
+            git("config", "commit.gpgsign", "false")
             (root / "src").mkdir()
             (root / "src/main.cpp").write_text("original")
             git("add", "src/main.cpp")

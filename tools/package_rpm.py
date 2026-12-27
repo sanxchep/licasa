@@ -10,6 +10,7 @@ import re
 import subprocess
 
 from native_lifecycle import embedded_script
+from reproducible_build import container_arguments, source_date_epoch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,16 +50,23 @@ def main() -> None:
     rendered_spec.write_text(render_spec())
     subprocess.run(["docker", "build", "--file", str(ROOT / "packaging/build-rpm.Dockerfile"),
                     "--tag", IMAGE, str(ROOT / "packaging")], check=True)
+    epoch = source_date_epoch()
+    # Otherwise the header records the clock and this container's random host name.
+    reproducible = "" if epoch is None else (
+        "--define 'use_source_date_epoch_as_buildtime 1' "
+        "--define 'build_mtime_policy clamp_to_source_date_epoch' "
+        "--define '_buildhost reproducible' ")
     script = (
         "mkdir -p /tmp/rpmbuild/SOURCES /tmp/rpmbuild/RPMS; "
         "cp /input/AppImage /tmp/rpmbuild/SOURCES/Licasa-$1-x86_64.AppImage; "
         "cp /source/tools/stage_portable_package.py /tmp/rpmbuild/SOURCES/; "
         "cp /source/tools/native_lifecycle.py /tmp/rpmbuild/SOURCES/; "
-        "rpmbuild -bb --define '_topdir /tmp/rpmbuild' "
+        f"rpmbuild -bb {reproducible}--define '_topdir /tmp/rpmbuild' "
         "--define \"licasa_version $1\" /input/licasa-appimage.spec; "
         "cp /tmp/rpmbuild/RPMS/x86_64/*.rpm /output/"
     )
     subprocess.run(["docker", "run", "--rm", "--network", "none",
+                    *container_arguments(epoch, compiles=False),
                     "-v", f"{ROOT}:/source:ro", "-v", f"{appimage}:/input/AppImage:ro",
                     "-v", f"{rendered_spec}:/input/licasa-appimage.spec:ro",
                     "-v", f"{output}:/output", IMAGE, "sh", "-ec", script, "_", version],

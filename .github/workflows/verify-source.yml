@@ -146,7 +146,7 @@ jobs:
         if: steps.toolchain.outputs.shared_runtime == 'true'
         run: |
           mkdir -p build/deps
-          tar -C build/deps -xzf build/shared-runtime/quick-runtime.tar.gz
+          tar -C build/deps -xpzf build/shared-runtime/quick-runtime.tar.gz
       - name: Restore exact runner-local Qt runtime
         if: ${{ !inputs.cold && steps.toolchain.outputs.shared_runtime == 'false' }}
         id: quick_dependencies
@@ -229,7 +229,7 @@ jobs:
         if: steps.toolchain.outputs.shared_runtime == 'true'
         run: |
           mkdir -p build/deps
-          tar -C build/deps -xzf build/shared-runtime/quick-runtime.tar.gz
+          tar -C build/deps -xpzf build/shared-runtime/quick-runtime.tar.gz
       - name: Restore exact runner-local Qt runtime
         if: ${{ !inputs.cold && steps.toolchain.outputs.shared_runtime == 'false' }}
         id: quick_dependencies

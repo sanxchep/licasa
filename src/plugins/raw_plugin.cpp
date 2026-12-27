@@ -1,4 +1,4 @@
-#include "image_plugin_loader.h"
+#include "raw_proxy_handler.h"
 
 #include <QImageIOPlugin>
 #include <QtEndian>
@@ -67,7 +67,8 @@ class LicasaRawPlugin final : public QImageIOPlugin {
     }
     QImageIOHandler* create(QIODevice* device, const QByteArray& format) const override
     {
-        return Licasa::loadImageHandler(QStringLiteral("licasa_raw"), device, format);
+        // LibRaw runs in a sandboxed worker process, not here.
+        return Licasa::createIsolatedRawHandler(device, format);
     }
 };
 

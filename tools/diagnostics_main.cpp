@@ -15,6 +15,7 @@
 #include "imaging/image_resource_policy.h"
 #include "platform/graphics_backend.h"
 #include "platform/native_window_ops.h"
+#include "plugins/image_plugin_loader.h"
 
 #include <QCommandLineParser>
 #include <QDir>
@@ -111,6 +112,12 @@ int inspectFormats(const QStringList& paths, Licasa::ImageResourcePolicy& policy
             {"process", LicasaDiagnostics::processMetrics()}});
     }
     report["samples"] = samples;
+    // RAW is decoded by a sandboxed worker process, whose mappings cannot be read from here. Load
+    // its module as the worker does, after the samples, to report the libraries it would get.
+    delete Licasa::loadImageHandler(QStringLiteral("licasa_raw"), nullptr,
+                                    QByteArrayLiteral("dng"));
+    report["raw_worker_libraries"] =
+        LicasaDiagnostics::processMetrics().value("mapped_optional_libraries");
     LicasaDiagnostics::printJson(report);
     return 0;
 }

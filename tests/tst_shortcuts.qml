@@ -13,7 +13,11 @@ Item {
         property var windows: []
 
         function cleanup() {
-            for (const main of windows) { main.clearImageState(); main.destroy() }
+            for (const main of windows) main.clearImageState()
+            // Deliver queued window events while the windows are still whole: one handed to
+            // destroy() keeps receiving them, and its bindings then read null.
+            wait(0)
+            for (const main of windows) main.destroy()
             windows = []
             testPreviewRequests.reset()
             verify(testLanguageManager.selectLanguage("en"))
@@ -241,6 +245,8 @@ Item {
         }
 
         function test_floatingAndTinyWindowsKeepCloseReachable() {
+            // The keycaps once took their width from the label they sized, and looped at this size.
+            failOnWarning(/Binding loop/)
             const main = window()
             main.fullScreenMode = false
             main.width = 160; main.height = 140
@@ -254,6 +260,97 @@ Item {
             close(main)
             compare(main.fullScreenMode, false)
             compare(main.visible, true)
+        }
+
+        function motionPhoto(main) {
+            return Qt.createQmlObject(
+                'import QtQuick; QtObject {'
+                + ' property bool available: true; property bool active: false;'
+                + ' property bool playing: false; property bool seekable: true;'
+                + ' property bool loading: false; property int durationMs: 2000;'
+                + ' property int positionMs: 500; property string failureMessage: "";'
+                + ' property int toggles: 0; property var steps: [];'
+                + ' signal errorChanged();'
+                + ' function togglePlayback() { toggles += 1 }'
+                + ' function step(delta) { steps = steps.concat([delta]) }'
+                + ' function seek(position) {} function stop() {} }', main)
+        }
+
+        // The picture is on screen when a person presses a key.
+        function showPicture(main) {
+            const viewport = findChild(main, "imageViewport")
+            tryVerify(function() {
+                for (const request of testPreviewRequests.requests()) {
+                    if (!request.finished && !request.cancelled)
+                        testPreviewRequests.release(request.id, false)
+                }
+                return !viewport.decodePending
+            }, 5000)
+        }
+
+        function test_playbackKeysFollowTheMotionPhoto() {
+            const main = window()
+            showPicture(main)
+            const motion = motionPhoto(main)
+
+            // The windowed picture has no controls on screen; Space still plays it.
+            main.fullScreenMode = false
+            main.motionPhotoSession = motion
+            tryCompare(main, "keyboardPlaybackAvailable", true)
+            testEditor.key(main, Qt.Key_Space)
+            compare(motion.toggles, 1)
+            testEditor.key(main, Qt.Key_Period)
+            compare(motion.steps.length, 0)
+
+            main.fullScreenMode = true
+            tryVerify(function() { return !!main.temporalControlsItem })
+            tryVerify(function() { return main.temporalControlsItem.visible })
+            testEditor.key(main, Qt.Key_Space)
+            compare(motion.toggles, 2)
+            // Stepping needs a started video.
+            testEditor.key(main, Qt.Key_Period)
+            compare(motion.steps.length, 0)
+            motion.active = true
+            testEditor.key(main, Qt.Key_Period)
+            testEditor.key(main, Qt.Key_Comma)
+            compare(motion.steps, [1, -1])
+
+            // A focused button keeps Space for itself.
+            findChild(main.temporalControlsItem, "temporalPreviousButton").forceActiveFocus()
+            testEditor.key(main, Qt.Key_Space)
+            compare(motion.steps, [1, -1, -1])
+            compare(motion.toggles, 2)
+            main.contentItem.forceActiveFocus()
+
+            // Editing comes first.
+            main.editPanelOpen = true
+            testEditor.key(main, Qt.Key_Space)
+            testEditor.key(main, Qt.Key_Period)
+            compare(motion.toggles, 2)
+            compare(motion.steps.length, 3)
+            main.editPanelOpen = false
+
+            open(main)
+            testEditor.key(main, Qt.Key_Period)
+            compare(motion.steps.length, 3)
+            close(main)
+            main.motionPhotoSession = null
+        }
+
+        function test_playbackFailureIsSaidPlainly() {
+            const main = window()
+            const motion = motionPhoto(main)
+            main.fullScreenMode = false
+            main.motionPhotoSession = motion
+            const notice = findChild(main, "notificationCenter")
+            compare(notice.visible, false)
+            motion.failureMessage = "The video could not be played."
+            motion.errorChanged()
+            tryCompare(notice, "visible", true)
+            compare(notice.toastTitle, "Video could not play")
+            compare(notice.toastDetail, "The video could not be played.")
+            compare(notice.toastCategory, "error")
+            main.motionPhotoSession = null
         }
 
         function test_reopenCreatesOnlyTheInvokingWindowsHelp() {

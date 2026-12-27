@@ -15,13 +15,15 @@ import shutil
 import subprocess
 import sys
 
+from reproducible_build import compile_command, dependency_environment
+
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = "debian-6.8.2"
 
 
-def run(*command):
+def run(*command, env=None):
     print("+ " + " ".join(map(str, command)), flush=True)
-    subprocess.run(list(map(str, command)), cwd=ROOT, check=True)
+    subprocess.run(list(map(str, command)), cwd=ROOT, env=env, check=True)
 
 
 def main():
@@ -61,9 +63,11 @@ def main():
         if not receipt.is_file() or json.loads(receipt.read_text()) != identity:
             parser.error("--skip-dependencies requires this target's native-dependencies.json")
     else:
-        run(python, "tools/build_codecs.py", "--work-dir", codecs, "--jobs", jobs, *source_options)
+        environment = dependency_environment()
+        run(python, "tools/build_codecs.py", "--work-dir", codecs, "--jobs", jobs, *source_options,
+            env=environment)
         run(python, "tools/build_qt_ffmpeg.py", "--work-dir", qt,
-            "--runtime-profile", PROFILE, "--jobs", jobs, *source_options)
+            "--runtime-profile", PROFILE, "--jobs", jobs, *source_options, env=environment)
         work.mkdir(parents=True, exist_ok=True)
         receipt.write_text(json.dumps(identity, indent=2) + "\n")
     codec_prefix = codecs / "release-prefix"
@@ -88,7 +92,7 @@ def main():
         "-DLICASA_QT_QUICK_BACKPORT_LIBRARY=", f"-DLICASA_QT_FFMPEG_PLUGIN={ffmpeg}",
         f"-DLICASA_QT_EXTRA_IMAGEFORMATS_DIR={image_plugins}",
         f"-DLICASA_QT_EXTRA_IMAGEFORMATS_LICENSE={image_license}")
-    run("cmake", "--build", build, "--parallel", jobs)
+    run(*compile_command("cmake", "--build", build, "--parallel", jobs))
     environment = os.environ.copy()
     environment["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
         str(codec_prefix / "lib"), environment.get("LD_LIBRARY_PATH"))))

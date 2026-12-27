@@ -1,10 +1,12 @@
 #pragma once
 
 #include <QByteArray>
+#include <QColorSpace>
 #include <QIODevice>
 #include <QImage>
 #include <QImageReader>
 #include <QSize>
+#include <QTransform>
 #include <QVariant>
 
 #include <algorithm>
@@ -62,6 +64,11 @@ inline constexpr char scaledDecodePixelBudgetProperty[] = "_licasaScaledDecodePi
 inline constexpr char boundedJp2ScaleProperty[] = "_licasaBoundedJp2Scale";
 inline constexpr char cancellationProperty[] = "_licasaCancellation";
 inline constexpr char errorProperty[] = "_licasaCodecError";
+// The error's message and argument apart, and the suffix of an input without a file name:
+// what a decoder worker and the application exchange about a reader.
+inline constexpr char errorSourceProperty[] = "_licasaCodecErrorSource";
+inline constexpr char errorArgumentProperty[] = "_licasaCodecErrorArgument";
+inline constexpr char sourceSuffixProperty[] = "_licasaSourceSuffix";
 inline constexpr char fullDetailProperty[] = "_licasaFullDetail";
 inline constexpr char rawFastDevelopmentProperty[] = "_licasaRawFastDevelopment";
 inline constexpr char rawInteractiveDevelopmentProperty[] = "_licasaRawInteractiveDevelopment";
@@ -138,22 +145,51 @@ inline QImage smoothScaled(QImage image, const QSize& size,
     return image.isNull() ? image : image.scaled(size, mode, Qt::SmoothTransformation);
 }
 
-// QImageReader::read() without Qt's own scaling of palette pictures.
+// QImage::transformed() for quarter and half turns. Qt 6.4 drops the colour profile there.
+inline QImage turnedKeepingColors(const QImage& image, const QTransform& turn)
+{
+    QImage turned = image.transformed(turn, Qt::FastTransformation);
+    turned.setColorSpace(image.colorSpace());
+    return turned;
+}
+
+// QImageReader::read() without Qt's own scaling of palette pictures, and with the
+// photo's colour profile: Qt 6.4 loses it when the reader makes a quarter turn.
 inline QImage readRaster(QImageReader& reader)
 {
     const QSize scaled = reader.scaledSize();
-    const bool turned = reader.transformation().testFlag(QImageIOHandler::TransformationRotate90);
+    const auto orientation =
+        reader.autoTransform() ? reader.transformation() : QImageIOHandler::Transformations();
+    const bool turn = orientation.testFlag(QImageIOHandler::TransformationRotate90);
+    if (turn) {
+        reader.setAutoTransform(false);
+    }
     const bool scale = scaled.isValid() && hasPalette(reader.imageFormat());
     if (scale) {
         reader.setScaledSize(QSize());
     }
     QImage image = reader.read();
+    // Scaling to the native size keeps the palette raster, so complete it first.
+    completePalette(image);
+    if (turn) {
+        reader.setAutoTransform(true);
+        // Qt's own order: the handler has scaled, then it mirrors, then it turns. Like
+        // Qt, make the other quarter turn in one pass instead of two.
+        if (orientation == QImageIOHandler::TransformationRotate270) {
+            image = turnedKeepingColors(image, QTransform().rotate(270));
+        } else {
+            image =
+                turnedKeepingColors(std::move(image).mirrored(
+                                        orientation.testFlag(QImageIOHandler::TransformationMirror),
+                                        orientation.testFlag(QImageIOHandler::TransformationFlip)),
+                                    QTransform().rotate(90));
+        }
+    }
     if (scale) {
         reader.setScaledSize(scaled);
         // Qt scales before it turns.
-        return smoothScaled(image, turned && reader.autoTransform() ? scaled.transposed() : scaled);
+        return smoothScaled(image, turn ? scaled.transposed() : scaled);
     }
-    completePalette(image);
     return image;
 }
 

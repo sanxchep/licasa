@@ -27,8 +27,11 @@ Item {
                 property int positionMs: 500
                 property int toggles: 0
                 property int lastSeek: -1
+                property bool loading: false
+                property var steps: []
                 function togglePlayback() { toggles += 1 }
                 function seek(position) { lastSeek = position }
+                function step(delta) { steps = steps.concat([delta]) }
             }
         }
         Component {
@@ -57,6 +60,7 @@ Item {
                 property bool canSetCurrent: true
                 property bool hasPreferred: false
                 property bool currentIsPreferred: false
+                property real preferredPosition: -1
                 property int setCalls: 0
                 property int clearCalls: 0
                 function makeCurrentPreferred() { setCalls += 1 }
@@ -179,8 +183,15 @@ Item {
             const motion = createTemporaryObject(motionComponent, testCase)
             const control = createControl(motion, null, false)
             compare(control.timeBased, true)
-            compare(control.canStep, false)
+            compare(control.canStep, true)
             compare(control.position, 0.25)
+            control.stepRequested(-1)
+            control.stepRequested(1)
+            compare(motion.steps, [-1, 1])
+            compare(control.loading, false)
+            motion.loading = true
+            compare(control.loading, true)
+            motion.loading = false
             control.togglePlaybackRequested()
             compare(motion.toggles, 1)
             control.seekRequested(0.75)
@@ -190,8 +201,17 @@ Item {
             control.interactionEnabled = false
             control.togglePlaybackRequested()
             control.seekRequested(0)
+            control.stepRequested(1)
             compare(motion.toggles, 1)
             compare(motion.lastSeek, 2000)
+            compare(motion.steps.length, 2)
+
+            // Nothing to step through until playback has started.
+            control.interactionEnabled = true
+            motion.active = false
+            compare(control.canStep, false)
+            control.stepRequested(1)
+            compare(motion.steps.length, 2)
         }
 
         function test_animationTakesPriorityAndRetainsFrameTransport() {
@@ -228,7 +248,9 @@ Item {
             compare(motion.toggles, 0)
             control.seekRequested(0.75)
             compare(animation.lastSeek, 3)
+            compare(animation.playing, true)
             control.stepRequested(-10)
+            compare(animation.playing, false)
             compare(animation.lastSeek, 0)
             control.stepRequested(10)
             compare(animation.lastSeek, 4)
@@ -272,7 +294,11 @@ Item {
             control.coverFrameRequested()
             compare(cover.setCalls, 1)
             compare(cover.clearCalls, 0)
+            compare(control.coverRemovesOnPress, false)
+            compare(control.coverMarkerPosition, -1)
 
+            cover.preferredPosition = 0.25
+            compare(control.coverMarkerPosition, 0.25)
             cover.hasPreferred = true
             cover.currentIsPreferred = true
             compare(control.coverFramePreferred, true)
@@ -280,8 +306,11 @@ Item {
             control.coverFrameRequested()
             compare(cover.clearCalls, 1)
 
+            compare(control.coverRemovesOnPress, true)
             cover.currentIsPreferred = false
+            compare(control.coverRemovesOnPress, false)
             cover.canSetCurrent = false
+            compare(control.coverRemovesOnPress, true)
             compare(control.coverFrameVisible, true)
             compare(control.canSetCoverFrame, true)
             control.coverFrameRequested()

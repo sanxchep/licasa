@@ -1,3 +1,4 @@
+#include "media/motion/motion_photo_frame_surface.h"
 #include "media/motion/motion_photo_session.h"
 
 #include <QCoreApplication>
@@ -101,6 +102,20 @@ class MotionPhotoSessionTest final : public QObject {
         QVERIFY(!session.active());
     }
 
+    // Without a frame the surface paints nothing, so it must not hold a texture as
+    // large as the photo it covers.
+    void frameSurfaceWithoutAFrameKeepsATinyTexture()
+    {
+        MotionPhotoFrameSurface surface;
+        surface.setSize(QSizeF(4000, 3000));
+        QCOMPARE(surface.textureSize(), QSize(1, 1));
+        MotionPhotoSession session;
+        surface.setSession(&session);
+        QCOMPARE(surface.textureSize(), QSize(1, 1));
+        surface.setSession(nullptr);
+        QCOMPARE(surface.textureSize(), QSize(1, 1));
+    }
+
     void validatedMotionAuthorityIsCachedWithoutPlaybackActivation()
     {
         MotionPhotoSession session;
@@ -150,7 +165,7 @@ class MotionPhotoSessionTest final : public QObject {
         const QMetaObject* meta = session.metaObject();
 
         for (const char* property : {"available", "active", "playing", "positionMs", "durationMs",
-                                     "seekable", "errorString"}) {
+                                     "seekable", "errorString", "failureMessage", "loading"}) {
             QVERIFY2(meta->indexOfProperty(property) >= 0, property);
         }
 
@@ -167,6 +182,7 @@ class MotionPhotoSessionTest final : public QObject {
         QVERIFY(meta->indexOfMethod("seek(qint64)") >= 0 ||
                 meta->indexOfMethod("seek(qlonglong)") >= 0);
         QVERIFY(meta->indexOfMethod("stop()") >= 0);
+        QVERIFY(meta->indexOfMethod("step(int)") >= 0);
 
         QCOMPARE(meta->indexOfMethod("setAsset(Licasa::PhotoAssetInfo)"), -1);
         QCOMPARE(meta->indexOfMethod("clearAsset()"), -1);
@@ -243,6 +259,42 @@ class MotionPhotoSessionTest final : public QObject {
 
         qInfo().noquote() << "STAGE2A AFTER CLEAR MAPPINGS (informational):"
                           << mappedMediaLibraries().join('\n');
+#endif
+    }
+
+    // Keep after the test that checks nothing media-related is loaded early.
+    void failedPlaybackEndsLoadingWithAPlainReason()
+    {
+#ifndef LICASA_MOTION_BACKEND_ENABLED
+        QSKIP("Motion Photo backend is disabled in this build");
+#else
+        FakeMotionPolicy policy;
+        MotionPhotoSession session(&policy);
+        QTemporaryFile source;
+        QVERIFY(source.open());
+        QCOMPARE(source.write("bad media", 9), qint64(9));
+        QVERIFY(source.flush());
+        session.setAsset(embeddedMotionAsset(source.fileName()));
+        QVERIFY(!session.loading());
+        QVERIFY(session.failureMessage().isEmpty());
+
+        session.play();
+        QVERIFY(session.loading());
+        QTRY_VERIFY_WITH_TIMEOUT(!session.errorString().isEmpty(), 12000);
+        QVERIFY(!session.loading());
+        QCOMPARE(
+            session.failureMessage(),
+            QStringLiteral("The video could not be played. The photo itself is not affected."));
+
+        // Another picture being processed is a passing problem and says so.
+        policy.processingMutex().lock();
+        session.play();
+        QVERIFY(session.failureMessage().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!session.errorString().isEmpty(), 12000);
+        policy.processingMutex().unlock();
+        QVERIFY(!session.loading());
+        QCOMPARE(session.failureMessage(),
+                 QStringLiteral("Licasa is still working on this picture. Try again in a moment."));
 #endif
     }
 };

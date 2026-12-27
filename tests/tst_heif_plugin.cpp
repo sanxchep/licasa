@@ -318,7 +318,7 @@ class HeifPluginTest final : public QObject {
     {
         const QString path = requireSequenceFixture();
         if (path.isEmpty()) {
-            QSKIP("LICASA_HEIF_SEQUENCE_FIXTURE is unavailable.");
+            QSKIP("HEIF sequence fixture is undefined or missing; current CMake does not wire it");
         }
 
         QImageReader reader(path);
@@ -365,7 +365,7 @@ class HeifPluginTest final : public QObject {
     {
         const QString path = requireSequenceFixture();
         if (path.isEmpty()) {
-            QSKIP("LICASA_HEIF_SEQUENCE_FIXTURE is unavailable.");
+            QSKIP("HEIF sequence fixture is undefined or missing; current CMake does not wire it");
         }
 
         QImageReader reader(path);
@@ -397,7 +397,7 @@ class HeifPluginTest final : public QObject {
     {
         const QString path = requireSequenceFixture();
         if (path.isEmpty()) {
-            QSKIP("LICASA_HEIF_SEQUENCE_FIXTURE is unavailable.");
+            QSKIP("HEIF sequence fixture is undefined or missing; current CMake does not wire it");
         }
 
         QImageReader metadata(path);
@@ -423,7 +423,7 @@ class HeifPluginTest final : public QObject {
     {
         const QString path = requireSequenceFixture();
         if (path.isEmpty()) {
-            QSKIP("LICASA_HEIF_SEQUENCE_FIXTURE is unavailable.");
+            QSKIP("HEIF sequence fixture is undefined or missing; current CMake does not wire it");
         }
         const QByteArray valid = contents(path);
         QVERIFY(valid.size() > 1024);
@@ -464,7 +464,7 @@ class HeifPluginTest final : public QObject {
     {
         const QString path = requireSequenceFixture();
         if (path.isEmpty()) {
-            QSKIP("LICASA_HEIF_SEQUENCE_FIXTURE is unavailable.");
+            QSKIP("HEIF sequence fixture is undefined or missing; current CMake does not wire it");
         }
 
         AnimationViewer viewer;
@@ -781,6 +781,27 @@ class HeifPluginTest final : public QObject {
         QVERIFY(!copy.isNull());
     }
 
+    // libheif returns a raster's memory to the account of the context which decoded
+    // it. Released after that context is gone, it must not be taken from the account
+    // of a later one, which then refuses to decode.
+    void releasingAnEarlierImageLeavesTheNextDecodeItsMemory()
+    {
+        const QString path = fixture("with-alpha-512x512.heic");
+        QImage retained;
+        {
+            QImageReader reader(path);
+            Contract::configure(reader, policy_->maximumImagePixels());
+            retained = reader.read();
+            QVERIFY(!retained.isNull());
+        }
+
+        QImageReader next(path);
+        Contract::configure(next, policy_->maximumImagePixels());
+        QCOMPARE(next.size(), QSize(512, 512)); // Opens the next context.
+        retained = {};
+        QVERIFY2(!next.read().isNull(), qPrintable(codecError(next)));
+    }
+
     void scaledSingleImageOffersReusableFullBaseOnlyWhenRequested()
     {
         const QString path = fixture("with-alpha-512x512.heic");
@@ -945,6 +966,30 @@ class HeifPluginTest final : public QObject {
         const QImage image = reader.read();
         // libheif refuses them itself. If that ever changes, the reader's own check is next.
         QVERIFY(image.isNull());
+        QVERIFY(!buffer.property(Contract::decodedFullBaseProperty).isValid());
+    }
+
+    // A grid whose tiles stop short of the declared edges would leave that area,
+    // and that part of a kept full raster, unwritten.
+    void gridWhichDoesNotCoverTheImageIsRefused()
+    {
+        QByteArray data = contents(fixture("grid-mirrored.heic"));
+        // Three rows of four 256 pixel tiles, declared as 1000 by 700.
+        const qsizetype grid = data.indexOf("idat") + 4;
+        QCOMPARE(data.mid(grid, 6), QByteArray::fromHex("0000020303e8"));
+        data.replace(grid + 4, 2, QByteArray::fromHex("0406")); // 1030 wide
+        const qsizetype extent = data.indexOf("ispe") + 8;
+        QCOMPARE(data.mid(extent, 4), QByteArray::fromHex("000003e8"));
+        data.replace(extent, 4, QByteArray::fromHex("00000406"));
+        QBuffer buffer(&data);
+        QVERIFY(buffer.open(QIODevice::ReadOnly));
+        QImageReader reader(&buffer);
+        Contract::configure(reader, 100'000'000);
+        buffer.setProperty(Contract::tiledBaseByteLimitProperty,
+                           QVariant::fromValue(quint64(512) * 1024 * 1024));
+        QCOMPARE(reader.size(), QSize(1030, 700));
+        reader.setScaledSize(reader.size() / 2);
+        QVERIFY(reader.read().isNull());
         QVERIFY(!buffer.property(Contract::decodedFullBaseProperty).isValid());
     }
 

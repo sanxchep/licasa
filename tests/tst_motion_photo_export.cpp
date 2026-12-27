@@ -92,6 +92,42 @@ class MotionPhotoExportTest final : public QObject {
         QCOMPARE(readBytes(sourcePath), original);
     }
 
+    // An embedded range belongs to the file it was found in.
+    void embeddedCopyRefusesAChangedPhoto_data()
+    {
+        QTest::addColumn<bool>("replaced");
+        QTest::newRow("replaced") << true;
+        QTest::newRow("rewritten in place") << false;
+    }
+
+    void embeddedCopyRefusesAChangedPhoto()
+    {
+        QFETCH(bool, replaced);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString sourcePath = dir.filePath(QStringLiteral("phone.jpg"));
+        const QByteArray video = QByteArrayLiteral("00000020ftypisomMOTION-BYTES-ONLY");
+        QVERIFY(writeBytes(sourcePath, QByteArrayLiteral("JPEG-STILL-PREFIX-") + video));
+        PhotoAssetInfo asset = embeddedAsset(sourcePath, 18, quint64(video.size()));
+        asset.motion->embeddedSourceIdentity = identityForPath(sourcePath);
+        QVERIFY(asset.motion->embeddedSourceIdentity.has_value());
+
+        // Another photo of the same size: the recorded range still fits it.
+        if (replaced) {
+            QVERIFY(QFile::rename(sourcePath, dir.filePath(QStringLiteral("old.jpg"))));
+        }
+        const QByteArray other(18 + video.size(), 'x');
+        QTest::qSleep(20); // A later time stamp even on a coarse clock.
+        QVERIFY(writeBytes(sourcePath, other));
+
+        const QString destinationPath = dir.filePath(QStringLiteral("motion.mp4"));
+        const MotionPhotoExportResult result =
+            copyMotionPhotoComponent(asset, QUrl::fromLocalFile(destinationPath));
+        QVERIFY(result.errorMessage.contains(QStringLiteral("changed")));
+        QVERIFY(!QFileInfo::exists(destinationPath));
+        QCOMPARE(readBytes(sourcePath), other);
+    }
+
     void externalCopyRequiresPinnedIdentity()
     {
         QTemporaryDir dir;
@@ -193,6 +229,25 @@ class MotionPhotoExportTest final : public QObject {
             copyMotionPhotoComponent(asset, QUrl::fromLocalFile(destinationPath));
         QVERIFY(!result.errorMessage.isEmpty());
         QVERIFY(!QFileInfo::exists(destinationPath));
+    }
+
+    void cancelledCopyLeavesTheDestination()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString sourcePath = dir.filePath(QStringLiteral("motion.jpg"));
+        QVERIFY(writeBytes(sourcePath, QByteArray::fromHex("ffd8ffd9") + QByteArray(64, 'v')));
+        const QString destinationPath = dir.filePath(QStringLiteral("kept.mp4"));
+        QVERIFY(writeBytes(destinationPath, "keep"));
+        std::atomic_bool cancelled{true};
+
+        const auto result =
+            copyMotionPhotoComponent(embeddedAsset(sourcePath, 4, 64),
+                                     QUrl::fromLocalFile(destinationPath), {&cancelled, {}});
+        QCOMPARE(result.errorMessage, QStringLiteral("The export was cancelled."));
+        QFile kept(destinationPath);
+        QVERIFY(kept.open(QIODevice::ReadOnly));
+        QCOMPARE(kept.readAll(), QByteArray("keep"));
     }
 
     void serviceReprobesInsteadOfTrustingCachedRange()

@@ -5,17 +5,67 @@
 #include <QMutexLocker>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <utility>
 
 namespace Licasa {
 namespace {
 
+using Clock = std::chrono::steady_clock;
+// Failure causes are not classified: even request-specific failures can trigger
+// this short device-wide pause. Keep the device alive and retry automatically.
+constexpr int failureLimit = 3;
+constexpr auto failureCooldown = std::chrono::seconds(1);
+constexpr auto failureWindow = std::chrono::seconds(5);
+constexpr auto bucketWidth = std::chrono::seconds(1);
+constexpr auto bucketLifetime = failureWindow + bucketWidth;
+constexpr std::size_t bucketsPerOperation = 6;
+enum class Operation { Warmup, Color, Sharpen, Combined, Count };
+
+struct FailureBucket {
+    Clock::time_point start{};
+    std::array<qint64, failureLimit> exact{};
+    qint64 overflowPixels = 0;
+    int overflowCount = 0;
+
+    int count() const
+    {
+        return int(std::count_if(exact.begin(), exact.end(), [](qint64 p) { return p > 0; })) +
+               overflowCount;
+    }
+};
+
+bool elapsed(Clock::time_point then, Clock::time_point current, Clock::duration duration)
+{
+    // Adding the duration only when representable also avoids subtracting two
+    // time points whose difference may exceed the duration's range.
+    return then <= Clock::time_point::max() - duration && current >= then + duration;
+}
+
+#ifdef LICASA_TEST_COMPUTE_CLOCK
+// Exercise an epoch before zero: an uninitialized deadline is not a cooldown.
+Clock::time_point testTime = Clock::time_point{} - std::chrono::seconds(2);
+Clock::time_point now() { return testTime; }
+#else
+Clock::time_point now() { return Clock::now(); }
+#endif
+
 struct DeviceSlot {
     bool attempted = false;
     bool warmed = false;
     std::unique_ptr<EditComputeDevice> device;
     QString error;
+    // Each bucket covers less than one second and expires at a fixed time.
+    // Retain three sizes exactly; if full, aggregate further failures by their
+    // largest size and a capped count. A smaller success then conservatively
+    // retains that overflow until a large enough success or bucket expiry.
+    // Six buckets cover the window, retaining failures for >5 to 6 seconds.
+    std::array<std::array<FailureBucket, bucketsPerOperation>, static_cast<int>(Operation::Count)>
+        failures{};
+    Clock::time_point retryAfter{};
+    bool cooldownActive = false;
+    bool cooldownSaturated = false;
 };
 
 struct ComputeState {
@@ -28,6 +78,97 @@ ComputeState& computeState()
 {
     static ComputeState state;
     return state;
+}
+
+bool coolingDown(DeviceSlot& slot, ImageEditExecution& execution)
+{
+    if (!slot.cooldownActive) {
+        return false;
+    }
+    const auto current = now();
+    // At the clock's maximum a saturated deadline cannot expire: there is no
+    // representable later time. A deadline exactly equal to max still expires.
+    if (current < slot.retryAfter ||
+        (slot.cooldownSaturated && current == Clock::time_point::max())) {
+        execution.detail =
+            QStringLiteral("GPU temporarily cooling down after failures; CPU fallback");
+        return true;
+    }
+    slot.cooldownActive = false;
+    return false;
+}
+
+void recordRun(DeviceSlot& slot, bool succeeded, Operation operation, qint64 pixels,
+               const std::atomic_bool* cancelled)
+{
+    // A boolean failure cannot tell whether cancellation caused it. If the
+    // flag is set after the run, conservatively avoid counting that failure;
+    // an unrelated failure followed by cancellation can therefore be missed.
+    const auto current = now();
+    for (auto& operationBuckets : slot.failures) {
+        for (auto& bucket : operationBuckets) {
+            if (bucket.count() && elapsed(bucket.start, current, bucketLifetime)) {
+                bucket = {};
+            }
+        }
+    }
+    auto& buckets = slot.failures[static_cast<std::size_t>(operation)];
+    if (succeeded) {
+        // Clear same-operation evidence no larger than the successful run.
+        for (auto& bucket : buckets) {
+            for (auto& size : bucket.exact) {
+                if (size <= pixels) {
+                    size = 0;
+                }
+            }
+            if (bucket.overflowCount && pixels >= bucket.overflowPixels) {
+                bucket.overflowPixels = 0;
+                bucket.overflowCount = 0;
+            }
+        }
+    }
+    if (!succeeded && (!cancelled || !cancelled->load(std::memory_order_relaxed))) {
+        FailureBucket* latest = nullptr;
+        FailureBucket* free = nullptr;
+        for (auto& bucket : buckets) {
+            if (!bucket.count()) {
+                free = &bucket;
+            } else if (!latest || bucket.start > latest->start) {
+                latest = &bucket;
+            }
+        }
+        if (!latest || elapsed(latest->start, current, bucketWidth)) {
+            // Starts are at least one second apart, and a bucket expires after
+            // six seconds, so at most five buckets can precede a new one.
+            Q_ASSERT(free);
+            latest = free;
+            *latest = {};
+            latest->start = current;
+        }
+        const auto freeExact = std::find(latest->exact.begin(), latest->exact.end(), 0);
+        if (freeExact != latest->exact.end()) {
+            *freeExact = pixels;
+        } else {
+            latest->overflowPixels = std::max(latest->overflowPixels, pixels);
+            latest->overflowCount = std::min(latest->overflowCount + 1, failureLimit);
+        }
+        int failures = 0;
+        for (const auto& operationBuckets : slot.failures) {
+            for (const auto& bucket : operationBuckets) {
+                failures += bucket.count();
+            }
+        }
+        // Mixed operation failures share a rolling budget; a failed retry
+        // renews the pause while three recent failures remain in the window.
+        if (failures >= failureLimit) {
+            // A previous warm-up no longer proves this device can run.
+            slot.warmed = false;
+            slot.cooldownSaturated = current > Clock::time_point::max() - failureCooldown;
+            slot.retryAfter =
+                slot.cooldownSaturated ? Clock::time_point::max() : current + failureCooldown;
+            slot.cooldownActive = true;
+        }
+    }
 }
 
 void prepareDevice(DeviceSlot& slot, bool cuda)
@@ -81,6 +222,37 @@ EditComputeDevice* selectDevice(ComputeState& state, ImageEditExecution& executi
 
 } // namespace
 
+#ifdef LICASA_TEST_COMPUTE_CLOCK
+bool gpuEditTestFreshSlotBeforeEpoch()
+{
+    ComputeState& state = computeState();
+    QMutexLocker lock(&state.mutex);
+    DeviceSlot slot;
+    ImageEditExecution execution;
+    return now() < Clock::time_point{} && !coolingDown(slot, execution);
+}
+
+void placeGpuEditTestClockAtLimit()
+{
+    ComputeState& state = computeState();
+    QMutexLocker lock(&state.mutex);
+    testTime = Clock::time_point::max() - failureCooldown;
+}
+
+bool advanceGpuEditTestClock(int milliseconds)
+{
+    ComputeState& state = computeState();
+    QMutexLocker lock(&state.mutex);
+    // Deadlines saturate separately, so tests may advance all the way to max.
+    if (milliseconds < 0 ||
+        testTime > Clock::time_point::max() - std::chrono::milliseconds(milliseconds)) {
+        return false;
+    }
+    testTime += std::chrono::milliseconds(milliseconds);
+    return true;
+}
+#endif
+
 #ifndef LICASA_HAVE_OPENCL_EDITS
 std::unique_ptr<EditComputeDevice> createOpenClEditDevice(QString& error)
 {
@@ -114,6 +286,9 @@ bool warmGpuImageEdits(ImageEditExecution& execution)
         return false;
     }
     DeviceSlot& slot = cuda ? state.cuda : state.opencl;
+    if (coolingDown(slot, execution)) {
+        return false;
+    }
     if (slot.warmed) {
         execution.used = cuda ? ImageEditBackend::Cuda : ImageEditBackend::OpenCl;
         execution.detail = device->description;
@@ -127,7 +302,11 @@ bool warmGpuImageEdits(ImageEditExecution& execution)
     source.fill(qRgba(64, 96, 128, 255));
     QImage result = source.copy();
     const EditUniforms identity{1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    if (!device->run(source, result, quint64(source.cacheKey()), identity, true, false, nullptr)) {
+    const bool succeeded =
+        device->run(source, result, quint64(source.cacheKey()), identity, true, false, nullptr);
+    recordRun(slot, succeeded, Operation::Warmup, qint64(source.width()) * source.height(),
+              nullptr);
+    if (!succeeded) {
         execution.detail = QStringLiteral("GPU warm-up failed; CPU fallback remains available");
         return false;
     }
@@ -194,6 +373,10 @@ bool tryGpuImageEdits(QImage& image, const ImageEditParameters& parameters, bool
     if (!device) {
         return false;
     }
+    DeviceSlot& slot = cuda ? state.cuda : state.opencl;
+    if (coolingDown(slot, execution)) {
+        return false;
+    }
 
     // Capture the immutable decoded-base identity before format conversion.
     // RAW bases are commonly RGB888, and each ARGB32 conversion gets a fresh
@@ -237,7 +420,13 @@ bool tryGpuImageEdits(QImage& image, const ImageEditParameters& parameters, bool
                               parameters.tint * 36.0,
                               parameters.vignette,
                               parameters.sharpen * 0.48};
-    if (!device->run(source, result, sourceIdentity, values, color, sharpen, cancelled)) {
+    const bool succeeded =
+        device->run(source, result, sourceIdentity, values, color, sharpen, cancelled);
+    const Operation operation = color && sharpen ? Operation::Combined
+                                : color          ? Operation::Color
+                                                 : Operation::Sharpen;
+    recordRun(slot, succeeded, operation, pixels, cancelled);
+    if (!succeeded) {
         execution.detail = QStringLiteral("GPU request failed or was cancelled; CPU fallback");
         return false;
     }

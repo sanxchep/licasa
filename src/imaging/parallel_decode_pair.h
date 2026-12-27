@@ -4,6 +4,7 @@
 #include <QHash>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QSet>
 #include <QString>
 #include <QWaitCondition>
 
@@ -56,7 +57,7 @@ class ParallelDecodePairRegistry final {
     static constexpr qsizetype maximumIdLength = 128;
 
     std::shared_ptr<ParallelDecodePair> claim(const QString& id, const QByteArray& fingerprint,
-                                              Role role)
+                                              Role role, const QString& path = {})
     {
         if (id.isEmpty() || id.size() > maximumIdLength || fingerprint.size() != 32) {
             return {};
@@ -67,7 +68,7 @@ class ParallelDecodePairRegistry final {
             if (pairs_.size() >= maximumPairs) {
                 return {};
             }
-            found = pairs_.insert(id, {fingerprint, std::make_shared<ParallelDecodePair>()});
+            found = pairs_.insert(id, {fingerprint, std::make_shared<ParallelDecodePair>(), path});
         }
         if (found->fingerprint != fingerprint) {
             return {};
@@ -93,16 +94,19 @@ class ParallelDecodePairRegistry final {
         }
     }
 
-    void clear()
+    // Pairs for pictures in keptPaths belong to windows that are still loading them.
+    void clear(const QSet<QString>& keptPaths = {})
     {
         QMutexLocker lock(&mutex_);
-        pairs_.clear();
+        pairs_.removeIf(
+            [&keptPaths](const auto& entry) { return !keptPaths.contains(entry.value().path); });
     }
 
   private:
     struct Entry {
         QByteArray fingerprint;
         std::shared_ptr<ParallelDecodePair> pair;
+        QString path;
         bool previewClaimed = false;
         bool fullClaimed = false;
     };

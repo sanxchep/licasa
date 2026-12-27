@@ -83,6 +83,14 @@ class ParallelTest(unittest.TestCase):
                     result = self.run_suite(root, *arguments)
                     self.assertNotEqual(result.returncode, 0)
 
+    def test_every_pattern_must_select_a_module(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "test_ok.py").write_text("import unittest\nclass Good(unittest.TestCase):\n def test_yes(self): pass\n")
+            result = self.run_suite(root, "--pattern", "test_ok.py", "--pattern", "test_renamed.py")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("test_renamed.py", result.stderr)
+
     def test_timeout_fails_and_remaining_modules_still_run(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

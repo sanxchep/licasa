@@ -4,20 +4,29 @@ import "FileUrls.js" as FileUrls
 // Lazy Item 12 presentation coordinator. Main.qml instantiates this only on
 // an explicit export request for a Motion Photo or animated image, keeping
 // the ordinary JPEG/PNG startup path free of export-specific QML objects.
-Item {
+TemporalExportEndpoint {
     id: coordinator
 
     required property url sourceUrl
     required property bool imageAnimated
     required property var motionExportService
     required property var animationExportService
+    property int sourceGeneration: 0
+    property url motionSourceAtOpen: ""
+    property url animationSourceAtOpen: ""
+    property var motionServiceAtOpen: null
+    property var animationServiceAtOpen: null
+    property int motionGenerationAtOpen: -1
+    property int animationGenerationAtOpen: -1
 
-    readonly property bool dialogVisible: Boolean(
-        (motionExportDialogLoader.dialog && motionExportDialogLoader.dialog.visible)
-        || (animationExportDialogLoader.dialog && animationExportDialogLoader.dialog.visible))
+    dialogVisible: Boolean(
+        (motionExportDialogLoader.active && !motionExportDialogLoader.dialog && motionExportDialogLoader.status !== Loader.Error)
+        || (animationExportDialogLoader.active && !animationExportDialogLoader.dialog && animationExportDialogLoader.status !== Loader.Error)
+        || (motionExportDialogLoader.dialog && (motionExportDialogLoader.dialog.visible || motionExportDialogLoader.dialog.confirmationPending))
+        || (animationExportDialogLoader.dialog && (animationExportDialogLoader.dialog.visible || animationExportDialogLoader.dialog.confirmationPending)))
 
-    signal dialogFailed(string message)
-    signal dialogClosed()
+    onMotionExportRequested: openMotionExportDialog()
+    onAnimationExportRequested: openAnimationExportDialog()
 
     function resetFailedDialog(loader: Loader) {
         if (loader.status !== Loader.Error)
@@ -70,9 +79,20 @@ Item {
         service.exportCopy(destinationUrl)
     }
 
+    function acceptMotionDestination(destinationUrl) {
+        if (String(sourceUrl) === String(motionSourceAtOpen)
+                && sourceGeneration === motionGenerationAtOpen
+                && motionExportService === motionServiceAtOpen)
+            exportMotionCopy(destinationUrl)
+        else
+            destinationRejected(qsTr("The photo changed. Open the export dialog again. No file was saved."))
+    }
+
     function openMotionExportDialog() {
         const service = motionExportService
-        if (!FileUrls.isLocal(sourceUrl)
+        if (dialogVisible || (motionExportDialogLoader.active && !motionExportDialogLoader.dialog)
+                || (animationExportDialogLoader.active && !animationExportDialogLoader.dialog)
+                || !FileUrls.isLocal(sourceUrl)
                 || !service
                 || !service.available
                 || service.busy
@@ -81,6 +101,12 @@ Item {
         }
 
         const suggestion = suggestedMotionExportUrl()
+        if (motionExportDialogLoader.dialog && (String(motionSourceAtOpen) !== String(sourceUrl)
+                || motionGenerationAtOpen !== sourceGeneration || motionServiceAtOpen !== service))
+            motionExportDialogLoader.dialog.retrySelection = null
+        motionSourceAtOpen = sourceUrl
+        motionGenerationAtOpen = sourceGeneration
+        motionServiceAtOpen = service
         const suffix = service.suggestedSuffix
         if (motionExportDialogLoader.dialog) {
             motionExportDialogLoader.dialog.suggestedFile = suggestion
@@ -130,15 +156,33 @@ Item {
         service.exportCopy(sourceUrl, destinationUrl)
     }
 
+    function acceptAnimationDestination(destinationUrl) {
+        if (String(sourceUrl) === String(animationSourceAtOpen)
+                && sourceGeneration === animationGenerationAtOpen
+                && animationExportService === animationServiceAtOpen)
+            exportAnimationCopy(destinationUrl)
+        else
+            destinationRejected(qsTr("The photo changed. Open the export dialog again. No file was saved."))
+    }
+
     function openAnimationExportDialog() {
         const service = animationExportService
-        if (!imageAnimated || !service || service.busy)
+        if (dialogVisible || (animationExportDialogLoader.active && !animationExportDialogLoader.dialog)
+                || (motionExportDialogLoader.active && !motionExportDialogLoader.dialog)
+                || !imageAnimated || !service || service.busy)
             return
 
         const suffix = currentAnimationExportSuffix()
         const suggestion = suggestedAnimationExportUrl()
         if (suffix.length === 0 || !FileUrls.isLocal(suggestion))
             return
+
+        if (animationExportDialogLoader.dialog && (String(animationSourceAtOpen) !== String(sourceUrl)
+                || animationGenerationAtOpen !== sourceGeneration || animationServiceAtOpen !== service))
+            animationExportDialogLoader.dialog.retrySelection = null
+        animationSourceAtOpen = sourceUrl
+        animationGenerationAtOpen = sourceGeneration
+        animationServiceAtOpen = service
 
         if (animationExportDialogLoader.dialog) {
             animationExportDialogLoader.dialog.suggestedFile = suggestion
@@ -205,11 +249,22 @@ Item {
 
         onLoaded: {
             if (dialog) {
-                dialog.fileChosen.connect(coordinator.exportMotionCopy)
+                dialog.fileChosen.connect(coordinator.acceptMotionDestination)
                 dialog.openFailed.connect(coordinator.dialogFailed)
-                dialog.accepted.connect(coordinator.dialogClosed)
+                dialog.destinationRejected.connect(coordinator.destinationRejected)
+                dialog.accepted.connect(function() {
+                    if (!dialog.confirmationPending) coordinator.dialogClosed()
+                })
                 dialog.rejected.connect(coordinator.dialogClosed)
-                dialog.openSafely()
+                dialog.confirmation.closed.connect(coordinator.dialogClosed)
+                if (String(coordinator.sourceUrl) === String(coordinator.motionSourceAtOpen)
+                        && coordinator.sourceGeneration === coordinator.motionGenerationAtOpen
+                        && coordinator.motionExportService === coordinator.motionServiceAtOpen)
+                    dialog.openSafely()
+                else {
+                    coordinator.destinationRejected(qsTr("The photo changed. Open the export dialog again. No file was saved."))
+                    coordinator.dialogClosed()
+                }
             }
         }
     }
@@ -224,11 +279,22 @@ Item {
 
         onLoaded: {
             if (dialog) {
-                dialog.fileChosen.connect(coordinator.exportAnimationCopy)
+                dialog.fileChosen.connect(coordinator.acceptAnimationDestination)
                 dialog.openFailed.connect(coordinator.dialogFailed)
-                dialog.accepted.connect(coordinator.dialogClosed)
+                dialog.destinationRejected.connect(coordinator.destinationRejected)
+                dialog.accepted.connect(function() {
+                    if (!dialog.confirmationPending) coordinator.dialogClosed()
+                })
                 dialog.rejected.connect(coordinator.dialogClosed)
-                dialog.openSafely()
+                dialog.confirmation.closed.connect(coordinator.dialogClosed)
+                if (String(coordinator.sourceUrl) === String(coordinator.animationSourceAtOpen)
+                        && coordinator.sourceGeneration === coordinator.animationGenerationAtOpen
+                        && coordinator.animationExportService === coordinator.animationServiceAtOpen)
+                    dialog.openSafely()
+                else {
+                    coordinator.destinationRejected(qsTr("The photo changed. Open the export dialog again. No file was saved."))
+                    coordinator.dialogClosed()
+                }
             }
         }
     }

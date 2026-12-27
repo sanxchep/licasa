@@ -27,6 +27,8 @@ struct MotionComponent {
     std::optional<qint64> presentationTimestampUs;
     QUrl externalVideoUrl = {};
     std::optional<ExternalFileIdentity> externalVideoIdentity = std::nullopt;
+    // The photo as it was when the embedded range was read from it.
+    std::optional<ExternalFileIdentity> embeddedSourceIdentity = std::nullopt;
 
     bool hasEmbeddedVideo() const noexcept { return embedded.length > 0; }
     bool hasExternalVideo() const noexcept { return externalVideoUrl.isLocalFile(); }

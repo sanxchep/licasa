@@ -35,6 +35,8 @@ Item {
     required property real imageHeight
     required property real currentScale
     property bool windowedInspectionMode: false
+    // The whole photo is fitted, and nobody has zoomed or moved it since.
+    property bool viewFitted: false
     property bool rasterPixelZoomEnabled: false
     readonly property bool scaledContentMode: fullScreenMode || windowedInspectionMode
 
@@ -65,6 +67,9 @@ Item {
     property var motionPhotoSession: null
     property bool animatedPlaybackActive: false
     property bool floatingPlaybackEnabled: false
+    // A Wayland compositor keeps the button release once it takes a move. There the
+    // move starts only when the pointer travels, so a click never gives it away.
+    property bool windowMoveStartsOnDrag: false
     property bool playbackInteractionEnabled: true
     readonly property var pointerStyleHints: Qt.styleHints
     property real animationSpeed: 1.0
@@ -94,12 +99,17 @@ Item {
     required property real maxWheelDeltaPerEvent
     required property bool interactionBlocked
 
-    required property var canOpen
+    function acceptsDroppedUrl(url: url): bool { return true }
 
     property int activeImageSlot: -1
     property int pendingImageSlot: -1
     property int fadingImageSlot: -1
     property rect fadingViewportRect: Qt.rect(0, 0, 0, 0)
+    // The fading image is the same file in the same frame as the new one.
+    property bool fadingSharesFrame: false
+    // Only another picture or framing stays where it last was on screen.
+    readonly property int pinnedImageSlot: fullScreenMode && !fadingSharesFrame
+        ? fadingImageSlot : -1
     property string pendingRequestKey: ""
     property string speculativeFullKey: ""
     // The owner's timer is about to replace the shown preview with full detail.
@@ -340,7 +350,12 @@ Item {
         }
     }
 
-    onFullScreenModeChanged: playbackClickTimer.stop()
+    onFullScreenModeChanged: {
+        playbackClickTimer.stop()
+        // A double-click changes the mode while its button is still down, and the window
+        // moves under the pointer. What follows must not pan the photo or drag the window.
+        pointerLayer.pressedOnImage = false
+    }
     onFloatingPlaybackEnabledChanged: playbackClickTimer.stop()
     onPlaybackInteractionEnabledChanged: playbackClickTimer.stop()
     onInteractionBlockedChanged: playbackClickTimer.stop()
@@ -549,6 +564,17 @@ Item {
             && pendingRequestKey === fullRequestKey()
     }
 
+    // The file with its revision, the rotation and the crop of a provider
+    // request. Requests that agree on these draw one picture in one frame.
+    function requestFrame(source) {
+        const key = String(source)
+        const query = key.indexOf("?") + 1
+        if (query === 0 || key.indexOf("image://licasa/") !== 0)
+            return ""
+        return key.substring(0, query) + key.substring(query).split("&")
+            .filter(part => /^(r|cx|cy|cw|ch)=/.test(part)).join("&")
+    }
+
     function completeImageRequest(slot) {
         if (slot !== pendingImageSlot)
             return
@@ -563,8 +589,12 @@ Item {
         retireFadingImage()
         const previousSlot = activeImageSlot
         if (previousSlot >= 0 && previousSlot !== slot) {
-            // The new image can have a different fit or aspect ratio. Keep the
-            // outgoing image at its last on-screen bounds during the fade.
+            // Another picture can take another fit, so the outgoing image keeps
+            // its last on-screen bounds while it fades. A new raster of the same
+            // frame must move with the stage instead, or a panel opening or a
+            // zoom shows the picture twice.
+            const frame = requestFrame(activeRequestKey)
+            fadingSharesFrame = frame.length > 0 && frame === requestFrame(pendingImage.source)
             fadingViewportRect = Qt.rect(
                 renderedImageX, renderedImageY,
                 scaledContentMode ? imageWidth * currentScale : width,
@@ -823,12 +853,10 @@ Item {
         Image {
             id: photoA
             objectName: "staticImageA"
-            x: root.fadingImageSlot === 0 && root.fullScreenMode ? imageStage.fadingX : 0
-            y: root.fadingImageSlot === 0 && root.fullScreenMode ? imageStage.fadingY : 0
-            width: root.fadingImageSlot === 0 && root.fullScreenMode
-                ? imageStage.fadingWidth : parent.width
-            height: root.fadingImageSlot === 0 && root.fullScreenMode
-                ? imageStage.fadingHeight : parent.height
+            x: root.pinnedImageSlot === 0 ? imageStage.fadingX : 0
+            y: root.pinnedImageSlot === 0 ? imageStage.fadingY : 0
+            width: root.pinnedImageSlot === 0 ? imageStage.fadingWidth : parent.width
+            height: root.pinnedImageSlot === 0 ? imageStage.fadingHeight : parent.height
             visible: (root.activeImageSlot === 0 || root.fadingImageSlot === 0)
                 && !root.animatedFrameReady
             z: root.fadingImageSlot === 0 ? 1 : 0
@@ -855,12 +883,10 @@ Item {
         Image {
             id: photoB
             objectName: "staticImageB"
-            x: root.fadingImageSlot === 1 && root.fullScreenMode ? imageStage.fadingX : 0
-            y: root.fadingImageSlot === 1 && root.fullScreenMode ? imageStage.fadingY : 0
-            width: root.fadingImageSlot === 1 && root.fullScreenMode
-                ? imageStage.fadingWidth : parent.width
-            height: root.fadingImageSlot === 1 && root.fullScreenMode
-                ? imageStage.fadingHeight : parent.height
+            x: root.pinnedImageSlot === 1 ? imageStage.fadingX : 0
+            y: root.pinnedImageSlot === 1 ? imageStage.fadingY : 0
+            width: root.pinnedImageSlot === 1 ? imageStage.fadingWidth : parent.width
+            height: root.pinnedImageSlot === 1 ? imageStage.fadingHeight : parent.height
             visible: (root.activeImageSlot === 1 || root.fadingImageSlot === 1)
                 && !root.animatedFrameReady
             z: root.fadingImageSlot === 1 ? 1 : 0
@@ -887,12 +913,10 @@ Item {
         Image {
             id: photoC
             objectName: "staticImageC"
-            x: root.fadingImageSlot === 2 && root.fullScreenMode ? imageStage.fadingX : 0
-            y: root.fadingImageSlot === 2 && root.fullScreenMode ? imageStage.fadingY : 0
-            width: root.fadingImageSlot === 2 && root.fullScreenMode
-                ? imageStage.fadingWidth : parent.width
-            height: root.fadingImageSlot === 2 && root.fullScreenMode
-                ? imageStage.fadingHeight : parent.height
+            x: root.pinnedImageSlot === 2 ? imageStage.fadingX : 0
+            y: root.pinnedImageSlot === 2 ? imageStage.fadingY : 0
+            width: root.pinnedImageSlot === 2 ? imageStage.fadingWidth : parent.width
+            height: root.pinnedImageSlot === 2 ? imageStage.fadingHeight : parent.height
             visible: (root.activeImageSlot === 2 || root.fadingImageSlot === 2)
                 && !root.animatedFrameReady
             z: root.fadingImageSlot === 2 ? 1 : 0
@@ -1314,6 +1338,8 @@ Item {
         onPressed: function(mouse) {
             root.updateHoveredPixel(mouse.x, mouse.y)
             pressPosition = Qt.point(mouse.x, mouse.y)
+            lastX = mouse.x
+            lastY = mouse.y
             dragged = false
             pressedOnImage = root.imageStatus === Image.Ready
                 && root.pointHitsImage(mouse.x, mouse.y)
@@ -1326,18 +1352,9 @@ Item {
                 root.promoteFullResRequested()
             root.cancelZoomAnimationRequested()
 
-            if (!root.fullScreenMode && !root.windowedInspectionMode) {
-                if (root.pointHitsImage(mouse.x, mouse.y) && !root.floatingPlaybackEnabled)
-                    root.windowMoveStarted()
-                return
-            }
-
-            if (!root.pointHitsImage(mouse.x, mouse.y))
-                return
-
-            root.disableFitModeRequested()
-            lastX = mouse.x
-            lastY = mouse.y
+            if (pressedOnImage && !root.fullScreenMode && !root.windowedInspectionMode
+                    && !root.floatingPlaybackEnabled && !root.windowMoveStartsOnDrag)
+                root.windowMoveStarted()
         }
 
         onPositionChanged: function(mouse) {
@@ -1347,7 +1364,8 @@ Item {
 
             if (Math.abs(mouse.x - pressPosition.x) >= root.pointerStyleHints.startDragDistance
                     || Math.abs(mouse.y - pressPosition.y) >= root.pointerStyleHints.startDragDistance) {
-                if (!dragged && !root.fullScreenMode && root.floatingPlaybackEnabled)
+                if (!dragged && !root.fullScreenMode && !root.windowedInspectionMode
+                        && (root.floatingPlaybackEnabled || root.windowMoveStartsOnDrag))
                     root.windowMoveStarted()
                 dragged = true
                 playbackClickTimer.stop()
@@ -1358,7 +1376,13 @@ Item {
                 return
             }
 
-            root.panRequested(mouse.x - lastX, mouse.y - lastY)
+            // A hand moves a little during a click. A fitted photo stays put until it is
+            // dragged, or leaving full screen with a double-click would count as a move.
+            if (dragged || !root.viewFitted) {
+                if (root.viewFitted)
+                    root.disableFitModeRequested()
+                root.panRequested(mouse.x - lastX, mouse.y - lastY)
+            }
             lastX = mouse.x
             lastY = mouse.y
         }
@@ -1413,7 +1437,7 @@ Item {
         onDropped: function(drop) {
             if (drop.hasUrls && drop.urls.length > 0) {
                 const u = drop.urls[0]
-                if (!root.canOpen || root.canOpen(u)) {
+                if (root.acceptsDroppedUrl(u)) {
                     root.openUrlRequested(u)
                     drop.acceptProposedAction()
                 }

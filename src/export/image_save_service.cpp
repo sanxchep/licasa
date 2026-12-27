@@ -5,6 +5,8 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QMutexLocker>
+#include <algorithm>
+#include <mutex>
 #include <utility>
 
 namespace Licasa {
@@ -20,6 +22,18 @@ QString versionToken(const ExternalFileIdentity& identity)
         value += part.toLatin1() + ':';
     }
     return QString::fromLatin1(QCryptographicHash::hash(value, QCryptographicHash::Sha256).toHex());
+}
+
+// Another decode may hold the processing gate for a while; a cancelled save must
+// not wait for it.
+std::unique_lock<QMutex> lockUnlessCancelled(QMutex& mutex, const std::atomic_bool& cancelled)
+{
+    while (!cancelled.load()) {
+        if (mutex.tryLock(50)) {
+            return std::unique_lock<QMutex>(mutex, std::adopt_lock);
+        }
+    }
+    return {};
 }
 } // namespace
 
@@ -63,14 +77,14 @@ bool ImageSaveService::save(const QUrl& sourceUrl, const QUrl& destinationUrl,
         return false;
     }
     if (!sourceUrl.isValid() || !sourceUrl.isLocalFile()) {
-        emit saveFailed(sourceUrl,
-                        QCoreApplication::translate("ImageSaveService",
-                                                    "The original image is not a local file."),
-                        requestOwner);
+        reportSaveFailure(sourceUrl,
+                          QCoreApplication::translate("ImageSaveService",
+                                                      "The original image is not a local file."),
+                          requestOwner);
         return false;
     }
     if (!destinationUrl.isValid() || !destinationUrl.isLocalFile()) {
-        emit saveFailed(
+        reportSaveFailure(
             sourceUrl,
             QCoreApplication::translate("ImageSaveService", "Choose a local destination file."),
             requestOwner);
@@ -83,17 +97,17 @@ bool ImageSaveService::save(const QUrl& sourceUrl, const QUrl& destinationUrl,
     QFile acceptedSource(sourceUrl.toLocalFile());
     QString sourceError;
     if (!acceptedSource.open(QIODevice::ReadOnly)) {
-        emit saveFailed(sourceUrl, acceptedSource.errorString(), requestOwner);
+        reportSaveFailure(sourceUrl, acceptedSource.errorString(), requestOwner);
         return false;
     }
     const auto sourceIdentity = externalFileIdentity(acceptedSource, &sourceError);
     if (!sourceIdentity) {
-        emit saveFailed(sourceUrl, sourceError, requestOwner);
+        reportSaveFailure(sourceUrl, sourceError, requestOwner);
         return false;
     }
     if (!expectedSourceVersion.isEmpty() &&
         versionToken(*sourceIdentity) != expectedSourceVersion) {
-        emit saveFailed(
+        reportSaveFailure(
             sourceUrl,
             QCoreApplication::translate("ImageSaveService",
                                         "The original image changed. Reopen it before saving."),
@@ -101,19 +115,21 @@ bool ImageSaveService::save(const QUrl& sourceUrl, const QUrl& destinationUrl,
         return false;
     }
 
-    busy_ = true;
-    emit busyChanged();
+    const auto cancel = beginSave(requestOwner);
 
     const QString sourcePath = sourceUrl.toLocalFile();
     const QString destinationPath = destinationUrl.toLocalFile();
     pool_.start([this, sourceUrl, sourcePath, destinationPath, parameters, options, ownerGuard,
-                 sourceIdentity]() {
+                 sourceIdentity, cancel]() {
         ImageSaveOperations::ImageSaveResult result;
-        {
-            QMutexLocker processingLock(&resourcePolicy_.processingMutex());
+        if (const auto processingLock =
+                lockUnlessCancelled(resourcePolicy_.processingMutex(), *cancel);
+            processingLock) {
             result = ImageSaveOperations::writeEditedImage(
                 sourcePath, destinationPath, parameters, options,
-                resourcePolicy_.prepareForProcessing(), sourceIdentity);
+                resourcePolicy_.prepareForProcessing(), sourceIdentity, {}, cancel.get());
+        } else {
+            result.errorMessage = QStringLiteral("cancelled"); // Never shown: see endSave().
         }
         QMetaObject::invokeMethod(
             this,
@@ -139,11 +155,12 @@ void ImageSaveService::estimateSize(const QUrl& sourceUrl, int requestId,
     EstimateRequest request{sourceUrl,    requestId,    editValues,
                             exportValues, requestOwner, requestOwner != nullptr};
     if (estimating_ || busy_) {
-        for (auto& pending : pendingEstimates_) {
-            if (pending.owner == request.owner) {
-                pending = std::move(request);
-                return;
-            }
+        const auto existing = std::find_if(
+            pendingEstimates_.begin(), pendingEstimates_.end(),
+            [&request](const EstimateRequest& pending) { return pending.owner == request.owner; });
+        if (existing != pendingEstimates_.end()) {
+            *existing = std::move(request);
+            return;
         }
         if (pendingEstimates_.size() >= 32) {
             pendingEstimates_.removeFirst();
@@ -248,16 +265,19 @@ bool ImageSaveService::saveFrameCopy(const QUrl& sourceUrl, const QUrl& destinat
     const QString destinationPath = destinationUrl.toLocalFile();
     const QPointer<QObject> ownerGuard(requestOwner);
 
-    busy_ = true;
-    emit busyChanged();
+    const auto cancel = beginSave(requestOwner);
 
-    pool_.start([this, sourceUrl, destinationPath, frame = std::move(frame), options,
-                 ownerGuard]() mutable {
+    pool_.start([this, sourceUrl, destinationPath, frame = std::move(frame), options, ownerGuard,
+                 cancel]() mutable {
         ImageSaveOperations::ImageSaveResult result;
-        {
-            QMutexLocker processingLock(&resourcePolicy_.processingMutex());
-            result = ImageSaveOperations::writeFrameImage(frame, destinationPath, options,
-                                                          resourcePolicy_.prepareForProcessing());
+        if (const auto processingLock =
+                lockUnlessCancelled(resourcePolicy_.processingMutex(), *cancel);
+            processingLock) {
+            result = ImageSaveOperations::writeFrameImage(
+                frame, sourceUrl.toLocalFile(), destinationPath, options,
+                resourcePolicy_.prepareForProcessing(), cancel.get());
+        } else {
+            result.errorMessage = QStringLiteral("cancelled"); // Never shown: see endSave().
         }
         QMetaObject::invokeMethod(
             this,
@@ -269,16 +289,57 @@ bool ImageSaveService::saveFrameCopy(const QUrl& sourceUrl, const QUrl& destinat
     return true;
 }
 
+bool ImageSaveService::cancelSave(QObject* requestOwner)
+{
+    if (!busy_ || !cancel_ || (activeOwned_ && activeOwner_ != requestOwner)) {
+        return false;
+    }
+    cancel_->store(true);
+    return true;
+}
+
+std::shared_ptr<std::atomic_bool> ImageSaveService::beginSave(QObject* requestOwner)
+{
+    busy_ = true;
+    cancel_ = std::make_shared<std::atomic_bool>(false);
+    activeOwner_ = requestOwner;
+    activeOwned_ = requestOwner != nullptr;
+    auto cancel = cancel_;
+    emit busyChanged();
+    return cancel;
+}
+
+bool ImageSaveService::endSave(const QString& errorMessage)
+{
+    // Success means the destination was replaced, even if cancel came too late.
+    const bool cancelled = cancel_ && cancel_->load() && !errorMessage.isEmpty();
+    cancel_.reset();
+    activeOwner_.clear();
+    busy_ = false;
+    emit busyChanged();
+    startQueuedEstimateIfIdle();
+    return cancelled;
+}
+
+// The window that asked shows the failure, and its history goes with it. Keep one line in the
+// error log; these messages name a cause, never a path.
+void ImageSaveService::reportSaveFailure(const QUrl& sourceUrl, const QString& message,
+                                         QObject* requestOwner)
+{
+    qWarning("Image save failed: %s", qUtf8Printable(message));
+    emit saveFailed(sourceUrl, message, requestOwner);
+}
+
 void ImageSaveService::finishSave(const QUrl& sourceUrl, const QUrl& destinationUrl,
                                   const QString& errorMessage,
                                   const QPointer<QObject>& requestOwner)
 {
-    busy_ = false;
-    emit busyChanged();
-    startQueuedEstimateIfIdle();
-
+    if (endSave(errorMessage)) {
+        emit saveCancelled(sourceUrl, requestOwner.data());
+        return;
+    }
     if (!errorMessage.isEmpty()) {
-        emit saveFailed(sourceUrl, errorMessage, requestOwner.data());
+        reportSaveFailure(sourceUrl, errorMessage, requestOwner.data());
         return;
     }
     emit saveCompleted(sourceUrl, destinationUrl, requestOwner.data());
@@ -288,10 +349,10 @@ void ImageSaveService::finishFrameSave(const QUrl& sourceUrl, const QUrl& destin
                                        const QString& errorMessage,
                                        const QPointer<QObject>& requestOwner)
 {
-    busy_ = false;
-    emit busyChanged();
-    startQueuedEstimateIfIdle();
-
+    if (endSave(errorMessage)) {
+        emit frameSaveCancelled(sourceUrl, requestOwner.data());
+        return;
+    }
     if (!errorMessage.isEmpty()) {
         emit frameSaveFailed(sourceUrl, errorMessage, requestOwner.data());
         return;

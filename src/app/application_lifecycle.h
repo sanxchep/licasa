@@ -3,6 +3,7 @@
 #include <QElapsedTimer>
 #include <QJsonObject>
 #include <QObject>
+#include <QString>
 #include <QTimer>
 
 #include <memory>
@@ -12,46 +13,19 @@ namespace Licasa {
 class BackgroundModeManager;
 class WindowManager;
 
-// The caller supplies monotonic time. Probes and optional work observe the same
-// deadline; only a visible user window starts a new warm period.
-class BackgroundIdlePolicy final {
-  public:
-    static constexpr qint64 warmPeriodMs = 60000;
-
-    bool observe(qint64 nowMs, int visibleWindows, bool backgroundEnabled, bool finiteWarmth)
-    {
-        if (visibleWindows > 0) {
-            deadlineMs_ = -1;
-            return false;
-        }
-        if (!backgroundEnabled) {
-            deadlineMs_ = nowMs;
-            return true;
-        }
-        if (!finiteWarmth) {
-            deadlineMs_ = -1;
-            return false;
-        }
-        if (deadlineMs_ < 0) {
-            deadlineMs_ = nowMs + warmPeriodMs;
-        }
-        return nowMs >= deadlineMs_;
-    }
-
-    qint64 remainingMs(qint64 nowMs) const
-    {
-        return deadlineMs_ < 0 ? -1 : qMax<qint64>(0, deadlineMs_ - nowMs);
-    }
-
-  private:
-    qint64 deadlineMs_ = -1;
-};
+// A visible window always keeps the process. A hidden one leaves when background mode is off, or
+// when an update or removal has replaced the Snap revision it runs from.
+constexpr bool hiddenInstanceShouldExit(int visibleWindows, bool backgroundEnabled, bool superseded)
+{
+    return visibleWindows == 0 && (!backgroundEnabled || superseded);
+}
 
 class ApplicationLifecycle final : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool prepared READ prepared NOTIFY stateChanged)
 
   public:
+    // Without a background mode manager the process leaves as soon as it has no visible window.
     ApplicationLifecycle(BackgroundModeManager* backgroundModeManager, WindowManager* windowManager,
                          QObject* parent = nullptr);
     ~ApplicationLifecycle() override;
@@ -75,11 +49,10 @@ class ApplicationLifecycle final : public QObject {
     BackgroundModeManager* backgroundModeManager_ = nullptr;
     WindowManager* windowManager_ = nullptr;
     QElapsedTimer clock_;
-    QTimer idleTimer_;
+    QTimer hiddenTimer_;
     QTimer prepareTimer_;
-    BackgroundIdlePolicy idlePolicy_;
     std::unique_ptr<TerminationBridge> terminationBridge_;
-    bool snap_ = false;
+    QString snapDirectory_;
     bool prepared_ = false;
     bool stopping_ = false;
     qint64 prepareDeadlineMs_ = -1;

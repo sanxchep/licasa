@@ -456,7 +456,7 @@ Column {
         Text {
             width: parent.width
             visible: content.menu.installedAsSnap
-            text: qsTr("Fully quitting Licasa allows Snap updates. Open pictures and unsaved changes are kept until you finish them.")
+            text: qsTr("Snap updates install while Licasa runs. The new version starts once you close its windows.")
             color: "#B3FFFFFF"
             font.pixelSize: 12
             wrapMode: Text.Wrap

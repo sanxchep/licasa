@@ -230,7 +230,7 @@ def main():
             diagnostic = subprocess.run([str(appdir / 'usr/bin/licasa_diagnostics'), '--viewer', str(picture)],
                                         env=diagnostic_env, stdout=stdout, stderr=stderr, timeout=45)
         report['diagnostic_exit_status'] = diagnostic.returncode
-        application = launch([str(appdir / 'AppRun'), str(picture)], 'application.log')
+        launch([str(appdir / 'AppRun'), str(picture)], 'application.log')
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and compositor.poll() is None:
             # Keep the raw PNG and the failed orientation gate intact. A

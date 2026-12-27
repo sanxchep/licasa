@@ -1,4 +1,5 @@
 #include "imaging/nearby_preview_cache.h"
+#include "imaging/compressed_input.h"
 #include "imaging/display_color.h"
 #include "imaging/image_resource_policy.h"
 #include "imaging/preview_decode_support.h"
@@ -343,7 +344,7 @@ void NearbyPreviewCache::run(ImageResourcePolicy& policy, QThreadPool& pool)
                                              QVariant::fromValue(maximumPixels));
             }
             reader.setAutoTransform(true);
-            if (reader.canRead()) {
+            if (inflatesWithinLimit(path) && reader.canRead()) {
                 const QSize source = ImageDecodeContract::rasterSize(reader);
 #ifdef LICASA_HAVE_FAST_PNG_PREVIEW
                 // Decoding a large PNG still consumes CPU for every source

@@ -116,6 +116,7 @@ Item {
                 verticalAlignment: Text.AlignVCenter
                 horizontalAlignment: Text.AlignHCenter
                 text: root.currentFileName
+                textFormat: Text.PlainText
                 color: Qt.rgba(1, 1, 1, 0.92)
                 font.pixelSize: 12
                 font.weight: Font.Medium

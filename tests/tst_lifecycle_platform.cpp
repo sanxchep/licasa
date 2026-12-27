@@ -14,6 +14,7 @@
 #include <QSocketNotifier>
 #include <QTemporaryDir>
 #include <QTextStream>
+#include <QThread>
 #include <QTimer>
 #include <QtTest>
 
@@ -22,6 +23,7 @@
 #include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 class LifecyclePlatformTests final : public QObject {
@@ -249,6 +251,25 @@ class LifecyclePlatformTests final : public QObject {
         QCOMPARE(retained.st_ino, original.st_ino);
     }
 
+    void runtimeStartupLockWaitsForALaterTurn()
+    {
+        QTemporaryDir temporary;
+        QVERIFY(temporary.isValid());
+        const QString path = temporary.filePath(QStringLiteral("viewer.launch"));
+        QString reason;
+        Licasa::RuntimeStartupLock first;
+        QVERIFY2(first.acquire(path, &reason), qPrintable(reason));
+        // Launches of a large selection take turns: a late one waits past the default.
+        std::thread holder([&first] {
+            QThread::msleep(2500);
+            first.release();
+        });
+        Licasa::RuntimeStartupLock next;
+        const bool acquired = next.acquire(path, &reason, 60000);
+        holder.join();
+        QVERIFY2(acquired, qPrintable(reason));
+    }
+
     void runtimeStartupLockDoesNotLeakAcrossExec()
     {
         QTemporaryDir temporary;
@@ -443,6 +464,47 @@ class LifecyclePlatformTests final : public QObject {
         QCOMPARE(blocked, blocksStartup);
     }
 
+    void startingLaunchesAreNotRunningCopies()
+    {
+        QTemporaryDir temporary;
+        QVERIFY(temporary.isValid());
+        // A private copy, so that only its own processes belong to the installation.
+        const QString copy = temporary.filePath(QStringLiteral("launch-peer"));
+        QVERIFY(QFile::copy(QCoreApplication::applicationFilePath(), copy));
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert(QStringLiteral("XDG_RUNTIME_DIR"), temporary.path());
+        const auto startPeer = [&](QProcess& peer, const QString& fixture) {
+            environment.insert(QStringLiteral("LICASA_TEST_PROCESS_FIXTURE"), fixture);
+            peer.setProcessEnvironment(environment);
+            peer.start(copy);
+            return peer.waitForReadyRead(5000) && peer.readAllStandardOutput() == "ready\n";
+        };
+        // Whether a launch starting now finds a running copy, not counting launches that began
+        // within startingSeconds of it.
+        const auto found = [&](int startingSeconds) {
+            environment.insert(QStringLiteral("LICASA_TEST_PROCESS_FIXTURE"),
+                               QStringLiteral("established-copy"));
+            QProcess launch;
+            launch.setProcessEnvironment(environment);
+            launch.start(copy, {QString::number(startingSeconds)});
+            return launch.waitForFinished(5000) ? launch.exitCode() : -1;
+        };
+        QProcess idle;
+        QVERIFY(startPeer(idle, QStringLiteral("1")));
+        QTest::qWait(1200);
+        QCOMPARE(found(1), 1);
+        QCOMPARE(found(10), 0);
+        idle.closeWriteChannel();
+        QVERIFY(idle.waitForFinished(5000));
+
+        QProcess waiting;
+        QVERIFY(startPeer(waiting, QStringLiteral("runtime-lock-holder")));
+        QTest::qWait(1200);
+        QCOMPARE(found(1), 0);
+        waiting.closeWriteChannel();
+        QVERIFY(waiting.waitForFinished(5000));
+    }
+
     void inaccessibleSameUserViewerCannotBeOmittedByProcDirectoryOwner()
     {
         QProcess child;
@@ -595,7 +657,9 @@ int main(int argc, char** argv)
         }
         Licasa::RuntimeStartupLock lock;
         QString reason;
-        if (!lock.acquire(qEnvironmentVariable("LICASA_TEST_RUNTIME_LOCK_PATH"), &reason)) {
+        if (!lock.acquire(
+                qEnvironmentVariable("LICASA_TEST_RUNTIME_LOCK_PATH", Licasa::launchLockPath()),
+                &reason)) {
             QTextStream(stdout) << "refused: " << reason << '\n' << Qt::flush;
             return 40;
         }
@@ -607,6 +671,10 @@ int main(int argc, char** argv)
         while (::read(STDIN_FILENO, &byte, 1) > 0) {
         }
         return 0;
+    }
+    if (fixture == QStringLiteral("established-copy")) {
+        return Licasa::establishedCopyExists(nullptr, application.arguments().value(1).toInt()) ? 1
+                                                                                                : 0;
     }
     if (fixture == QStringLiteral("scoped-absence-cli")) {
         return Licasa::runLifecycleControl(QStringLiteral("status"));
