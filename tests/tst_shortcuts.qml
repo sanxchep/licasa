@@ -154,7 +154,8 @@ Item {
             const list = findChild(main, "shortcutsList")
             for (let i = 0; i < 8; ++i) {
                 testEditor.key(main, Qt.Key_Tab)
-                verify(main.activeFocusItem === button || main.activeFocusItem === focus)
+                // The close button, or a row inside the list.
+                verify(button.activeFocus || focus.activeFocus)
             }
             testEditor.key(main, Qt.Key_Backtab)
             verify(focus.activeFocus)
@@ -168,6 +169,72 @@ Item {
             verify(button.activeFocus)
             testEditor.key(main, Qt.Key_Space)
             tryCompare(main, "shortcutsVisible", false)
+        }
+
+        function test_arrowKeysStepThroughTheShortcutsOneByOne() {
+            const main = window()
+            const help = open(main)
+            const button = findChild(main, "closeKeyboardShortcutsButton")
+            const list = findChild(main, "shortcutsList")
+            const rows = help.shortcutRows()
+            verify(rows.length > 30)
+            function shown(row) {
+                const y = row.mapToItem(list, 0, 0).y
+                return y >= -1 && y + row.height <= list.height + 1
+            }
+
+            testEditor.key(main, Qt.Key_Tab)
+            compare(main.activeFocusItem, rows[0])
+            compare(testEditor.accessible(rows[0]).role, Accessible.Client)
+            compare(testEditor.accessible(rows[0]).name, "Show keyboard shortcuts. F1")
+            compare(testEditor.accessible(rows[0].parent).role, Accessible.Grouping)
+            compare(testEditor.accessible(rows[0].parent).name, "Open, save and application")
+            for (let i = 1; i < rows.length; ++i) {
+                testEditor.key(main, Qt.Key_Down)
+                compare(main.activeFocusItem, rows[i])
+                verify(shown(rows[i]))
+            }
+            testEditor.key(main, Qt.Key_Down)
+            compare(main.activeFocusItem, rows[rows.length - 1])
+            testEditor.key(main, Qt.Key_Up)
+            compare(main.activeFocusItem, rows[rows.length - 2])
+            testEditor.key(main, Qt.Key_Home)
+            compare(main.activeFocusItem, rows[0])
+            testEditor.key(main, Qt.Key_Up)
+            compare(main.activeFocusItem, rows[0])
+            testEditor.key(main, Qt.Key_PageDown)
+            const paged = rows.indexOf(main.activeFocusItem)
+            verify(paged > 1)
+            verify(shown(rows[paged]))
+            testEditor.key(main, Qt.Key_PageUp)
+            verify(rows.indexOf(main.activeFocusItem) < paged)
+
+            // Leaving the list and coming back returns to the same row.
+            testEditor.key(main, Qt.Key_End)
+            testEditor.key(main, Qt.Key_Tab)
+            verify(button.activeFocus)
+            testEditor.key(main, Qt.Key_Tab)
+            compare(main.activeFocusItem, rows[rows.length - 1])
+            close(main)
+        }
+
+        function test_aRowTallerThanTheListScrollsBeforeTheNext() {
+            const main = window()
+            main.fullScreenMode = false
+            main.width = 160; main.height = 140
+            const help = open(main)
+            const list = findChild(main, "shortcutsList")
+            const rows = help.shortcutRows()
+            testEditor.key(main, Qt.Key_Tab)
+            verify(rows[0].height > list.height)
+            let seen = 0
+            for (let i = 0; i < 40 && main.activeFocusItem === rows[0]; ++i) {
+                seen = Math.max(seen, list.contentY + list.height)
+                testEditor.key(main, Qt.Key_Down)
+            }
+            compare(main.activeFocusItem, rows[1])
+            verify(seen >= rows[0].parent.y + rows[0].y + rows[0].height - 1)
+            close(main)
         }
 
         function test_helpPreservesUnfinishedNumericInput() {

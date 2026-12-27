@@ -12,6 +12,8 @@ FocusScope {
     property bool smoothMotionEnabled: true
     property bool opened: false
     property bool closing: false
+    // The row the keys are on while the list has focus.
+    property int currentRow: 0
     readonly property bool blurAvailable: GraphicsInfo.api !== GraphicsInfo.Software
         && GraphicsInfo.api !== GraphicsInfo.Unknown
     readonly property int motionDuration: smoothMotionEnabled ? 140 : 0
@@ -33,28 +35,84 @@ FocusScope {
             list.contentY + amount))
     }
 
+    // Each row takes keyboard focus in turn, so a screen reader reads one
+    // shortcut at a time.
+    function shortcutRows() {
+        const rows = []
+        for (let i = 0; i < categories.count; ++i) {
+            const items = categories.itemAt(i).children
+            for (let j = 0; j < items.length; ++j)
+                if (items[j].objectName === "shortcutRow") rows.push(items[j])
+        }
+        return rows
+    }
+
+    function rowTop(row) { return row.parent.y + row.y }
+
+    function revealRow(row) {
+        let top = rowTop(row)
+        const bottom = top + row.height
+        // A category's first row brings its heading into view when both fit.
+        if (row.index === 0 && bottom - row.parent.y <= list.height) top = row.parent.y
+        if (top < list.contentY) list.contentY = top
+        else if (bottom > list.contentY + list.height) list.contentY = Math.min(top, bottom - list.height)
+    }
+
+    function focusRow(index) {
+        const rows = shortcutRows()
+        const row = rows[Math.max(0, Math.min(rows.length - 1, index))]
+        row.forceActiveFocus(Qt.TabFocusReason)
+        revealRow(row)
+    }
+
+    function stepRow(step) {
+        const row = shortcutRows()[currentRow]
+        const top = rowTop(row)
+        // A row taller than a tiny window is scrolled through before moving on.
+        const unread = step > 0 ? top + row.height > list.contentY + list.height + 1 : top < list.contentY - 1
+        if (row.height > list.height && unread) scrollBy(step * 48)
+        else focusRow(currentRow + step)
+    }
+
+    function pageRows(direction) {
+        const rows = shortcutRows()
+        const page = list.height * 0.8
+        const from = rowTop(rows[currentRow])
+        let index = currentRow
+        while (rows[index + direction] && Math.abs(rowTop(rows[index + direction]) - from) <= page) index += direction
+        scrollBy(direction * page)
+        focusRow(index === currentRow ? currentRow + direction : index)
+    }
+
     // Accept the override as well as the key: Window shortcuts are resolved
     // before ordinary key handling, including during the closing transition.
     Keys.onShortcutOverride: function(event) { event.accepted = true }
     Keys.onPressed: function(event) {
         event.accepted = true
+        const inList = listFocus.activeFocus
         if (event.key === Qt.Key_Escape) {
             if (!event.isAutoRepeat) closeHelp()
         } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
             if (closeButton.activeFocus) listFocus.forceActiveFocus(Qt.TabFocusReason)
             else closeButton.forceActiveFocus(Qt.BacktabFocusReason)
         } else if (event.key === Qt.Key_PageDown || event.key === Qt.Key_Space) {
-            scrollBy(list.height * 0.8)
+            if (inList) pageRows(1)
+            else scrollBy(list.height * 0.8)
         } else if (event.key === Qt.Key_PageUp) {
-            scrollBy(-list.height * 0.8)
+            if (inList) pageRows(-1)
+            else scrollBy(-list.height * 0.8)
         } else if (event.key === Qt.Key_Down) {
-            scrollBy(48)
+            if (inList) stepRow(1)
+            else scrollBy(48)
         } else if (event.key === Qt.Key_Up) {
-            scrollBy(-48)
+            if (inList) stepRow(-1)
+            else scrollBy(-48)
         } else if (event.key === Qt.Key_Home) {
-            list.contentY = 0
+            if (inList) focusRow(0)
+            else list.contentY = 0
         } else if (event.key === Qt.Key_End) {
-            list.contentY = Math.max(0, list.contentHeight - list.height)
+            if (inList) focusRow(shortcutRows().length - 1)
+            else list.contentY = Math.max(0, list.contentHeight - list.height)
         }
     }
 
@@ -150,16 +208,9 @@ FocusScope {
             activeFocusOnTab: true
             Accessible.role: Accessible.List
             Accessible.name: qsTr("Shortcut categories")
-            Accessible.description: qsTr("Use arrow keys or Page Up and Page Down to scroll.")
+            Accessible.description: qsTr("Use the arrow keys or Page Up and Page Down to move through the shortcuts.")
             Accessible.focusable: true
             Accessible.focused: activeFocus
-            Rectangle {
-                anchors.fill: parent
-                radius: 10
-                color: "transparent"
-                border.width: listFocus.activeFocus ? 1 : 0
-                border.color: "#B8FFFFFF"
-            }
             Flickable {
                 id: list
                 objectName: "shortcutsList"
@@ -175,12 +226,16 @@ FocusScope {
                     width: list.width
                     spacing: 24
                     Repeater {
+                        id: categories
                         model: ShortcutCatalog.groups()
                         delegate: Column {
                             id: category
                             required property var modelData
+                            required property int index
                             width: groups.width
                             spacing: 8
+                            Accessible.role: Accessible.Grouping
+                            Accessible.name: modelData.title + (modelData.note ? ". " + modelData.note : "")
                             Text {
                                 width: parent.width
                                 text: category.modelData.title
@@ -204,14 +259,29 @@ FocusScope {
                                 model: category.modelData.rows
                                 delegate: Rectangle {
                                     id: entry
+                                    objectName: "shortcutRow"
                                     required property var modelData
+                                    required property int index
                                     width: category.width
                                     height: rowContents.height + 20
                                     radius: 10
-                                    color: "#292929"
-                                    Accessible.role: Accessible.StaticText
+                                    color: activeFocus ? "#353535" : "#292929"
+                                    border.width: activeFocus ? 1 : 0
+                                    border.color: "#B8FFFFFF"
+                                    // Focus entering the list lands here until the keys pick another row.
+                                    focus: category.index === 0 && index === 0
+                                    onActiveFocusChanged: if (activeFocus) {
+                                        root.currentRow = root.shortcutRows().indexOf(entry)
+                                        root.revealRow(entry)
+                                    }
+                                    // Client is the role Orca 46 and 51 both read cleanly: with
+                                    // StaticText, 46 reads the whole category on entry; with
+                                    // ListItem, 51 announces a wrong list size.
+                                    Accessible.role: Accessible.Client
                                     Accessible.name: modelData.action + ". " + modelData.keys.map(ShortcutCatalog.spokenKey).join(", ")
                                         + (modelData.note ? ". " + modelData.note : "")
+                                    Accessible.focusable: true
+                                    Accessible.focused: activeFocus
                                     Column {
                                         id: rowContents
                                         x: 12
