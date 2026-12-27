@@ -49,7 +49,7 @@ permissions:
 # runs. Only obsolete branch/PR feedback may be cancelled.
 concurrency:
   group: verify-${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base) && github.event.pull_request.number || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main' && github.ref) || github.run_id }}
-  cancel-in-progress: ${{ (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main') }}
+  cancel-in-progress: ${{ (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null)) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main') }}
 
 jobs:
   retry:
