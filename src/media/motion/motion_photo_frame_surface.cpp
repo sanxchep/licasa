@@ -70,16 +70,6 @@ qint64 MotionPhotoFrameSurface::frameTimestampUs() const
     return frame_ && frame_->isValid() ? frame_->timestampUs : -1;
 }
 
-void MotionPhotoFrameSurface::setSmooth(bool smooth)
-{
-    if (smooth_ == smooth) {
-        return;
-    }
-    smooth_ = smooth;
-    update();
-    emit smoothChanged();
-}
-
 void MotionPhotoFrameSurface::paint(QPainter* painter)
 {
     std::optional<MotionPhotoFrameRaster> frame;
@@ -105,7 +95,7 @@ void MotionPhotoFrameSurface::paint(QPainter* painter)
         }
     }
 
-    painter->setRenderHint(QPainter::SmoothPixmapTransform, smooth_);
+    painter->setRenderHint(QPainter::SmoothPixmapTransform, smooth());
 
     const QRectF bounds = boundingRect();
     QSizeF fitted = image.size();

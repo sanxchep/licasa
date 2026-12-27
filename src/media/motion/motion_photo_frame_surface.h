@@ -23,7 +23,6 @@ class MotionPhotoFrameSurface : public QQuickPaintedItem {
     Q_PROPERTY(bool hasFrame READ hasFrame NOTIFY frameChanged)
     Q_PROPERTY(QSize frameSize READ frameSize NOTIFY frameChanged)
     Q_PROPERTY(qint64 frameTimestampUs READ frameTimestampUs NOTIFY frameChanged)
-    Q_PROPERTY(bool smooth READ smooth WRITE setSmooth NOTIFY smoothChanged)
 
   public:
     explicit MotionPhotoFrameSurface(QQuickItem* parent = nullptr);
@@ -36,15 +35,11 @@ class MotionPhotoFrameSurface : public QQuickPaintedItem {
     QSize frameSize() const;
     qint64 frameTimestampUs() const;
 
-    bool smooth() const noexcept { return smooth_; }
-    void setSmooth(bool smooth);
-
     void paint(QPainter* painter) override;
 
   signals:
     void sessionChanged();
     void frameChanged();
-    void smoothChanged();
 
   private:
     void syncFrame();
@@ -55,7 +50,6 @@ class MotionPhotoFrameSurface : public QQuickPaintedItem {
     QMetaObject::Connection destroyedConnection_;
     mutable QMutex frameMutex_;
     std::optional<MotionPhotoFrameRaster> frame_;
-    bool smooth_ = true;
 };
 
 } // namespace Licasa
