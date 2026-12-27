@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QMouseEvent>
+#include <QNativeGestureEvent>
 #include <QVariant>
 #include <QWheelEvent>
 #include <QWindow>
@@ -84,6 +85,19 @@ bool RestingPointer::redirect(QWindow* window, QWheelEvent* event) const
     return true;
 }
 
+bool RestingPointer::redirect(QWindow* window, QNativeGestureEvent* event) const
+{
+    const auto place = placeInstead(window);
+    if (!place) {
+        return false;
+    }
+    QNativeGestureEvent redirected(event->gestureType(), event->pointingDevice(),
+                                   event->fingerCount(), *place, *place,
+                                   window->mapToGlobal(*place), event->value(), event->delta());
+    sendInstead(window, event, &redirected);
+    return true;
+}
+
 bool RestingPointer::eventFilter(QObject* watched, QEvent* event)
 {
     // What is sent from here comes by again, but it is not spontaneous.
@@ -108,6 +122,8 @@ bool RestingPointer::eventFilter(QObject* watched, QEvent* event)
         return redirect(window, static_cast<QMouseEvent*>(event));
     case QEvent::Wheel:
         return redirect(window, static_cast<QWheelEvent*>(event));
+    case QEvent::NativeGesture:
+        return redirect(window, static_cast<QNativeGestureEvent*>(event));
     default:
         return false;
     }

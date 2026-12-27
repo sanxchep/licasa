@@ -1,11 +1,14 @@
 #include "platform/first_fullscreen_frame.h"
 #include "platform/native_window_ops.h"
 #include "platform/resting_pointer.h"
+#include "platform/touchpad_pinch.h"
 #include "platform/wayland_resize_guard.h"
 
 #include <QAccessible>
 #include <QGuiApplication>
 #include <QMouseEvent>
+#include <QNativeGestureEvent>
+#include <QPointingDevice>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickItem>
@@ -72,6 +75,12 @@ class PointerWindow final : public QWindow {
     {
         QWheelEvent event(place, mapToGlobal(place), {}, {0, 120}, Qt::NoButton, Qt::NoModifier,
                           Qt::NoScrollPhase, false);
+        return send(event);
+    }
+    QPointF gesture(Qt::NativeGestureType type, QPointF place, qreal value = 0)
+    {
+        QNativeGestureEvent event(type, QPointingDevice::primaryPointingDevice(), 2, place, place,
+                                  mapToGlobal(place), value, {});
         return send(event);
     }
 
@@ -317,6 +326,44 @@ class AccessibilityControlsTest final : public QObject {
         QCOMPARE(window.mouse(QEvent::MouseButtonRelease, QPointF(39, 340), Qt::NoButton),
                  photo + QPointF(12, 4));
         QCOMPARE(window.mouse(QEvent::MouseMove, QPointF(40, 341), Qt::NoButton), QPointF(40, 341));
+    }
+
+    void pinchFollowsTheDistanceBetweenTheFingers()
+    {
+        const QPointF place(120, 80);
+        PointerWindow window;
+        auto* pinch = new TouchpadPinch(&window);
+        window.installEventFilter(pinch);
+        QSignalSpy steps(pinch, &TouchpadPinch::pinched);
+        // Twice, because the second pinch must not go on from the first.
+        for (int round = 0; round < 2; ++round) {
+            steps.clear();
+            qreal zoom = 1.0;
+            window.gesture(Qt::BeginNativeGesture, place);
+            for (int step = 0; step < 20; ++step) {
+                window.gesture(Qt::ZoomNativeGesture, place, 0.1);
+                zoom *= steps.last().at(1).toReal();
+                QCOMPARE(steps.last().at(2).toBool(), step == 0);
+            }
+            QCOMPARE(steps.size(), 20);
+            QCOMPARE(steps.last().at(0).toPointF(), place);
+            QVERIFY(qAbs(zoom - 3.0) < 0.0001);
+            for (int step = 0; step < 25; ++step) {
+                window.gesture(Qt::ZoomNativeGesture, place, -0.1);
+                zoom *= steps.last().at(1).toReal();
+            }
+            QVERIFY(qAbs(zoom - 0.5) < 0.0001);
+            window.gesture(Qt::EndNativeGesture, place);
+        }
+    }
+    void pinchOfARestingPointerReachesThePhoto()
+    {
+        const QPointF inOldWindow(1280, 764);
+        PointerWindow window;
+        window.appear();
+        QCOMPARE(window.gesture(Qt::ZoomNativeGesture, inOldWindow, 0.1), inOldWindow);
+        window.switchedSize();
+        QCOMPARE(window.gesture(Qt::ZoomNativeGesture, inOldWindow, 0.1), QPointF(300, 200));
     }
 
     void pointerPlaceIsTrustedOnceTheSizeHasSettled_data()

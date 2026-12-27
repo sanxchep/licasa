@@ -98,6 +98,11 @@ Item {
     required property real windowedWheelSensitivity
     required property real maxWheelDeltaPerEvent
     required property bool interactionBlocked
+    // Off: two fingers on a touchpad move the photo instead. Ctrl still zooms.
+    property bool touchpadScrollZooms: true
+    // Wayland files every pointer under one touchpad, a mouse as well; X11 has
+    // no scroll phases but tells its devices apart.
+    property bool wheelNamesItsDevice: Qt.platform.pluginName === "xcb"
 
     function acceptsDroppedUrl(url: url): bool { return true }
 
@@ -258,6 +263,7 @@ Item {
     signal clampPanRequested()
     signal promoteFullResRequested()
     signal zoomRequested(real factor, real px, real py)
+    signal scrollRequested(real dx, real dy)
     signal exitFullscreenToImageRequested()
     signal enterFullscreenRequested()
     signal openDialogRequested()
@@ -1251,11 +1257,32 @@ Item {
         return 0
     }
 
+    function scrollsPhoto(wheel) {
+        const fromTouchpad = root.wheelNamesItsDevice
+            ? wheel.device && wheel.device.type === PointerDevice.TouchPad
+            : wheel.phase !== Qt.NoScrollPhase
+        return !root.touchpadScrollZooms && fromTouchpad
+            && !(wheel.modifiers & Qt.ControlModifier)
+    }
+
+    function scrollDistance(wheel) {
+        // X11: pixelDelta depends on the driver; a wheel step is always 15 pixels.
+        return root.wheelNamesItsDevice
+            ? Qt.point(wheel.angleDelta.x / 8, wheel.angleDelta.y / 8)
+            : wheel.pixelDelta
+    }
+
     function handleWheel(wheel, px, py) {
         if (root.imageStatus !== Image.Ready || root.interactionBlocked)
             return
 
         playbackClickTimer.stop()
+
+        if (root.scrollsPhoto(wheel)) {
+            root.scrollRequested(0, root.scrollDistance(wheel).y)
+            wheel.accepted = true
+            return
+        }
 
         const rawDelta = root.normalizedWheelDelta(wheel)
         if (rawDelta === 0)
@@ -1302,6 +1329,19 @@ Item {
                     point.position.y
                 )
                 root.handleWheel(wheel, viewportPoint.x, viewportPoint.y)
+            }
+        }
+
+        // Each handler takes one direction of the same movement.
+        WheelHandler {
+            target: null
+            orientation: Qt.Horizontal
+            enabled: !root.touchpadScrollZooms
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+
+            onWheel: function(wheel) {
+                if (root.scrollsPhoto(wheel))
+                    root.scrollRequested(root.scrollDistance(wheel).x, 0)
             }
         }
     }

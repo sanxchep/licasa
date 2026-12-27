@@ -70,6 +70,14 @@ function freeImagePosition(position, scaledExtentValue, viewportExtent, requeste
     return clamp(position, visibleGrip - extent, viewport - visibleGrip)
 }
 
+// Scrolling stops at the edges, and never pulls in a photo that was dragged past one.
+function scrolledPosition(position, delta, scaledExtentValue, viewportExtent) {
+    if (scaledExtentValue <= viewportExtent)
+        return position
+    return clamp(position + delta, Math.min(position, viewportExtent - scaledExtentValue),
+                 Math.max(position, 0))
+}
+
 function visibleIntersectionExtent(itemPosition, itemExtent,
                                    viewportPosition, viewportExtent) {
     const itemStart = itemPosition

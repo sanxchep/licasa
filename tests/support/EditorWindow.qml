@@ -93,6 +93,7 @@ Main {
     }
     viewerPreferences: QtObject {
         property bool startInFullscreen: true
+        property bool touchpadScrollZooms: true
         property real fullscreenBackgroundOpacity: 0.7
         property bool transparencyCheckerboardEnabled: false
         property real transparencyCheckerboardOpacity: 0.6

@@ -949,6 +949,14 @@
             <translation>Använd helskärm när bilder öppnas eller visas</translation>
         </message>
         <message>
+            <source>Zoom with two-finger scroll</source>
+            <translation>Zooma genom att rulla med två fingrar</translation>
+        </message>
+        <message>
+            <source>Turn off to move a zoomed photo with two fingers on a touchpad. Pinching always zooms.</source>
+            <translation>Stäng av för att flytta ett zoomat foto med två fingrar på en pekplatta. Nypning zoomar alltid.</translation>
+        </message>
+        <message>
             <source>Background process</source>
             <translation>Bakgrundsprocess</translation>
         </message>
