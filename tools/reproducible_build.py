@@ -3,9 +3,11 @@
 
 CI sets it to the source commit's date. Compilers, rcc, dpkg-deb, mksquashfs,
 rpmbuild and makepkg then record that date instead of the clock, and packaging
-gives every staged file the same time. Qt 6.4's qmlcachegen also orders
-generated declarations by memory address, so those compile steps run with
-address space layout randomization off. Without the variable nothing changes.
+gives every staged file the same time. Qt 6.4 needs more: qmlcachegen orders
+generated declarations by memory address, so the AppImage patches its copy and
+compile steps run with address space layout randomization off; qsb writes shader
+variants in hash order, so Qt modules build with a fixed hash seed. Without the
+variable nothing changes.
 """
 from __future__ import annotations
 
@@ -35,8 +37,15 @@ def compile_command(*command: object) -> list[str]:
     return ["setarch", platform.machine(), "-R", *words]
 
 
+def reproducible_environment(environment: dict[str, str]) -> dict[str, str]:
+    """Give Qt a fixed hash seed when reproducing bytes, for builds that run qsb."""
+    if source_date_epoch() is not None:
+        environment["QT_HASH_SEED"] = "0"
+    return environment
+
+
 def dependency_environment() -> dict[str, str]:
-    environment = dict(os.environ)
+    environment = reproducible_environment(dict(os.environ))
     if source_date_epoch() is not None:
         environment["SOURCE_DATE_EPOCH"] = str(DEPENDENCY_EPOCH)
     return environment
