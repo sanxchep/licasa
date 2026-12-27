@@ -1592,6 +1592,13 @@ Window {
         gestureSurface: gestureWindow
     }
 
+    TouchpadController {
+        id: touchpad
+        viewer: root
+        viewport: imageViewport
+        zoomController: windowedZoom
+    }
+
     // On X11, this surface paints behind the exact image-size
     // resting window at zero opacity. During a wheel burst it becomes the
     // fixed-size renderer; its visual pixels remain limited to the image.
@@ -1720,6 +1727,7 @@ Window {
             fullScreenWheelSensitivity: root.windowedWheelSensitivity
             windowedWheelSensitivity: root.windowedWheelSensitivity
             maxWheelDeltaPerEvent: root.maxWheelDeltaPerEvent
+            touchpadScrollZooms: root.viewerPreferences.touchpadScrollZooms
             interactionBlocked: false
             function acceptsDroppedUrl(url: url): bool { return root.formatSupport.canOpen(url) }
             onZoomRequested: function(factor, px, py) {
@@ -1920,6 +1928,9 @@ Window {
     Connections {
         target: root.nativeWindowOps
         ignoreUnknownSignals: true
+        function onTouchpadPinched(window, position, factor, started) {
+            touchpad.pinch(window, position, factor, started)
+        }
         function onScreensChanged() {
             root.screenRevision += 1
             if (windowedZoom.gestureActive)
@@ -2049,6 +2060,7 @@ Window {
             fullScreenWheelSensitivity: root.fullScreenWheelSensitivity
             windowedWheelSensitivity: root.windowedWheelSensitivity
             maxWheelDeltaPerEvent: root.maxWheelDeltaPerEvent
+            touchpadScrollZooms: root.viewerPreferences.touchpadScrollZooms
             interactionBlocked: root.editorCropMode
                 || editorSidePanel.pointerInsidePanel
                 || fullscreenSideMenu.pointerInsidePanel
@@ -2098,6 +2110,8 @@ Window {
             onZoomRequested: function(factor, px, py) {
                 root.zoomByFactor(factor, px, py)
             }
+
+            onScrollRequested: function(dx, dy) { touchpad.scroll(dx, dy) }
 
             onOpenDialogRequested: root.openFileDialog()
 
@@ -2311,6 +2325,7 @@ Window {
             infoOverlayEnabled: root.infoOverlayEnabled
             smoothMotionEnabled: root.smoothMenuMotionEnabled
             startInFullscreenEnabled: root.viewerPreferences.startInFullscreen
+            touchpadScrollZoomsEnabled: root.viewerPreferences.touchpadScrollZooms
             gnomeWayland: root.gnomeWayland
             showGnomeTopBar: root.showGnomeTopBar
             fullscreenOpacityEditable: root.fullscreenOpacityEditable
@@ -2349,6 +2364,10 @@ Window {
 
             onStartInFullscreenChanged: function(enabled) {
                 root.viewerPreferences.startInFullscreen = enabled
+            }
+
+            onTouchpadScrollZoomsChanged: function(enabled) {
+                root.viewerPreferences.touchpadScrollZooms = enabled
             }
 
             onShowGnomeTopBarRequested: function(checked) {

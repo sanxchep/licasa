@@ -765,6 +765,37 @@ Item {
             }), 12)
         }
 
+        function test_touchpadScrollCanMoveThePhotoInstead_data() {
+            const none = Qt.point(0, 0)
+            return [
+                { tag: "zooms by default", zooms: true, phase: Qt.ScrollUpdate, pixels: Qt.point(0, 9), zoom: 1, move: 0 },
+                { tag: "touchpad", phase: Qt.ScrollUpdate, pixels: Qt.point(0, 9), zoom: 0, move: 9 },
+                { tag: "touchpad with Ctrl", phase: Qt.ScrollUpdate, pixels: Qt.point(0, 9), ctrl: true, zoom: 1, move: 0 },
+                { tag: "too little for a pixel", phase: Qt.ScrollUpdate, pixels: none, zoom: 0, move: 0 },
+                { tag: "X11 touchpad", x11: true, device: { type: PointerDevice.TouchPad }, pixels: Qt.point(0, 120), zoom: 0, move: 15 },
+                { tag: "X11 mouse wheel", x11: true, device: { type: PointerDevice.Mouse }, pixels: Qt.point(0, 120), zoom: 1, move: 0 },
+                { tag: "Wayland mouse wheel", device: { type: PointerDevice.TouchPad }, pixels: none, zoom: 1, move: 0 }
+            ]
+        }
+
+        function test_touchpadScrollCanMoveThePhotoInstead(data) {
+            const viewport = createControl(imageViewportComponent)
+            tryCompare(viewport, "imageStatus", Image.Ready, 5000)
+            viewport.touchpadScrollZooms = data.zooms === true
+            viewport.wheelNamesItsDevice = data.x11 === true
+            const zoomSpy = createSpy(viewport, "zoomRequested")
+            const scrollSpy = createSpy(viewport, "scrollRequested")
+            viewport.handleWheel({
+                phase: data.phase || Qt.NoScrollPhase, device: data.device || null,
+                modifiers: data.ctrl ? Qt.ControlModifier : Qt.NoModifier,
+                pixelDelta: data.pixels, angleDelta: Qt.point(0, 120)
+            }, 100, 100)
+            compare(zoomSpy.count, data.zoom)
+            compare(scrollSpy.count, 1 - data.zoom)
+            if (scrollSpy.count > 0)
+                compare(scrollSpy.signalArguments[0][1], data.move)
+        }
+
         function test_imageWheelHonorsInteractionBlocking() {
             const viewport = createControl(imageViewportComponent)
             tryCompare(viewport, "imageStatus", Image.Ready, 5000)

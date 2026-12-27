@@ -72,6 +72,16 @@ TestCase {
         compare(constrained.height, 700)
     }
 
+    function test_scrollingStopsAtTheEdges() {
+        compare(ViewerMath.scrolledPosition(-50, 20, 1000, 800), -30)
+        compare(ViewerMath.scrolledPosition(-50, 90, 1000, 800), 0)
+        compare(ViewerMath.scrolledPosition(-50, -900, 1000, 800), -200)
+        compare(ViewerMath.scrolledPosition(75, 20, 600, 800), 75)
+        // Dragged past an edge: it stays there, and scrolls back in.
+        compare(ViewerMath.scrolledPosition(300, 10, 1000, 800), 300)
+        compare(ViewerMath.scrolledPosition(300, -10, 1000, 800), 290)
+    }
+
     function test_freeFullscreenPlacementKeepsOnlyAGrabStripVisible() {
         compare(ViewerMath.freeImagePosition(250, 200, 800, 48), 250)
         compare(ViewerMath.freeImagePosition(-500, 200, 800, 48), -152)

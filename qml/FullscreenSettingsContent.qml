@@ -112,6 +112,20 @@ Column {
     }
 
     ToggleRow {
+        objectName: "touchpadScrollZoomsRow"
+        width: parent.width
+        title: qsTr("Zoom with two-finger scroll")
+        subtitle: qsTr("Turn off to move a photo with 2 fingers on a touchpad.")
+        checked: content.menu.touchpadScrollZoomsEnabled
+        buttonMotionDuration: content.menu.buttonMotionDuration
+        switchMotionDuration: content.menu.switchMotionDuration
+
+        onToggled: function(value) {
+            content.menu.touchpadScrollZoomsChanged(value)
+        }
+    }
+
+    ToggleRow {
         id: backgroundServiceRow
         objectName: "backgroundServiceRow"
         visible: content.menu.backgroundModeManager

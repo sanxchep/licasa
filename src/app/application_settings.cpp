@@ -90,6 +90,7 @@ bool hasCompatibleAutostartOwner(const QMap<QByteArray, QByteArray>& fields,
 
 const QString startInFullscreenKey = QStringLiteral("viewer/startInFullscreen");
 const QString showGnomeTopBarKey = QStringLiteral("viewer/showGnomeTopBar");
+const QString touchpadScrollZoomsKey = QStringLiteral("viewer/touchpadScrollZooms");
 const QString fullscreenBackgroundOpacityKey = QStringLiteral("viewer/fullscreenBackgroundOpacity");
 const QString transparencyCheckerboardEnabledKey =
     QStringLiteral("viewer/transparencyCheckerboardEnabled");
@@ -481,6 +482,11 @@ bool ViewerPreferences::showGnomeTopBar() const
     return settings_.value(showGnomeTopBarKey).toString() == QStringLiteral("true");
 }
 
+bool ViewerPreferences::touchpadScrollZooms() const
+{
+    return settings_.value(touchpadScrollZoomsKey, true).toBool();
+}
+
 qreal ViewerPreferences::fullscreenBackgroundOpacity() const
 {
     constexpr qreal defaultValue = 179.0 / 255.0;
@@ -614,6 +620,16 @@ void ViewerPreferences::setShowGnomeTopBar(bool value)
 
     storeValue(showGnomeTopBarKey, value);
     emit showGnomeTopBarChanged();
+}
+
+void ViewerPreferences::setTouchpadScrollZooms(bool value)
+{
+    if (touchpadScrollZooms() == value) {
+        return;
+    }
+
+    storeValue(touchpadScrollZoomsKey, value);
+    emit touchpadScrollZoomsChanged();
 }
 
 void ViewerPreferences::setFullscreenBackgroundOpacity(qreal value)

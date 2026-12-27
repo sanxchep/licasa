@@ -619,6 +619,8 @@ set(LICASA_APPLICATION_SOURCES
         src/platform/first_fullscreen_frame.h
         src/platform/resting_pointer.cpp
         src/platform/resting_pointer.h
+        src/platform/touchpad_pinch.cpp
+        src/platform/touchpad_pinch.h
         src/platform/wayland_resize_guard.cpp
         src/platform/wayland_resize_guard.h
         src/media/photo_asset_probe.cpp
@@ -760,6 +762,7 @@ function(licasa_add_qml target_name)
             qml/ViewerTemporalControls.qml
             qml/WindowedMoveController.qml
             qml/WindowedZoomController.qml
+            qml/TouchpadController.qml
             qml/components/HeaderButton.qml
             qml/components/ExportChoice.qml
             qml/components/ExportNumber.qml

@@ -155,6 +155,16 @@ class BackgroundModeTests final : public QObject {
         QCOMPARE(opacityChanged.size(), 0);
     }
 
+    void touchpadScrollChoiceIsKept()
+    {
+        Licasa::ViewerPreferences preferences;
+        QSignalSpy changed(&preferences, &Licasa::ViewerPreferences::touchpadScrollZoomsChanged);
+        QVERIFY(preferences.touchpadScrollZooms());
+        preferences.setTouchpadScrollZooms(false);
+        QCOMPARE(changed.size(), 1);
+        QVERIFY(!Licasa::ViewerPreferences().touchpadScrollZooms());
+    }
+
     void gnomeTopBarWriteFailureReportsDiagnostic()
     {
         const QString path = QSettings().fileName();

@@ -1,6 +1,7 @@
 #include "platform/native_window_ops.h"
 #include "platform/first_fullscreen_frame.h"
 #include "platform/resting_pointer.h"
+#include "platform/touchpad_pinch.h"
 #include "platform/wayland_resize_guard.h"
 
 #include <QCursor>
@@ -150,6 +151,8 @@ bool NativeWindowOps::showWindow(QObject* windowObject, bool fullScreen, bool sh
         return false;
     }
 
+    // Before RestingPointer, which has to see a gesture first.
+    watchPinch(window);
     if (gnomeWayland()) {
         if (!gnomeWindowStates_.contains(window)) {
             window->installEventFilter(this);
@@ -171,6 +174,19 @@ bool NativeWindowOps::showWindow(QObject* windowObject, bool fullScreen, bool sh
         window->showNormal();
     }
     return true;
+}
+
+void NativeWindowOps::watchPinch(QQuickWindow* window)
+{
+    if (window->findChild<TouchpadPinch*>(QString(), Qt::FindDirectChildrenOnly)) {
+        return;
+    }
+    auto* pinch = new TouchpadPinch(window);
+    connect(pinch, &TouchpadPinch::pinched, this,
+            [this, window](QPointF position, qreal factor, bool started) {
+                emit touchpadPinched(window, position, factor, started);
+            });
+    window->installEventFilter(pinch);
 }
 
 void NativeWindowOps::applyGnomeWindowState(QQuickWindow* window)
@@ -401,7 +417,7 @@ bool NativeWindowOps::setWindowInputRectangle(QObject* windowObject, int x, int 
 #endif
 }
 
-bool NativeWindowOps::beginGestureWindows(QObject* exactObject, QObject* gestureObject) const
+bool NativeWindowOps::beginGestureWindows(QObject* exactObject, QObject* gestureObject)
 {
 #if defined(LICASA_USE_X11_POINTER_QUERY) && defined(LICASA_HAVE_X11_SHAPE)
     auto* exact = qobject_cast<QQuickWindow*>(exactObject);
@@ -410,6 +426,7 @@ bool NativeWindowOps::beginGestureWindows(QObject* exactObject, QObject* gesture
     if (!exact || !gesture || !display) {
         return false;
     }
+    watchPinch(gesture);
     const ::Window exactId = static_cast<::Window>(exact->winId());
     const ::Window gestureId = static_cast<::Window>(gesture->winId());
     const Atom opacity = XInternAtom(display, "_NET_WM_WINDOW_OPACITY", False);

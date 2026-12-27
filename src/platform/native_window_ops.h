@@ -2,6 +2,7 @@
 
 #include <QHash>
 #include <QObject>
+#include <QPointF>
 #include <QRect>
 #include <QVariantMap>
 
@@ -36,7 +37,7 @@ class NativeWindowOps final : public QObject {
     Q_INVOKABLE bool gestureWindowSupported() const;
     Q_INVOKABLE bool setWindowInputRectangle(QObject* windowObject, int x, int y, int width,
                                              int height) const;
-    Q_INVOKABLE bool beginGestureWindows(QObject* exactObject, QObject* gestureObject) const;
+    Q_INVOKABLE bool beginGestureWindows(QObject* exactObject, QObject* gestureObject);
     Q_INVOKABLE bool endGestureWindows(QObject* gestureObject, QObject* exactObject) const;
     Q_INVOKABLE bool requestWindowFrame(QObject* windowObject) const;
     Q_INVOKABLE void traceZoom(const QString& phase, qreal scale) const;
@@ -47,6 +48,7 @@ class NativeWindowOps final : public QObject {
   signals:
     void screensChanged();
     void fullscreenMaximizationChanged(QObject* window, bool maximized);
+    void touchpadPinched(QObject* window, QPointF position, qreal factor, bool started);
 
   private:
     struct GnomeWindowState {
@@ -58,6 +60,7 @@ class NativeWindowOps final : public QObject {
     };
 
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void watchPinch(QQuickWindow* window);
     void applyGnomeWindowState(QQuickWindow* window);
     const FullscreenPlatform fullscreenPlatform_;
     QHash<QQuickWindow*, GnomeWindowState> gnomeWindowStates_;

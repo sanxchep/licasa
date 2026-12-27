@@ -22,6 +22,7 @@ Item {
     property bool launcherBlocked: false
     readonly property bool panelVisible: panelOpen || panel.revealProgress > 0.001
     property bool startInFullscreenEnabled: true
+    property bool touchpadScrollZoomsEnabled: true
     property var backgroundModeManager: null
     property var languageManager: null
     property string appVersion: ""
@@ -56,6 +57,7 @@ Item {
     signal infoOverlayChanged(bool enabled)
     signal smoothMotionChanged(bool enabled)
     signal startInFullscreenChanged(bool enabled)
+    signal touchpadScrollZoomsChanged(bool enabled)
     signal showGnomeTopBarRequested(bool checked)
     signal fullscreenBackgroundOpacityRequested(real value)
     signal transparencyCheckerboardChanged(bool enabled)

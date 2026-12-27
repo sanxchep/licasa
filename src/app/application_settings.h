@@ -52,6 +52,8 @@ class ViewerPreferences final : public QObject {
                    startInFullscreenChanged)
     Q_PROPERTY(bool showGnomeTopBar READ showGnomeTopBar WRITE setShowGnomeTopBar NOTIFY
                    showGnomeTopBarChanged)
+    Q_PROPERTY(bool touchpadScrollZooms READ touchpadScrollZooms WRITE setTouchpadScrollZooms NOTIFY
+                   touchpadScrollZoomsChanged)
     Q_PROPERTY(qreal fullscreenBackgroundOpacity READ fullscreenBackgroundOpacity WRITE
                    setFullscreenBackgroundOpacity NOTIFY fullscreenBackgroundOpacityChanged)
     Q_PROPERTY(bool transparencyCheckerboardEnabled READ transparencyCheckerboardEnabled WRITE
@@ -94,6 +96,7 @@ class ViewerPreferences final : public QObject {
 
     bool startInFullscreen() const;
     bool showGnomeTopBar() const;
+    bool touchpadScrollZooms() const;
     qreal fullscreenBackgroundOpacity() const;
     bool transparencyCheckerboardEnabled() const;
     qreal transparencyCheckerboardOpacity() const;
@@ -117,6 +120,7 @@ class ViewerPreferences final : public QObject {
   public slots:
     void setStartInFullscreen(bool value);
     void setShowGnomeTopBar(bool value);
+    void setTouchpadScrollZooms(bool value);
     void setFullscreenBackgroundOpacity(qreal value);
     void setTransparencyCheckerboardEnabled(bool value);
     void setTransparencyCheckerboardOpacity(qreal value);
@@ -136,6 +140,7 @@ class ViewerPreferences final : public QObject {
   signals:
     void startInFullscreenChanged();
     void showGnomeTopBarChanged();
+    void touchpadScrollZoomsChanged();
     void fullscreenBackgroundOpacityChanged();
     void transparencyCheckerboardEnabledChanged();
     void transparencyCheckerboardOpacityChanged();
