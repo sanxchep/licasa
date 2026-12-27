@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 
 from package_deb import REQUIRED_FEATURES, cache_value
-from reproducible_build import compile_command
+from reproducible_build import compile_command, reproducible_environment
 from source_cache import add_source_arguments, fetch_archive
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -174,6 +174,7 @@ def main():
     sources = {module: unpack(archive, qt_work) for module, archive in archives.items()}
     patch_qt_module(sources["qtbase"], "qt-6.4.2-xbm-split-token.patch")
     patch_qt_module(sources["qtsvg"], "qt-6.4.2-svg-inline-base64.patch")
+    patch_qt_module(sources["qtdeclarative"], "qt-6.4.2-qmlcachegen-declaration-order.patch")
     ffmpeg_source = unpack(ffmpeg_archive, qt_work)
     ffmpeg_build = work / "build-ffmpeg"
     ffmpeg_build.mkdir(exist_ok=True)
@@ -186,7 +187,7 @@ def main():
     run("make", f"-j{jobs}", cwd=ffmpeg_build)
     run("make", "install", cwd=ffmpeg_build)
 
-    environment = runtime_environment(work)
+    environment = reproducible_environment(runtime_environment(work))
     build_qt(sources, qt_work, qt_prefix, python, dep_args, jobs, environment)
     ffmpeg_qt_build = qt_work / "qt-ffmpeg-build-release"
     run(python, "tools/build_qt_ffmpeg.py", "--work-dir", qt_work, "--qt-prefix", qt_prefix,

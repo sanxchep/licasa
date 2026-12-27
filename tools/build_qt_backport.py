@@ -83,7 +83,10 @@ def main():
         qt_prefix = args.qt_prefix.resolve(strict=True)
         command.append(f"-DCMAKE_PREFIX_PATH={qt_prefix}")
         # The unpacked qsb executable needs its matching ShaderTools library.
-        library_dirs = [qt_prefix / "lib", *sorted((qt_prefix / "lib").glob("*-linux-gnu"))]
+        # The build tree comes first: qmlcachegen must load the patched libraries
+        # built here, not older ones a reused prefix may still hold.
+        library_dirs = [build / "lib", qt_prefix / "lib",
+                        *sorted((qt_prefix / "lib").glob("*-linux-gnu"))]
         env["LD_LIBRARY_PATH"] = os.pathsep.join(map(str, library_dirs))
     subprocess.run(command, env=env, check=True)
     if configured_qt_version((build / "CMakeCache.txt").read_text()) != spec["version"]:

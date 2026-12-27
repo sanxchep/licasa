@@ -16,6 +16,8 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+import build_appimage
+import build_qt_backport
 from build_ci_packages import command_for
 from check_package_report import check_report
 import package_arch
@@ -203,14 +205,69 @@ class ReproducibleBuildTests(unittest.TestCase):
             self.assertIsNone(source_date_epoch())
             self.assertEqual(compile_command(*build), ["cmake", "--build", str(self.root)])
             self.assertEqual(dependency_environment()["SOURCE_DATE_EPOCH"], "")
+            os.environ.pop("QT_HASH_SEED", None)
+            self.assertNotIn("QT_HASH_SEED", dependency_environment())
         with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "1700000000"}):
             self.assertEqual(compile_command(*build),
                              ["setarch", platform.machine(), "-R", "cmake", "--build", str(self.root)])
             # Cached dependencies outlive the commit that built them.
             self.assertEqual(dependency_environment()["SOURCE_DATE_EPOCH"], str(DEPENDENCY_EPOCH))
+            # qsb writes shader variants in hash order.
+            self.assertEqual(dependency_environment()["QT_HASH_SEED"], "0")
         with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "yesterday"}), \
                 self.assertRaisesRegex(ValueError, "whole seconds"):
             compile_command(*build)
+
+    def test_portable_qt_gets_the_stable_generator_and_a_fixed_hash_seed(self):
+        patched, environments = [], []
+        arguments = ["build_appimage", "--work-dir", str(self.root / "work"),
+                     "--output-dir", str(self.root / "output")]
+        with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "1700000000"}), \
+                patch.object(sys, "argv", arguments), \
+                patch.object(platform, "freedesktop_os_release",
+                             return_value={"ID": "ubuntu", "VERSION_ID": "22.04"}), \
+                patch.object(platform, "machine", return_value="x86_64"), \
+                patch.object(os, "confstr", return_value="glibc 2.35"), \
+                patch.object(build_appimage, "fetch_archive",
+                             lambda directory, url, *_, **__: directory / url.rsplit("/", 1)[1]), \
+                patch.object(build_appimage, "unpack",
+                             lambda archive, directory: directory / archive.name), \
+                patch.object(build_appimage, "patch_qt_module",
+                             lambda source, name: patched.append((source.name.split("-")[0], name))), \
+                patch.object(build_appimage, "run", lambda *_, **__: None), \
+                patch.object(build_appimage, "build_qt",
+                             lambda *values: environments.append(values[-1])), \
+                patch.object(build_appimage, "build_application", lambda *_, **__: None):
+            build_appimage.main()
+        self.assertIn(("qtdeclarative", "qt-6.4.2-qmlcachegen-declaration-order.patch"), patched)
+        self.assertTrue((ROOT / "packaging/patches" / patched[-1][1]).is_file())
+        self.assertEqual(environments[0]["QT_HASH_SEED"], "0")
+
+    def test_module_build_loads_the_libraries_it_has_just_built(self):
+        work, prefix = self.root.resolve() / "qt", self.root.resolve() / "qt-sdk"
+        build = work / "qt-backport-build"
+        for directory in (work / "qtdeclarative-everywhere-src-6.4.2/LICENSES",
+                          build / "lib", prefix / "lib"):
+            directory.mkdir(parents=True)
+        (build / "CMakeCache.txt").write_text("")
+        (build / "lib/libQt6Quick.so.6.4.2").write_bytes(b"quick")
+        searched = []
+
+        def run(command, *, env=None, **_):
+            if env is not None:
+                searched.append(env["LD_LIBRARY_PATH"].split(os.pathsep))
+            return subprocess.CompletedProcess(command, 0)
+
+        arguments = ["build_qt_backport", "--work-dir", str(work), "--qt-prefix", str(prefix)]
+        with patch.object(sys, "argv", arguments), \
+                patch.object(build_qt_backport, "fetch_archive", lambda *_, **__: None), \
+                patch.object(build_qt_backport, "configured_qt_version", lambda _: "6.4.2"), \
+                patch.object(build_qt_backport.subprocess, "run", run), \
+                redirect_stdout(io.StringIO()):
+            build_qt_backport.main()
+        # An older QML compiler in a reused prefix must not stand in for the new one.
+        self.assertEqual([entries[:2] for entries in searched],
+                         [[str(build / "lib"), str(prefix / "lib")]] * 2)
 
     def test_dated_package_containers_receive_the_date_and_may_run_setarch(self):
         for target in ("ubuntu-24.04", "debian-13"):
