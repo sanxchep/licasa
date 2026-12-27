@@ -18,9 +18,6 @@ ROOT = Path(__file__).resolve().parents[1]
 # AVIF_PACKAGE_AUTOMATION_V1
 # APNG_STAGE3_PACKAGE_AUTOMATION_V1
 # HEIF_SEQUENCE_STAGE3_PACKAGE_AUTOMATION_V1
-# AVIF package qualification deliberately reuses the already-pinned public
-# corpus. The source cache is copied to temporary storage before the offline
-# verifier runs because fetch_avif_corpus.py republishes sources.json.
 VENDOR_SAMPLES = {
     "iphone15pro.heic": (
         "https://dl.photoprism.app/samples/Brands/Apple/Apple%20iPhone%2015%20Pro/iphone_15_pro.heic",
@@ -31,23 +28,13 @@ VENDOR_SAMPLES = {
 }
 
 
-def run_animation_probe(prefix, sample_path, *, env, timeout, forced_format=None):
-    probe_binary = prefix / "bin/licasa_animation_probe"
-    if not probe_binary.is_file():
-        raise RuntimeError(f"installed animation probe is missing: {probe_binary}")
-
-    command = [str(probe_binary), str(sample_path)]
-    if forced_format is not None:
-        command.append(forced_format)
-    completed = subprocess.run(
-        command, env=env, capture_output=True, text=True, check=True, timeout=timeout
-    )
-    # Read the final line from stdout, falling back only when stdout is blank.
-    output = completed.stdout.strip() or completed.stderr.strip()
-    return json.loads(output.splitlines()[-1])
+def require(condition, *detail):
+    """A qualification gate. Unlike `assert`, it also runs under `python -O`."""
+    if not condition:
+        raise AssertionError(*detail)
 
 
-def main():
+def parse_arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prefix", type=Path)
     parser.add_argument("--vendor-cache", type=Path, required=True)
@@ -78,16 +65,13 @@ def main():
         type=Path,
         help="qualify an installed HEIF image-sequence reader with a pinned external fixture",
     )
-    args = parser.parse_args()
-    # A failed rerun must not leave an earlier successful qualification receipt.
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text("{}\n")
-    prefix = args.prefix.resolve(strict=True)
-    cache = args.vendor_cache.resolve()
-    cache.mkdir(parents=True, exist_ok=True)
-    heif_sequence_path = (
-        args.heif_sequence.resolve(strict=True) if args.heif_sequence else None
-    )
+    return parser, parser.parse_args()
+
+
+# Fixtures and inputs.
+
+def fetch_vendor_samples(cache):
+    """Download the public camera samples once and verify their digests on every run."""
     sources = {}
     for name, (url, digest) in VENDOR_SAMPLES.items():
         path = cache / name
@@ -100,749 +84,498 @@ def main():
         if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise RuntimeError(f"Sample checksum mismatch: {path}")
         sources[name] = {"url": url, "sha256": digest, "provenance": "PhotoPrism public camera-test samples"}
-    samples = list((ROOT / "tests/test-assets/modern/heif").rglob("*.heic")) + [cache / n for n in VENDOR_SAMPLES]
+    return sources
+
+
+def still_samples(args, cache):
+    """Return the fixtures for the requested readers and the provenance of any camera RAW."""
+    assets = ROOT / "tests/test-assets"
+    samples = list((assets / "modern/heif").rglob("*.heic")) + [cache / n for n in VENDOR_SAMPLES]
     if args.jxl:
-        samples += list((ROOT / "tests/test-assets/modern/jxl").rglob("*.jxl"))
+        samples += list((assets / "modern/jxl").rglob("*.jxl"))
     if args.jp2:
         samples += [
-            ROOT / "tests/test-assets/formats/additional-probes/jpeg-2000.jp2",
-            ROOT / "tests/test-assets/formats/additional-probes/jpeg-2000-codestream.j2k",
+            assets / "formats/additional-probes/jpeg-2000.jp2",
+            assets / "formats/additional-probes/jpeg-2000-codestream.j2k",
         ]
+    raw_sources = {}
     if args.raw:
-        raw_paths, raw_sources = fetch_raw_samples(cache / "raw", check_only=True, verbose=False)
-        for source, path in zip(raw_sources, raw_paths, strict=True):
-            sources[path.name] = source
+        raw_paths, raw_provenance = fetch_raw_samples(cache / "raw", check_only=True, verbose=False)
+        for source, path in zip(raw_provenance, raw_paths, strict=True):
+            raw_sources[path.name] = source
             samples.append(path)
-        samples += list((ROOT / "tests/test-assets/modern/raw").glob("*.dng"))
+        samples += list((assets / "modern/raw").glob("*.dng"))
+    return samples, raw_sources
 
-    apng_sample_paths = []
-    apng_animation_path = None
-    apng_static_png = None
-    if args.apng:
-        apng_dir = ROOT / "tests/test-assets/animated/apng"
-        apng_sample_paths = sorted(apng_dir.glob("*.apng"))
-        if not apng_sample_paths:
-            raise RuntimeError(
-                f"APNG package qualification has no fixtures under {apng_dir}"
-            )
-        apng_animation_path = apng_dir / "hd-transparent-1280x720.apng"
-        if not apng_animation_path.is_file():
-            raise RuntimeError(
-                f"APNG package qualification requires {apng_animation_path}"
-            )
-        apng_static_png = (
-            ROOT / "tests/test-assets/formats/core-matrix/png/full-hd-1920x1080.png"
+
+def apng_fixtures():
+    """Return every APNG fixture, the animated one to probe and a plain PNG."""
+    apng_dir = ROOT / "tests/test-assets/animated/apng"
+    samples = sorted(apng_dir.glob("*.apng"))
+    if not samples:
+        raise RuntimeError(f"APNG package qualification has no fixtures under {apng_dir}")
+    animation = apng_dir / "hd-transparent-1280x720.apng"
+    if not animation.is_file():
+        raise RuntimeError(f"APNG package qualification requires {animation}")
+    static_png = ROOT / "tests/test-assets/formats/core-matrix/png/full-hd-1920x1080.png"
+    if not static_png.is_file():
+        raise RuntimeError(f"APNG package qualification requires static PNG fixture {static_png}")
+    return samples, animation, static_png
+
+
+def avif_fixtures(corpus):
+    """Return the representative AVIF stills and the reference PNG from the pinned corpus."""
+    samples = [
+        corpus / "link-u-avif-sample-images/kimono.avif",
+        corpus / "link-u-avif-sample-images/kimono.crop.avif",
+        corpus / "libavif-v1.4.2/tests/data/draw_points_idat_progressive.avif",
+    ]
+    reference_png = corpus / "link-u-avif-sample-images/kimono.png"
+    required = [
+        corpus / "sources.json",
+        ROOT / "tools/fetch_avif_corpus.py",
+        ROOT / "tests/test-assets/modern/avif/external-sources.json",
+        reference_png,
+        *samples,
+    ]
+    missing = [str(path) for path in required if not path.exists()]
+    if missing:
+        raise RuntimeError(
+            "AVIF package qualification requires the verified public corpus; missing: " + ", ".join(missing)
         )
-        if not apng_static_png.is_file():
-            raise RuntimeError(
-                f"APNG package qualification requires static PNG fixture {apng_static_png}"
-            )
-        samples += apng_sample_paths
+    return samples, reference_png
 
-    avif_corpus = ROOT / "build/deps/avif-samples"
-    avif_sample_paths = []
-    avif_reference_png = None
-    avif_animation_path = None
-    avif_animation_fixture = None
-    if args.avif_animation and not args.avif:
-        parser.error("--avif-animation requires --avif")
-    if args.avif:
-        avif_sample_paths = [
-            avif_corpus / "link-u-avif-sample-images/kimono.avif",
-            avif_corpus / "link-u-avif-sample-images/kimono.crop.avif",
-            avif_corpus / "libavif-v1.4.2/tests/data/draw_points_idat_progressive.avif",
-        ]
-        avif_reference_png = (
-            avif_corpus / "link-u-avif-sample-images/kimono.png"
+
+def avif_animation_fixture():
+    """Return the pinned 4K animation and its description."""
+    animation_dir = ROOT / "build/deps/avif-animation-large"
+    animation = animation_dir / "avif-4k-8f-10fps.avif"
+    fixture_path = animation_dir / "fixture.json"
+    if not animation.is_file() or not fixture_path.is_file():
+        raise RuntimeError(
+            "AVIF animation qualification requires the pinned 4K fixture "
+            "and fixture.json under build/deps/avif-animation-large"
         )
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    digest = hashlib.sha256(animation.read_bytes()).hexdigest()
+    if digest != fixture["sha256"]:
+        raise RuntimeError(f"Animated AVIF fixture checksum mismatch: {digest}")
+    require(fixture["width"] == 3840)
+    require(fixture["height"] == 2160)
+    require(fixture["frames"] == 8)
+    return animation, fixture
 
-        required = [
-            avif_corpus / "sources.json",
-            ROOT / "tools/fetch_avif_corpus.py",
-            ROOT / "tests/test-assets/modern/avif/external-sources.json",
-            avif_reference_png,
-            *avif_sample_paths,
-        ]
-        missing = [str(path) for path in required if not path.exists()]
-        if missing:
-            raise RuntimeError(
-                "AVIF package qualification requires the verified public corpus; "
-                "missing: " + ", ".join(missing)
-            )
 
-        samples += avif_sample_paths
+def verify_avif_corpus(corpus, scratch):
+    """Run the corpus verifier offline on a copy and return its evidence.
 
-        if args.avif_animation:
-            animation_dir = ROOT / "build/deps/avif-animation-large"
-            avif_animation_path = animation_dir / "avif-4k-8f-10fps.avif"
-            fixture_path = animation_dir / "fixture.json"
-            if not avif_animation_path.is_file() or not fixture_path.is_file():
-                raise RuntimeError(
-                    "AVIF animation qualification requires the pinned 4K fixture "
-                    "and fixture.json under build/deps/avif-animation-large"
-                )
-            avif_animation_fixture = json.loads(
-                fixture_path.read_text(encoding="utf-8")
-            )
-            digest = hashlib.sha256(avif_animation_path.read_bytes()).hexdigest()
-            if digest != avif_animation_fixture["sha256"]:
-                raise RuntimeError(
-                    f"Animated AVIF fixture checksum mismatch: {digest}"
-                )
-            if not (avif_animation_fixture["width"] == 3840):
-                raise AssertionError
-            if not (avif_animation_fixture["height"] == 2160):
-                raise AssertionError
-            if not (avif_animation_fixture["frames"] == 8):
-                raise AssertionError
+    The corpus is a read-only input in the container, and fetch_avif_corpus.py rewrites
+    sources.json even with --offline, so the verifier gets an exact temporary copy.
+    """
+    verified_copy = scratch / "verified-avif-corpus"
+    shutil.copytree(corpus, verified_copy, symlinks=True)
+    verified = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "tools/fetch_avif_corpus.py"),
+            "--manifest",
+            str(ROOT / "tests/test-assets/modern/avif/external-sources.json"),
+            "--output",
+            str(verified_copy),
+            "--offline",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return {
+        "corpus_provenance": json.loads((verified_copy / "sources.json").read_text(encoding="utf-8")),
+        "corpus_offline_verifier_stdout": verified.stdout,
+    }
 
-    avif_provenance = None
-    avif_verifier_output = ""
-    avif_lazy_png = None
-    avif_animation_probe = None
 
-    apng_animation_probe = None
-    apng_static_png_probe = None
-    apng_png_extension_probe = None
+# Installed programs.
 
-    heif_sequence_probe = None
+def package_environment(config_home):
+    """The caller's environment without developer libraries, with hostile allocation overrides."""
+    env = dict(os.environ)
+    env.pop("QT_PLUGIN_PATH", None)
+    env.pop("LD_LIBRARY_PATH", None)
+    env.update(QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=config_home,
+               QT_IMAGEIO_MAXALLOC="0", LIBHEIF_SECURITY_LIMITS="off")
+    return env
 
-    with tempfile.TemporaryDirectory(prefix="licasa-package-smoke-") as temporary:
-        temporary_path = Path(temporary)
 
-        if args.avif:
-            # Preserve the qualification input as read-only in the container.
-            # fetch_avif_corpus.py writes deterministic sources.json even in
-            # --offline mode, so verify an exact temporary copy instead.
-            verified_avif = temporary_path / "verified-avif-corpus"
-            shutil.copytree(avif_corpus, verified_avif, symlinks=True)
+def run_diagnostics(prefix, mode, megapixels, paths, *, env, timeout):
+    completed = subprocess.run(
+        [str(prefix / "bin/licasa_diagnostics"), mode, "--megapixels", str(megapixels), *map(str, paths)],
+        env=env, capture_output=True, text=True, check=True, timeout=timeout
+    )
+    return json.loads(completed.stdout)
 
-            verified = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "tools/fetch_avif_corpus.py"),
-                    "--manifest",
-                    str(ROOT / "tests/test-assets/modern/avif/external-sources.json"),
-                    "--output",
-                    str(verified_avif),
-                    "--offline",
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=30,
-            )
-            avif_verifier_output = verified.stdout
-            avif_provenance = json.loads(
-                (verified_avif / "sources.json").read_text(encoding="utf-8")
-            )
 
-        env = dict(os.environ)
-        env.pop("QT_PLUGIN_PATH", None)
-        env.pop("LD_LIBRARY_PATH", None)
-        env.update(QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=temporary,
-                   QT_IMAGEIO_MAXALLOC="0", LIBHEIF_SECURITY_LIMITS="off")
+def run_animation_probe(prefix, sample_path, *, env, timeout, forced_format=None):
+    probe_binary = prefix / "bin/licasa_animation_probe"
+    if not probe_binary.is_file():
+        raise RuntimeError(f"installed animation probe is missing: {probe_binary}")
 
-        if heif_sequence_path:
-            heif_sequence_probe = run_animation_probe(
-                prefix, heif_sequence_path, env=env, timeout=120, forced_format="heics"
-            )
+    command = [str(probe_binary), str(sample_path)]
+    if forced_format is not None:
+        command.append(forced_format)
+    completed = subprocess.run(
+        command, env=env, capture_output=True, text=True, check=True, timeout=timeout
+    )
+    # Read the final line from stdout, falling back only when stdout is blank.
+    output = completed.stdout.strip() or completed.stderr.strip()
+    return json.loads(output.splitlines()[-1])
 
-            if not (heif_sequence_probe["ok"]):
-                raise AssertionError(heif_sequence_probe)
-            if not (heif_sequence_probe["forced_format"] == "heics"):
-                raise AssertionError(heif_sequence_probe)
-            if not (heif_sequence_probe["format"] == "heics"):
-                raise AssertionError(heif_sequence_probe)
-            if not (heif_sequence_probe["animation"] is True):
-                raise AssertionError(heif_sequence_probe)
-            if not (heif_sequence_probe["frames_initial"] == 0):
-                raise AssertionError(heif_sequence_probe)
-            if not (heif_sequence_probe["streaming_count_discovery"] is True):
-                raise AssertionError(heif_sequence_probe)
-            if not (heif_sequence_probe["frames"] == 120):
-                raise AssertionError(heif_sequence_probe)
-            if not (heif_sequence_probe["loop_count"] == 0):
-                raise AssertionError(heif_sequence_probe)
-            if not (heif_sequence_probe["declared_width"] == 256):
-                raise AssertionError(heif_sequence_probe)
-            if not (heif_sequence_probe["declared_height"] == 144):
-                raise AssertionError(heif_sequence_probe)
-            if not ("heics" in heif_sequence_probe["read_formats"]):
-                raise AssertionError(heif_sequence_probe)
-            if not ("heifs" in heif_sequence_probe["read_formats"]):
-                raise AssertionError(heif_sequence_probe)
-            if not ("image/heic-sequence" in heif_sequence_probe["read_mime_types"]):
-                raise AssertionError(heif_sequence_probe)
-            if not ("image/heif-sequence" in heif_sequence_probe["read_mime_types"]):
-                raise AssertionError(heif_sequence_probe)
-            if not ("libheif 1.23.7" in heif_sequence_probe["decoder_backend"]):
-                raise AssertionError(heif_sequence_probe)
-            if not ("libde265" in heif_sequence_probe["decoder_backend"]):
-                raise AssertionError(heif_sequence_probe)
-            if not ("heif image sequence" in heif_sequence_probe["preview_path"].lower()):
-                raise AssertionError(heif_sequence_probe)
 
-            checks = heif_sequence_probe["frame_checks"]
-            if not ([row["requested"] for row in checks] == [0, 60, 119]):
-                raise AssertionError(checks)
-            for row in checks:
-                if not (row["jumped"] and row["decoded"]):
-                    raise AssertionError(row)
-                if not (row["current"] == row["requested"]):
-                    raise AssertionError(row)
-                if not (row["width"] == 256 and row["height"] == 144):
-                    raise AssertionError(row)
-                if not (10 <= row["delay_ms"] <= 60000):
-                    raise AssertionError(row)
+# Animation contracts.
 
-            back = heif_sequence_probe["seek_back_to_zero"]
-            if not (back["jumped"] and back["decoded"] and back["current"] == 0):
-                raise AssertionError(back)
-            if not (int(heif_sequence_probe["native_raster_pixels"]) == 256 * 144):
-                raise AssertionError(heif_sequence_probe)
+def require_frame_seeks(probe, requested, frame_size_ok):
+    """Each requested frame decodes at an acceptable size and delay, then frame 0 again."""
+    checks = probe["frame_checks"]
+    require([row["requested"] for row in checks] == requested, checks)
+    for row in checks:
+        require(row["jumped"] and row["decoded"], row)
+        require(row["current"] == row["requested"], row)
+        require(frame_size_ok(row), row)
+        require(10 <= row["delay_ms"] <= 60000, row)
+    back = probe["seek_back_to_zero"]
+    require(back["jumped"] and back["decoded"] and back["current"] == 0, back)
 
-            mapped = [Path(item) for item in heif_sequence_probe["mapped_codec_libraries"]]
-            if not (any(item.name == "liblicasa_heif.so" for item in mapped)):
-                raise AssertionError(mapped)
-            if not (any(item.name == "libheif.so.1.23.7" for item in mapped)):
-                raise AssertionError(mapped)
-            if not (any(item.name.startswith("libde265.so.") for item in mapped)):
-                raise AssertionError(mapped)
-            for library in mapped:
-                if not (library.resolve(strict=True).is_relative_to(prefix)):
-                    raise AssertionError(f"HEIF sequence codec escaped installed package: {library}")
 
-        if args.avif:
-            # Isolated PNG decode proves discovering image/avif does not eagerly
-            # load libavif/dav1d/libyuv.
-            lazy_completed = subprocess.run(
-                [
-                    str(prefix / "bin/licasa_diagnostics"),
-                    "--formats",
-                    "--megapixels",
-                    "25",
-                    str(avif_reference_png),
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=30,
-            )
-            avif_lazy_png = json.loads(lazy_completed.stdout)
+def require_packaged(libraries, prefix, codec):
+    for library in libraries:
+        require(library.resolve(strict=True).is_relative_to(prefix),
+                f"{codec} escaped installed package: {library}")
 
-            if args.avif_animation:
-                avif_animation_probe = run_animation_probe(
-                    prefix, avif_animation_path, env=env, timeout=90
-                )
 
-                if not (avif_animation_probe["ok"]):
-                    raise AssertionError(avif_animation_probe)
-                if not (avif_animation_probe["format"] == "avif"):
-                    raise AssertionError(avif_animation_probe)
-                if not (avif_animation_probe["animation"] is True):
-                    raise AssertionError(avif_animation_probe)
-                if not (avif_animation_probe["frames"] == avif_animation_fixture["frames"]):
-                    raise AssertionError(avif_animation_probe)
-                if not (avif_animation_probe["declared_width"] == avif_animation_fixture["width"]):
-                    raise AssertionError(avif_animation_probe)
-                if not (avif_animation_probe["declared_height"] == avif_animation_fixture["height"]):
-                    raise AssertionError(avif_animation_probe)
-                if not ("avif" in avif_animation_probe["read_formats"]):
-                    raise AssertionError(avif_animation_probe)
-                if not ("image/avif" in avif_animation_probe["read_mime_types"]):
-                    raise AssertionError(avif_animation_probe)
-                if not (avif_animation_probe["can_read_after_last"] is False):
-                    raise AssertionError(avif_animation_probe)
+def probe_heif_sequence(prefix, sample, env):
+    probe = run_animation_probe(prefix, sample, env=env, timeout=120, forced_format="heics")
+    require(probe["ok"], probe)
+    require(probe["forced_format"] == "heics", probe)
+    require(probe["format"] == "heics", probe)
+    require(probe["animation"] is True, probe)
+    require(probe["frames_initial"] == 0, probe)
+    require(probe["streaming_count_discovery"] is True, probe)
+    require(probe["frames"] == 120, probe)
+    require(probe["loop_count"] == 0, probe)
+    require(probe["declared_width"] == 256, probe)
+    require(probe["declared_height"] == 144, probe)
+    require("heics" in probe["read_formats"], probe)
+    require("heifs" in probe["read_formats"], probe)
+    require("image/heic-sequence" in probe["read_mime_types"], probe)
+    require("image/heif-sequence" in probe["read_mime_types"], probe)
+    require("libheif 1.23.7" in probe["decoder_backend"], probe)
+    require("libde265" in probe["decoder_backend"], probe)
+    require("heif image sequence" in probe["preview_path"].lower(), probe)
+    require_frame_seeks(probe, [0, 60, 119], lambda row: row["width"] == 256 and row["height"] == 144)
+    require(int(probe["native_raster_pixels"]) == 256 * 144, probe)
 
-                checks = avif_animation_probe["frame_checks"]
-                if not ([row["requested"] for row in checks] == [0, 4, 7]):
-                    raise AssertionError(checks)
-                for row in checks:
-                    if not (row["jumped"] and row["decoded"]):
-                        raise AssertionError(row)
-                    if not (row["current"] == row["requested"]):
-                        raise AssertionError(row)
-                    if not (row["width"] == avif_animation_fixture["width"]):
-                        raise AssertionError(row)
-                    if not (row["height"] == avif_animation_fixture["height"]):
-                        raise AssertionError(row)
-                    if not (10 <= row["delay_ms"] <= 60000):
-                        raise AssertionError(row)
+    mapped = [Path(item) for item in probe["mapped_codec_libraries"]]
+    require(any(item.name == "liblicasa_heif.so" for item in mapped), mapped)
+    require(any(item.name == "libheif.so.1.23.7" for item in mapped), mapped)
+    require(any(item.name.startswith("libde265.so.") for item in mapped), mapped)
+    require_packaged(mapped, prefix, "HEIF sequence codec")
+    return probe
 
-                back = avif_animation_probe["seek_back_to_zero"]
-                if not (back["jumped"] and back["decoded"] and back["current"] == 0):
-                    raise AssertionError(back)
 
-                native_pixels = int(avif_animation_probe["native_raster_pixels"])
-                if not (native_pixels == (
-                    avif_animation_fixture["width"] *
-                    avif_animation_fixture["height"]
-                )):
-                    raise AssertionError(avif_animation_probe)
+def probe_avif_animation(prefix, sample, fixture, env):
+    probe = run_animation_probe(prefix, sample, env=env, timeout=90)
+    require(probe["ok"], probe)
+    require(probe["format"] == "avif", probe)
+    require(probe["animation"] is True, probe)
+    require(probe["frames"] == fixture["frames"], probe)
+    require(probe["declared_width"] == fixture["width"], probe)
+    require(probe["declared_height"] == fixture["height"], probe)
+    require("avif" in probe["read_formats"], probe)
+    require("image/avif" in probe["read_mime_types"], probe)
+    require(probe["can_read_after_last"] is False, probe)
+    require_frame_seeks(
+        probe, [0, 4, 7],
+        lambda row: row["width"] == fixture["width"] and row["height"] == fixture["height"])
+    require(int(probe["native_raster_pixels"]) == fixture["width"] * fixture["height"], probe)
 
-                mapped = [
-                    Path(item)
-                    for item in avif_animation_probe["mapped_codec_libraries"]
-                ]
-                if not (any("libavif" in item.name for item in mapped)):
-                    raise AssertionError(mapped)
-                if not (any("libdav1d" in item.name for item in mapped)):
-                    raise AssertionError(mapped)
-                if not (any("libyuv" in item.name for item in mapped)):
-                    raise AssertionError(mapped)
-                for library in mapped:
-                    if not (library.resolve(strict=True).is_relative_to(prefix)):
-                        raise AssertionError(f"animated AVIF escaped installed package: {library}")
+    mapped = [Path(item) for item in probe["mapped_codec_libraries"]]
+    require(any("libavif" in item.name for item in mapped), mapped)
+    require(any("libdav1d" in item.name for item in mapped), mapped)
+    require(any("libyuv" in item.name for item in mapped), mapped)
+    require_packaged(mapped, prefix, "animated AVIF")
+    return probe
 
-            lazy_sample = avif_lazy_png["samples"][0]
-            if not (lazy_sample["decoded"] and lazy_sample["format"] == "png"):
-                raise AssertionError(lazy_sample)
 
-            eager_avif_libraries = [
-                library
-                for library in lazy_sample["process"]["mapped_optional_libraries"]
-                if any(
-                    token in Path(library).name
-                    for token in ("libavif", "libdav1d", "libyuv")
-                )
-            ]
-            if not (not eager_avif_libraries):
-                raise AssertionError("ordinary PNG eagerly loaded AVIF native libraries: "
-                f"{eager_avif_libraries}")
+def probe_apng_animation(prefix, sample, env):
+    probe = run_animation_probe(prefix, sample, env=env, timeout=30, forced_format="apng")
+    require(probe["ok"], probe)
+    require(probe["forced_format"] == "apng", probe)
+    require(probe["format"] == "apng", probe)
+    require(probe["animation"] is True, probe)
+    require(probe["frames"] >= 2, probe)
+    require(probe["declared_width"] == 1280, probe)
+    require(probe["declared_height"] == 720, probe)
+    require("apng" in probe["read_formats"], probe)
+    require("image/apng" in probe["read_mime_types"], probe)
+    require(probe["can_read_after_last"] is False, probe)
+    require_frame_seeks(
+        probe, [0, probe["frames"] // 2, probe["frames"] - 1],
+        lambda row: 0 < row["width"] <= 1280 and 0 < row["height"] <= 720)
+    require(0 < int(probe["native_raster_pixels"]) <= 1280 * 720, probe)
 
-        if args.apng:
-            apng_animation_probe = run_animation_probe(
-                prefix, apng_animation_path, env=env, timeout=30, forced_format="apng"
-            )
+    mapped = [Path(item) for item in probe["mapped_codec_libraries"]]
+    backends = [item for item in mapped if "licasa_apng" in item.name]
+    require(backends, mapped)
+    require_packaged(backends, prefix, "APNG backend")
+    return probe
 
-            if not (apng_animation_probe["ok"]):
-                raise AssertionError(apng_animation_probe)
-            if not (apng_animation_probe["forced_format"] == "apng"):
-                raise AssertionError(apng_animation_probe)
-            if not (apng_animation_probe["format"] == "apng"):
-                raise AssertionError(apng_animation_probe)
-            if not (apng_animation_probe["animation"] is True):
-                raise AssertionError(apng_animation_probe)
-            if not (apng_animation_probe["frames"] >= 2):
-                raise AssertionError(apng_animation_probe)
-            if not (apng_animation_probe["declared_width"] == 1280):
-                raise AssertionError(apng_animation_probe)
-            if not (apng_animation_probe["declared_height"] == 720):
-                raise AssertionError(apng_animation_probe)
-            if not ("apng" in apng_animation_probe["read_formats"]):
-                raise AssertionError(apng_animation_probe)
-            if not ("image/apng" in apng_animation_probe["read_mime_types"]):
-                raise AssertionError(apng_animation_probe)
-            if not (apng_animation_probe["can_read_after_last"] is False):
-                raise AssertionError(apng_animation_probe)
 
-            checks = apng_animation_probe["frame_checks"]
-            expected = [
-                0,
-                apng_animation_probe["frames"] // 2,
-                apng_animation_probe["frames"] - 1,
-            ]
-            if not ([row["requested"] for row in checks] == expected):
-                raise AssertionError(checks)
-            for row in checks:
-                if not (row["jumped"] and row["decoded"]):
-                    raise AssertionError(row)
-                if not (row["current"] == row["requested"]):
-                    raise AssertionError(row)
-                if not (0 < row["width"] <= 1280):
-                    raise AssertionError(row)
-                if not (0 < row["height"] <= 720):
-                    raise AssertionError(row)
-                if not (10 <= row["delay_ms"] <= 60000):
-                    raise AssertionError(row)
+# Probes that run before the fixtures are decoded.
 
-            back = apng_animation_probe["seek_back_to_zero"]
-            if not (back["jumped"] and back["decoded"] and back["current"] == 0):
-                raise AssertionError(back)
+def require_lazy_avif(report):
+    """Discovering image/avif for a plain PNG must not load libavif, dav1d or libyuv."""
+    sample = report["samples"][0]
+    require(sample["decoded"] and sample["format"] == "png", sample)
+    eager = [
+        library
+        for library in sample["process"]["mapped_optional_libraries"]
+        if any(token in Path(library).name for token in ("libavif", "libdav1d", "libyuv"))
+    ]
+    require(not eager, f"ordinary PNG eagerly loaded AVIF native libraries: {eager}")
 
-            native_pixels = int(apng_animation_probe["native_raster_pixels"])
-            if not (0 < native_pixels <= 1280 * 720):
-                raise AssertionError(apng_animation_probe)
 
-            mapped = [
-                Path(item)
-                for item in apng_animation_probe["mapped_codec_libraries"]
-            ]
-            apng_backends = [
-                item for item in mapped if "licasa_apng" in item.name
-            ]
-            if not (apng_backends):
-                raise AssertionError(mapped)
-            for library in apng_backends:
-                if not (library.resolve(strict=True).is_relative_to(prefix)):
-                    raise AssertionError(f"APNG backend escaped installed package: {library}")
+def probe_apng(prefix, animation, static_png, scratch, env):
+    """The animation contract, then a plain PNG and an APNG named .png taking the right reader."""
+    animation_probe = probe_apng_animation(prefix, animation, env)
 
-            static_completed = subprocess.run(
-                [
-                    str(prefix / "bin/licasa_diagnostics"),
-                    "--formats",
-                    "--megapixels",
-                    "25",
-                    str(apng_static_png),
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=30,
-            )
-            apng_static_png_probe = json.loads(static_completed.stdout)
-            static_sample = apng_static_png_probe["samples"][0]
-            if not (static_sample["decoded"]):
-                raise AssertionError(static_sample)
-            if not (static_sample["format"] == "png"):
-                raise AssertionError(static_sample)
-            if not (static_sample["animation"] is False):
-                raise AssertionError(static_sample)
+    static_probe = run_diagnostics(prefix, "--formats", 25, [static_png], env=env, timeout=30)
+    sample = static_probe["samples"][0]
+    require(sample["decoded"], sample)
+    require(sample["format"] == "png", sample)
+    require(sample["animation"] is False, sample)
 
-            apng_as_png = temporary_path / "apng-as-png.png"
-            shutil.copyfile(apng_animation_path, apng_as_png)
-            apng_png_completed = subprocess.run(
-                [
-                    str(prefix / "bin/licasa_diagnostics"),
-                    "--formats",
-                    "--megapixels",
-                    "25",
-                    str(apng_as_png),
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=30,
-            )
-            apng_png_extension_probe = json.loads(apng_png_completed.stdout)
-            apng_png_sample = apng_png_extension_probe["samples"][0]
-            if not (apng_png_sample["decoded"]):
-                raise AssertionError(apng_png_sample)
-            if not (apng_png_sample["format"] == "apng"):
-                raise AssertionError(apng_png_sample)
-            if not (apng_png_sample["animation"] is True):
-                raise AssertionError(apng_png_sample)
-            if not (apng_png_sample["frames"] >= 2):
-                raise AssertionError(apng_png_sample)
+    apng_as_png = scratch / "apng-as-png.png"
+    shutil.copyfile(animation, apng_as_png)
+    renamed_probe = run_diagnostics(prefix, "--formats", 25, [apng_as_png], env=env, timeout=30)
+    sample = renamed_probe["samples"][0]
+    require(sample["decoded"], sample)
+    require(sample["format"] == "apng", sample)
+    require(sample["animation"] is True, sample)
+    require(sample["frames"] >= 2, sample)
+    return {
+        "animation_probe": animation_probe,
+        "static_png_fallback_probe": static_probe,
+        "apng_stored_as_png_probe": renamed_probe,
+    }
 
-        completed = subprocess.run([str(prefix / "bin/licasa_diagnostics"), "--formats", "--megapixels", "25",
-                                    *map(str, sorted(samples))], env=env, capture_output=True, text=True,
-                                   check=True, timeout=60)
-        report = json.loads(completed.stdout)
-        admitted = subprocess.run([str(prefix / "bin/licasa_diagnostics"), "--formats", "--megapixels", "100",
-            str(ROOT / "tests/test-assets/modern/heif/single-48mp.heic")],
-            env=env, capture_output=True, text=True, check=True, timeout=60)
-        admitted = json.loads(admitted.stdout)
-        admitted_jxl = None
-        if args.jxl:
-            admitted_jxl = subprocess.run([str(prefix / "bin/licasa_diagnostics"), "--formats", "--megapixels", "100",
-                str(ROOT / "tests/test-assets/modern/jxl/large-48mp.jxl")],
-                env=env, capture_output=True, text=True, check=True, timeout=60)
-            admitted_jxl = json.loads(admitted_jxl.stdout)
-        viewer_env = dict(env, QT_QUICK_BACKEND="software", QSG_RENDER_LOOP="basic")
-        rejected_viewer = subprocess.run([str(prefix / "bin/licasa_diagnostics"), "--viewer", "--megapixels", "25",
-            str(ROOT / "tests/test-assets/modern/heif/single-48mp.heic")],
-            env=viewer_env, capture_output=True, text=True, check=True, timeout=40)
-        rejected_viewer = json.loads(rejected_viewer.stdout)
-    if not (not report["before_decode"]["mapped_optional_libraries"]):
-        raise AssertionError("codec library eagerly loaded")
-    if not (report["qt_allocation_mib"] == 191):
-        raise AssertionError
+
+# The decode report.
+
+def require_registrations(report, prefix, args):
+    """Nothing loads early, and each requested reader is registered and advertised."""
+    require(not report["before_decode"]["mapped_optional_libraries"], "codec library eagerly loaded")
+    require(report["qt_allocation_mib"] == 191)
     desktop = (prefix / "share/applications/licasa.desktop").read_text()
-    advertised = next(line.removeprefix("MimeType=").split(";") for line in desktop.splitlines() if line.startswith("MimeType="))
-    if not (set(advertised) - {""} <= set(report["read_mime_types"])):
-        raise AssertionError("desktop advertises a missing reader")
+    advertised = next(line.removeprefix("MimeType=").split(";")
+                      for line in desktop.splitlines() if line.startswith("MimeType="))
+    require(set(advertised) - {""} <= set(report["read_mime_types"]), "desktop advertises a missing reader")
 
     if args.avif:
-        if not ("avif" in report["read_formats"]):
-            raise AssertionError("installed package does not expose AVIF")
-        if not ("image/avif" in report["read_mime_types"]):
-            raise AssertionError("Qt AVIF plugin does not advertise image/avif")
-        if not ("image/avif" in advertised):
-            raise AssertionError("installed desktop file does not advertise image/avif")
+        require("avif" in report["read_formats"], "installed package does not expose AVIF")
+        require("image/avif" in report["read_mime_types"], "Qt AVIF plugin does not advertise image/avif")
+        require("image/avif" in advertised, "installed desktop file does not advertise image/avif")
 
     if args.jp2:
-        if not ("jp2" in report["read_formats"]):
-            raise AssertionError("installed package does not expose JP2")
+        require("jp2" in report["read_formats"], "installed package does not expose JP2")
         jp2_plugin = prefix / "lib/licasa/plugins/imageformats/liblicasa_jp2_plugin.so"
-        if not (jp2_plugin.is_file()):
-            raise AssertionError(jp2_plugin)
+        require(jp2_plugin.is_file(), jp2_plugin)
 
     if args.apng:
-        if not ("apng" in report["read_formats"]):
-            raise AssertionError("installed package does not expose APNG")
-        if not ("image/apng" in report["read_mime_types"]):
-            raise AssertionError("Qt APNG plugin does not advertise image/apng")
-        if not ("image/apng" in advertised):
-            raise AssertionError("installed desktop file does not advertise qualified image/apng support")
+        require("apng" in report["read_formats"], "installed package does not expose APNG")
+        require("image/apng" in report["read_mime_types"], "Qt APNG plugin does not advertise image/apng")
+        require("image/apng" in advertised,
+                "installed desktop file does not advertise qualified image/apng support")
 
-    if heif_sequence_path:
-        if not ("heics" in report["read_formats"]):
-            raise AssertionError("installed package does not expose HEIC sequences")
-        if not ("heifs" in report["read_formats"]):
-            raise AssertionError("installed package does not expose HEIF sequences")
-        if not ("image/heic-sequence" in report["read_mime_types"]):
-            raise AssertionError("Qt HEIF plugin does not advertise image/heic-sequence")
-        if not ("image/heif-sequence" in report["read_mime_types"]):
-            raise AssertionError("Qt HEIF plugin does not advertise image/heif-sequence")
-        if not ("image/heic-sequence" in advertised):
-            raise AssertionError("desktop file does not advertise qualified image/heic-sequence support")
-        if not ("image/heif-sequence" in advertised):
-            raise AssertionError("desktop file does not advertise qualified image/heif-sequence support")
+    if args.heif_sequence:
+        require("heics" in report["read_formats"], "installed package does not expose HEIC sequences")
+        require("heifs" in report["read_formats"], "installed package does not expose HEIF sequences")
+        require("image/heic-sequence" in report["read_mime_types"],
+                "Qt HEIF plugin does not advertise image/heic-sequence")
+        require("image/heif-sequence" in report["read_mime_types"],
+                "Qt HEIF plugin does not advertise image/heif-sequence")
+        require("image/heic-sequence" in advertised,
+                "desktop file does not advertise qualified image/heic-sequence support")
+        require("image/heif-sequence" in advertised,
+                "desktop file does not advertise qualified image/heif-sequence support")
 
-    quick = [path for path in report["before_decode"]["mapped_qt_libraries"] if "libQt6Quick.so." in path]
-    if not (len(quick) == 1 and Path(quick[0]).is_relative_to(prefix)):
-        raise AssertionError("package is missing the Qt Quick cleanup fix")
+
+def require_apng_still(sample):
+    require(sample["format"] == "apng", sample)
+    require(sample["animation"] is True, sample)
+    require(sample["frames"] >= 2, sample)
+    declared_pixels = sample["declared_width"] * sample["declared_height"]
+    require(declared_pixels > 0, sample)
+    require(0 < sample["largest_native_raster_pixels"] <= declared_pixels, sample)
+    require(sample["native_scaled_option"] is False, sample)
+    require("full admitted apng canvas" in sample["preview_path"].lower(), sample)
+
+
+def require_avif_still(sample):
+    require(sample["format"] == "avif", sample)
+    require("libavif 1.4.2" in sample["decoder_backend"], sample)
+    require("dav1d" in sample["decoder_backend"], sample)
+    require("libyuv 1924" in sample["decoder_backend"], sample)
+    declared_pixels = sample["declared_width"] * sample["declared_height"]
+    require(declared_pixels > 0, sample)
+    require(sample["largest_native_raster_pixels"] >= declared_pixels, sample)
+    require("full native raster required" in sample["preview_path"].lower(), sample)
+
+
+def require_sample(sample, before_decode, prefix, jp2):
+    """One fixture's row: refused where it must be, otherwise decoded within bounds."""
+    path = Path(sample["path"])
+    suffix = path.suffix.lower()
+    if suffix == ".dng":
+        require(not sample["raw_development"], sample)
+        if path.name in ("broken-preview-offset.dng", "oversized-preview.dng", "truncated.dng",
+                         "no-preview.dng"):
+            require(not sample["decoded"] and sample["largest_native_raster_pixels"] == 0, sample)
+            return
+    if path.parent.name == "broken":
+        require(not sample["decoded"] and sample["largest_native_raster_pixels"] == 0, sample)
+        return
+    if path.name in ("single-48mp.heic", "large-48mp.jxl"):
+        require(not sample["decoded"] and "limit" in sample["codec_error"], sample)
+        require(sample["largest_native_raster_pixels"] == 0, sample)
+        return
+    require(sample["decoded"], sample)
+
+    if suffix == ".apng":
+        require_apng_still(sample)
+    if suffix == ".avif":
+        require_avif_still(sample)
+    if jp2 and suffix in (".jp2", ".j2k"):
+        require(sample["format"] == "jp2", sample)
+        require((sample["declared_width"], sample["declared_height"]) == (640, 360), sample)
+
+    require(0 < sample["decoded_width"] <= 1200 and 0 < sample["decoded_height"] <= 900, sample)
+    require(sample["largest_native_raster_pixels"] <= 25_000_000, sample)
+    require(sample["process"]["storage_write_bytes"] == before_decode["storage_write_bytes"],
+            "format decode wrote to storage")
+    for library in sample["process"]["mapped_optional_libraries"]:
+        require(Path(library).is_relative_to(prefix), f"developer/system codec dependency: {library}")
+
+
+def require_decodes(report, prefix, jp2):
+    before_decode = report["before_decode"]
+    quick = [path for path in before_decode["mapped_qt_libraries"] if "libQt6Quick.so." in path]
+    require(len(quick) == 1 and Path(quick[0]).is_relative_to(prefix),
+            "package is missing the Qt Quick cleanup fix")
     for sample in report["samples"]:
-        if Path(sample["path"]).suffix.lower() == ".dng":
-            if not (not sample["raw_development"]):
-                raise AssertionError(sample)
-            if Path(sample["path"]).name in ("broken-preview-offset.dng", "oversized-preview.dng", "truncated.dng", "no-preview.dng"):
-                if not (not sample["decoded"] and sample["largest_native_raster_pixels"] == 0):
-                    raise AssertionError(sample)
-                continue
-        if Path(sample["path"]).parent.name == "broken":
-            if not (not sample["decoded"] and sample["largest_native_raster_pixels"] == 0):
-                raise AssertionError(sample)
-            continue
-        if Path(sample["path"]).name in ("single-48mp.heic", "large-48mp.jxl"):
-            if not (not sample["decoded"] and "limit" in sample["codec_error"]):
-                raise AssertionError(sample)
-            if not (sample["largest_native_raster_pixels"] == 0):
-                raise AssertionError(sample)
-            continue
-        if not (sample["decoded"]):
-            raise AssertionError(sample)
+        require_sample(sample, before_decode, prefix, jp2)
 
-        if Path(sample["path"]).suffix.lower() == ".apng":
-            if not (sample["format"] == "apng"):
-                raise AssertionError(sample)
-            if not (sample["animation"] is True):
-                raise AssertionError(sample)
-            if not (sample["frames"] >= 2):
-                raise AssertionError(sample)
-            declared_pixels = sample["declared_width"] * sample["declared_height"]
-            if not (declared_pixels > 0):
-                raise AssertionError(sample)
-            if not (0 < sample["largest_native_raster_pixels"] <= declared_pixels):
-                raise AssertionError(sample)
-            if not (sample["native_scaled_option"] is False):
-                raise AssertionError(sample)
-            if not ("full admitted apng canvas" in sample["preview_path"].lower()):
-                raise AssertionError(sample)
 
-        if Path(sample["path"]).suffix.lower() == ".avif":
-            if not (sample["format"] == "avif"):
-                raise AssertionError(sample)
-            if not ("libavif 1.4.2" in sample["decoder_backend"]):
-                raise AssertionError(sample)
-            if not ("dav1d" in sample["decoder_backend"]):
-                raise AssertionError(sample)
-            if not ("libyuv 1924" in sample["decoder_backend"]):
-                raise AssertionError(sample)
+def require_admitted_48mp(admitted, prefix):
+    """A 48 MP single-coded image refused at 25 MP decodes within a 100 MP budget."""
+    sample = admitted["samples"][0]
+    require(sample["decoded"] and sample["largest_native_raster_pixels"] == 48_000_000, sample)
+    require(sample["decoded_width"] == 1200 and sample["decoded_height"] == 900, sample)
+    require(sample["process"]["storage_write_bytes"] == admitted["before_decode"]["storage_write_bytes"])
+    for library in sample["process"]["mapped_optional_libraries"]:
+        require(Path(library).is_relative_to(prefix), library)
 
-            declared_pixels = (
-                sample["declared_width"] * sample["declared_height"]
-            )
-            if not (declared_pixels > 0):
-                raise AssertionError(sample)
-            if not (sample["largest_native_raster_pixels"] >= declared_pixels):
-                raise AssertionError(sample)
-            if not ("full native raster required" in sample["preview_path"].lower()):
-                raise AssertionError(sample)
 
-        if args.jp2 and Path(sample["path"]).suffix.lower() in (".jp2", ".j2k"):
-            if not (sample["format"] == "jp2"):
-                raise AssertionError(sample)
-            if not ((sample["declared_width"], sample["declared_height"]) == (640, 360)):
-                raise AssertionError(sample)
+# Linkage of each private codec, and its section of the report.
 
-        if not (0 < sample["decoded_width"] <= 1200 and 0 < sample["decoded_height"] <= 900):
-            raise AssertionError(sample)
-        if not (sample["largest_native_raster_pixels"] <= 25_000_000):
-            raise AssertionError(sample)
-        if not (sample["process"]["storage_write_bytes"] == report["before_decode"]["storage_write_bytes"]):
-            raise AssertionError("format decode wrote to storage")
-        for library in sample["process"]["mapped_optional_libraries"]:
-            if not (Path(library).is_relative_to(prefix)):
-                raise AssertionError(f"developer/system codec dependency: {library}")
+def installed_codec(prefix, codec):
+    """Return the codec's native backend and Qt adapter."""
+    backend = prefix / f"lib/licasa/plugins/licasa-codecs/liblicasa_{codec}.so"
+    adapter = prefix / f"lib/licasa/plugins/imageformats/liblicasa_{codec}_plugin.so"
+    require(backend.is_file(), backend)
+    require(adapter.is_file(), adapter)
+    return backend, adapter
 
-    if args.avif:
-        avif_rows = [
-            sample
-            for sample in report["samples"]
-            if Path(sample["path"]).suffix.lower() == ".avif"
-        ]
-        if not (len(avif_rows) == len(avif_sample_paths)):
-            raise AssertionError(avif_rows)
 
-        mapped_avif = [
-            library
-            for sample in avif_rows
-            for library in sample["process"]["mapped_optional_libraries"]
-            if "libavif" in Path(library).name
-        ]
-        if not (mapped_avif):
-            raise AssertionError("AVIF decode did not map libavif")
-        for library in mapped_avif:
-            if not (Path(library).is_relative_to(prefix)):
-                raise AssertionError(library)
+def linkage(library):
+    return subprocess.check_output(["ldd", str(library)], text=True)
 
-        backend = (
-            prefix
-            / "lib/licasa/plugins/licasa-codecs/liblicasa_avif.so"
-        )
-        adapter = (
-            prefix
-            / "lib/licasa/plugins/imageformats/liblicasa_avif_plugin.so"
-        )
-        if not (backend.is_file()):
-            raise AssertionError(backend)
-        if not (adapter.is_file()):
-            raise AssertionError(adapter)
 
-        backend_ldd = subprocess.check_output(
-            ["ldd", str(backend)],
-            text=True,
-        )
-        adapter_ldd = subprocess.check_output(
-            ["ldd", str(adapter)],
-            text=True,
-        )
+def resolved_dependency(backend_linkage, soname, prefix):
+    prefix_text = soname + " => "
+    for line in backend_linkage.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(prefix_text):
+            value = stripped.split("=>", 1)[1].split("(", 1)[0].strip()
+            require(value and value != "not found", f"{soname} did not resolve: {line}")
+            path = Path(value).resolve(strict=True)
+            require(path.is_relative_to(prefix), f"{soname} escaped installed package: {path}")
+            return path
+    raise AssertionError(f"{soname} missing from backend linkage")
 
-        forbidden_adapter = [
-            token
-            for token in ("libavif", "libdav1d", "libyuv")
-            if token in adapter_ldd
-        ]
-        if not (not forbidden_adapter):
-            raise AssertionError("Qt AVIF adapter eagerly links native AVIF libraries: "
-            f"{forbidden_adapter}")
 
-        def resolved_dependency(linkage, soname):
-            prefix_text = soname + " => "
-            for line in linkage.splitlines():
-                stripped = line.strip()
-                if stripped.startswith(prefix_text):
-                    value = stripped.split("=>", 1)[1].split("(", 1)[0].strip()
-                    if not value or value == "not found":
-                        raise AssertionError(f"{soname} did not resolve: {line}")
-                    path = Path(value).resolve(strict=True)
-                    if not (path.is_relative_to(prefix)):
-                        raise AssertionError(f"{soname} escaped installed package: {path}")
-                    return path
-            raise AssertionError(f"{soname} missing from backend linkage")
+def qualify_avif(report, prefix, corpus, samples):
+    rows = [sample for sample in report["samples"] if Path(sample["path"]).suffix.lower() == ".avif"]
+    require(len(rows) == len(samples), rows)
+    mapped = [
+        library
+        for sample in rows
+        for library in sample["process"]["mapped_optional_libraries"]
+        if "libavif" in Path(library).name
+    ]
+    require(mapped, "AVIF decode did not map libavif")
+    for library in mapped:
+        require(Path(library).is_relative_to(prefix), library)
 
-        avif_linkage = {
-            soname: str(resolved_dependency(backend_ldd, soname))
+    backend, adapter = installed_codec(prefix, "avif")
+    backend_ldd = linkage(backend)
+    adapter_ldd = linkage(adapter)
+    forbidden_adapter = [token for token in ("libavif", "libdav1d", "libyuv") if token in adapter_ldd]
+    require(not forbidden_adapter,
+            f"Qt AVIF adapter eagerly links native AVIF libraries: {forbidden_adapter}")
+    return {
+        "backend_linkage": {
+            soname: str(resolved_dependency(backend_ldd, soname, prefix))
             for soname in ("libavif.so.16", "libdav1d.so.7", "libyuv.so")
-        }
+        },
+        "adapter_native_dependencies": forbidden_adapter,
+        "representative_samples": [str(path.relative_to(corpus)) for path in samples],
+    }
 
-        report["avif_package_qualification"] = {
-            "corpus_provenance": avif_provenance,
-            "corpus_offline_verifier_stdout": avif_verifier_output,
-            "isolated_png_lazy_probe": avif_lazy_png,
-            "backend_linkage": avif_linkage,
-            "adapter_native_dependencies": forbidden_adapter,
-            "representative_samples": [
-                str(path.relative_to(avif_corpus))
-                for path in avif_sample_paths
-            ],
-        }
-        if args.avif_animation:
-            report["avif_package_qualification"]["animation_fixture"] = (
-                avif_animation_fixture
-            )
-            report["avif_package_qualification"]["animation_probe"] = (
-                avif_animation_probe
-            )
 
-    if heif_sequence_path:
-        backend = prefix / "lib/licasa/plugins/licasa-codecs/liblicasa_heif.so"
-        adapter = prefix / "lib/licasa/plugins/imageformats/liblicasa_heif_plugin.so"
-        if not (backend.is_file()):
-            raise AssertionError(backend)
-        if not (adapter.is_file()):
-            raise AssertionError(adapter)
+def qualify_heif_sequence(prefix, sample, probe):
+    backend, adapter = installed_codec(prefix, "heif")
+    backend_ldd = linkage(backend)
+    adapter_ldd = linkage(adapter)
+    require("libheif" not in adapter_ldd and "libde265" not in adapter_ldd,
+            "Qt HEIF adapter must lazy-load the native HEIF backend")
+    return {
+        "fixture": str(sample),
+        "animation_probe": probe,
+        "backend_ldd": backend_ldd,
+        "adapter_ldd": adapter_ldd,
+        "desktop_mime_advertised": True,
+        "libheif_version": "1.23.7",
+        "libde265_version": "1.1.3",
+    }
 
-        backend_ldd = subprocess.check_output(["ldd", str(backend)], text=True)
-        adapter_ldd = subprocess.check_output(["ldd", str(adapter)], text=True)
-        if not ("libheif" not in adapter_ldd and "libde265" not in adapter_ldd):
-            raise AssertionError("Qt HEIF adapter must lazy-load the native HEIF backend")
 
-        report["heif_sequence_package_qualification"] = {
-            "fixture": str(heif_sequence_path),
-            "animation_probe": heif_sequence_probe,
-            "backend_ldd": backend_ldd,
-            "adapter_ldd": adapter_ldd,
-            "desktop_mime_advertised": True,
-            "libheif_version": "1.23.7",
-            "libde265_version": "1.1.3",
-        }
+def qualify_apng(prefix, samples, evidence):
+    backend, adapter = installed_codec(prefix, "apng")
+    backend_ldd = linkage(backend)
+    adapter_ldd = linkage(adapter)
+    require("licasa_apng" not in adapter_ldd, "Qt APNG adapter must lazy-load the APNG backend")
+    return {
+        "fixtures": [str(path.relative_to(ROOT)) for path in samples],
+        **evidence,
+        "backend_ldd": backend_ldd,
+        "adapter_ldd": adapter_ldd,
+        "new_native_dependencies": [],
+        "desktop_mime_advertised": True,
+    }
 
-    if args.apng:
-        backend = prefix / "lib/licasa/plugins/licasa-codecs/liblicasa_apng.so"
-        adapter = prefix / "lib/licasa/plugins/imageformats/liblicasa_apng_plugin.so"
-        if not (backend.is_file()):
-            raise AssertionError(backend)
-        if not (adapter.is_file()):
-            raise AssertionError(adapter)
 
-        backend_ldd = subprocess.check_output(["ldd", str(backend)], text=True)
-        adapter_ldd = subprocess.check_output(["ldd", str(adapter)], text=True)
-        if not ("licasa_apng" not in adapter_ldd):
-            raise AssertionError("Qt APNG adapter must lazy-load the APNG backend")
-
-        report["apng_package_qualification"] = {
-            "fixtures": [str(path.relative_to(ROOT)) for path in apng_sample_paths],
-            "animation_probe": apng_animation_probe,
-            "static_png_fallback_probe": apng_static_png_probe,
-            "apng_stored_as_png_probe": apng_png_extension_probe,
-            "backend_ldd": backend_ldd,
-            "adapter_ldd": adapter_ldd,
-            "new_native_dependencies": [],
-            "desktop_mime_advertised": True,
-        }
-
-    report["vendor_sample_sources"] = sources
-    automatic = admitted["samples"][0]
-    if not (admitted["qt_allocation_mib"] == 763):
-        raise AssertionError
-    if not (automatic["decoded"] and automatic["largest_native_raster_pixels"] == 48_000_000):
-        raise AssertionError(automatic)
-    if not (automatic["decoded_width"] == 1200 and automatic["decoded_height"] == 900):
-        raise AssertionError(automatic)
-    if not (automatic["process"]["storage_write_bytes"] == admitted["before_decode"]["storage_write_bytes"]):
-        raise AssertionError
-    for library in automatic["process"]["mapped_optional_libraries"]:
-        if not (Path(library).is_relative_to(prefix)):
-            raise AssertionError(library)
-    report["automatic_single_coded_at_100mp"] = admitted
-    if admitted_jxl:
-        automatic_jxl = admitted_jxl["samples"][0]
-        if not (automatic_jxl["decoded"] and automatic_jxl["largest_native_raster_pixels"] == 48_000_000):
-            raise AssertionError
-        if not (automatic_jxl["decoded_width"] == 1200 and automatic_jxl["decoded_height"] == 900):
-            raise AssertionError
-        if not (automatic_jxl["process"]["storage_write_bytes"] == admitted_jxl["before_decode"]["storage_write_bytes"]):
-            raise AssertionError
-        for library in automatic_jxl["process"]["mapped_optional_libraries"]:
-            if not (Path(library).is_relative_to(prefix)):
-                raise AssertionError(library)
-        report["admitted_jxl_at_100mp"] = admitted_jxl
-    if not (rejected_viewer.get("image_failed") and rejected_viewer["first_error_presented_ms"] < 5000):
-        raise AssertionError(rejected_viewer)
-    if not ("first_preview_presented_ms" not in rejected_viewer):
-        raise AssertionError(rejected_viewer)
-    report["rejected_single_coded_window_at_25mp"] = rejected_viewer
-    report["qualification"] = "Installed package; no development library/plugin environment; hostile allocation overrides; all decodes and bounds checked. Qt base runtime supplied by Ubuntu 24.04."
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2) + "\n")
-    print(f"Verified {len(samples)} installed image samples; native codecs stayed lazy and package-local.")
+def print_verdicts(args, sample_count):
+    print(f"Verified {sample_count} installed image samples; native codecs stayed lazy and package-local.")
     if args.avif:
         print(
             "AVIF package gate passed: corpus provenance, MIME registration, "
@@ -858,7 +591,7 @@ def main():
             )
     if args.jp2:
         print("JP2 package gate passed: JP2 and raw J2K decoded through the installed reader.")
-    if heif_sequence_path:
+    if args.heif_sequence:
         print(
             "HEIF sequence package gate passed: streaming frame-count discovery, "
             "120-frame seeking, timing, backward seek, native-raster accounting, "
@@ -870,6 +603,94 @@ def main():
             "fixtures, animation seeking, static-PNG fallthrough, native-raster "
             "accounting, desktop MIME advertisement and package-local backend verified."
         )
+
+
+def main():
+    parser, args = parse_arguments()
+    # A failed rerun must not leave an earlier successful qualification receipt.
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text("{}\n")
+    prefix = args.prefix.resolve(strict=True)
+    cache = args.vendor_cache.resolve()
+    cache.mkdir(parents=True, exist_ok=True)
+    heif_sequence = args.heif_sequence.resolve(strict=True) if args.heif_sequence else None
+
+    sources = fetch_vendor_samples(cache)
+    samples, raw_sources = still_samples(args, cache)
+    sources.update(raw_sources)
+    if args.apng:
+        apng_samples, apng_animation, apng_static_png = apng_fixtures()
+        samples += apng_samples
+    if args.avif_animation and not args.avif:
+        parser.error("--avif-animation requires --avif")
+    if args.avif:
+        avif_corpus = ROOT / "build/deps/avif-samples"
+        avif_samples, avif_reference_png = avif_fixtures(avif_corpus)
+        samples += avif_samples
+        if args.avif_animation:
+            avif_animation_path, avif_fixture = avif_animation_fixture()
+
+    single_48mp_heic = ROOT / "tests/test-assets/modern/heif/single-48mp.heic"
+    with tempfile.TemporaryDirectory(prefix="licasa-package-smoke-") as temporary:
+        scratch = Path(temporary)
+        if args.avif:
+            avif_corpus_evidence = verify_avif_corpus(avif_corpus, scratch)
+        env = package_environment(temporary)
+        if heif_sequence:
+            heif_probe = probe_heif_sequence(prefix, heif_sequence, env)
+        if args.avif:
+            lazy_png = run_diagnostics(prefix, "--formats", 25, [avif_reference_png], env=env, timeout=30)
+            if args.avif_animation:
+                avif_animation_probe = probe_avif_animation(prefix, avif_animation_path, avif_fixture, env)
+            require_lazy_avif(lazy_png)
+        if args.apng:
+            apng_evidence = probe_apng(prefix, apng_animation, apng_static_png, scratch, env)
+
+        report = run_diagnostics(prefix, "--formats", 25, sorted(samples), env=env, timeout=60)
+        admitted = run_diagnostics(prefix, "--formats", 100, [single_48mp_heic], env=env, timeout=60)
+        admitted_jxl = None
+        if args.jxl:
+            large_jxl = ROOT / "tests/test-assets/modern/jxl/large-48mp.jxl"
+            admitted_jxl = run_diagnostics(prefix, "--formats", 100, [large_jxl], env=env, timeout=60)
+        viewer_env = dict(env, QT_QUICK_BACKEND="software", QSG_RENDER_LOOP="basic")
+        rejected_viewer = run_diagnostics(prefix, "--viewer", 25, [single_48mp_heic], env=viewer_env,
+                                          timeout=40)
+
+    require_registrations(report, prefix, args)
+    require_decodes(report, prefix, args.jp2)
+    if args.avif:
+        report["avif_package_qualification"] = {
+            **avif_corpus_evidence,
+            "isolated_png_lazy_probe": lazy_png,
+            **qualify_avif(report, prefix, avif_corpus, avif_samples),
+        }
+        if args.avif_animation:
+            report["avif_package_qualification"].update(
+                animation_fixture=avif_fixture, animation_probe=avif_animation_probe)
+    if heif_sequence:
+        report["heif_sequence_package_qualification"] = qualify_heif_sequence(prefix, heif_sequence,
+                                                                              heif_probe)
+    if args.apng:
+        report["apng_package_qualification"] = qualify_apng(prefix, apng_samples, apng_evidence)
+
+    report["vendor_sample_sources"] = sources
+    require(admitted["qt_allocation_mib"] == 763)
+    require_admitted_48mp(admitted, prefix)
+    report["automatic_single_coded_at_100mp"] = admitted
+    if admitted_jxl:
+        require_admitted_48mp(admitted_jxl, prefix)
+        report["admitted_jxl_at_100mp"] = admitted_jxl
+    require(rejected_viewer.get("image_failed") and rejected_viewer["first_error_presented_ms"] < 5000,
+            rejected_viewer)
+    require("first_preview_presented_ms" not in rejected_viewer, rejected_viewer)
+    report["rejected_single_coded_window_at_25mp"] = rejected_viewer
+    report["qualification"] = (
+        "Installed package; no development library/plugin environment; hostile allocation overrides; "
+        "all decodes and bounds checked. Qt base runtime supplied by Ubuntu 24.04."
+    )
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(report, indent=2) + "\n")
+    print_verdicts(args, len(samples))
 
 
 if __name__ == "__main__":

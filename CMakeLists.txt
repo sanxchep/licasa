@@ -437,6 +437,21 @@ add_library(licasa_image_services STATIC
         src/io/checked_save_file.h
         src/imaging/async_image_provider.cpp
         src/imaging/async_image_provider.h
+        src/imaging/async_decode_response.cpp
+        src/imaging/async_decode_response.h
+        src/imaging/async_decode_test_hook.cpp
+        src/imaging/async_decode_test_hook.h
+        src/imaging/decode_request.cpp
+        src/imaging/decode_request.h
+        src/imaging/decoded_image_cache.cpp
+        src/imaging/decoded_image_cache.h
+        src/imaging/paired_gate_keeper.cpp
+        src/imaging/paired_gate_keeper.h
+        src/imaging/still_decode.cpp
+        src/imaging/still_decode.h
+        src/imaging/still_decode_file.cpp
+        src/imaging/still_decode_internal.h
+        src/imaging/still_decode_routes.cpp
         src/imaging/nearby_preview_cache.cpp
         src/imaging/nearby_preview_cache.h
         src/imaging/preview_decode_support.h
@@ -716,6 +731,7 @@ function(licasa_add_qml target_name)
             qml/ImageRequestPolicy.js
             qml/Main.qml
             qml/ViewerSaveCoordinator.qml
+            qml/ViewerLoadCoordinator.qml
             qml/ViewerShortcuts.qml
             qml/ExportStatusWindow.qml
             qml/OpenDialog.qml

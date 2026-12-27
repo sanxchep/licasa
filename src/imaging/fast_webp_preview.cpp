@@ -18,7 +18,7 @@ namespace {
 // Read, not mapped: a program rewriting the file in place would end a mapping with SIGBUS.
 QByteArray readWhole(QFile& file) { return file.seek(0) ? file.read(file.size()) : QByteArray(); }
 
-bool staticWebpEnvelope(QFile& file, bool* lossless = nullptr)
+bool staticWebpEnvelope(QFile& file)
 {
     if (file.size() < 20 || file.size() > 512LL * 1024 * 1024 || !file.seek(0)) {
         return false;
@@ -54,9 +54,6 @@ bool staticWebpEnvelope(QFile& file, bool* lossless = nullptr)
                 return false;
             }
             image = true;
-            if (lossless) {
-                *lossless = type == "VP8L";
-            }
         } else if (type != "ALPH" && type != "EXIF" && type != "XMP ") {
             return false;
         }
@@ -104,13 +101,6 @@ bool fastWebpStaticFile(const QString& path)
 {
     QFile file(path);
     return file.open(QIODevice::ReadOnly) && staticWebpEnvelope(file);
-}
-
-bool fastWebpLosslessFile(const QString& path)
-{
-    QFile file(path);
-    bool lossless = false;
-    return file.open(QIODevice::ReadOnly) && staticWebpEnvelope(file, &lossless) && lossless;
 }
 
 QImage readFastWebpPreview(const QString& path, const QSize& target, quint64 maximumPixels,

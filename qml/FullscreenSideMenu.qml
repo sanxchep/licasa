@@ -46,8 +46,6 @@ Item {
     property int maximumImageMemoryMiB: 8192
     property int minimumImageMemoryMiB: 384
     property int maximumImageMemoryLimitMiB: 32768
-    property real currentImageMegapixels: 0.0
-    property bool currentImageLimitedToPreview: false
     property real cropShieldOpacity: 0.70
     property bool advancedOpen: false
     property alias scrollPosition: settingsFlick.contentY
@@ -135,11 +133,6 @@ Item {
     function estimatedLargeImageMemoryText() {
         const gibibytes = maximumImageMemoryMiB / 1024.0
         return qsTr("Estimated per-image budget: ") + gibibytes.toFixed(2) + qsTr(" GiB")
-    }
-
-    function currentImageMegapixelsText() {
-        const decimals = currentImageMegapixels < 100.0 ? 1 : 0
-        return currentImageMegapixels.toFixed(decimals) + qsTr(" MP")
     }
 
     // Controls consume their own arrows first (sliders, fields and tool tabs).

@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <utility>
 
 namespace Licasa {
 
@@ -25,17 +24,17 @@ std::optional<CheckedByteRange> checkedByteRange(quint64 fileSize, quint64 offse
     return CheckedByteRange{offset, length};
 }
 
-ByteRangeDevice::ByteRangeDevice(QString sourcePath, quint64 offset, quint64 length,
+ByteRangeDevice::ByteRangeDevice(const QString& sourcePath, quint64 offset, quint64 length,
                                  const std::atomic_bool* cancelled, QObject* parent)
     : QIODevice(parent), declaredOffset_(offset), declaredLength_(length), cancelled_(cancelled),
-      source_(std::move(sourcePath))
+      source_(sourcePath)
 {}
 
-ByteRangeDevice::ByteRangeDevice(QString sourcePath, quint64 offset, quint64 length,
+ByteRangeDevice::ByteRangeDevice(const QString& sourcePath, quint64 offset, quint64 length,
                                  ExternalFileIdentity expectedIdentity,
                                  const std::atomic_bool* cancelled, QObject* parent)
     : QIODevice(parent), declaredOffset_(offset), declaredLength_(length), cancelled_(cancelled),
-      source_(std::move(sourcePath)), expectedIdentity_(expectedIdentity)
+      source_(sourcePath), expectedIdentity_(expectedIdentity)
 {}
 
 ByteRangeDevice::~ByteRangeDevice() { close(); }

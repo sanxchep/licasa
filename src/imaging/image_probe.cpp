@@ -3,7 +3,6 @@
 #include "imaging/image_decode_contract.h"
 #include "imaging/image_resource_policy.h"
 #ifdef LICASA_HAVE_FAST_PNG_PREVIEW
-#include "imaging/fast_png_preview.h"
 #include <zlib.h>
 #endif
 #ifdef LICASA_HAVE_FAST_WEBP_PREVIEW
@@ -131,7 +130,6 @@ QVariantMap ImageProbe::inspect(const QUrl& url) const
             lastProbe_.insert(QStringLiteral("animated"), false);
             lastProbe_.insert(QStringLiteral("previewFirst"), false);
             lastProbe_.insert(QStringLiteral("previewSize"), QSize());
-            lastProbe_.insert(QStringLiteral("reusablePngBase"), false);
             if (trace) {
                 qInfo().noquote() << "[Licasa] Bounded SVG viewport probe:"
                                   << elapsed.nsecsElapsed() / 1000000.0 << "ms";
@@ -170,18 +168,6 @@ QVariantMap ImageProbe::inspect(const QUrl& url) const
     }
     const QSize sensor =
         reader.device()->property(ImageDecodeContract::sensorSizeProperty).toSize();
-    const bool plainPng =
-        fileInfo.suffix().compare(QStringLiteral("png"), Qt::CaseInsensitive) == 0 &&
-        reader.transformation() == QImageIOHandler::TransformationNone &&
-        (!reader.supportsAnimation() || reader.imageCount() == 1);
-    bool reusablePngBase = plainPng && ImageDecodeContract::reusablePngFullBase(
-                                           reader.size(), reader.imageFormat(), budget);
-#ifdef LICASA_HAVE_FAST_PNG_PREVIEW
-    if (plainPng && !reusablePngBase &&
-        ImageDecodeContract::boundedRasterFullBase(reader.size(), budget)) {
-        reusablePngBase = fastPngBaseEligible(fileInfo.absoluteFilePath(), budget);
-    }
-#endif
     bool reusableWebpBase = false;
 #ifdef LICASA_HAVE_FAST_WEBP_PREVIEW
     reusableWebpBase =
@@ -201,8 +187,7 @@ QVariantMap ImageProbe::inspect(const QUrl& url) const
         {QStringLiteral("previewFirst"),
          reader.device()->property(ImageDecodeContract::previewFirstProperty).toBool()},
         {QStringLiteral("previewSize"),
-         reader.device()->property(ImageDecodeContract::embeddedPreviewSizeProperty).toSize()},
-        {QStringLiteral("reusablePngBase"), reusablePngBase}};
+         reader.device()->property(ImageDecodeContract::embeddedPreviewSizeProperty).toSize()}};
     if (trace) {
         qInfo().noquote() << "[Licasa] Image metadata probe:" << elapsed.nsecsElapsed() / 1000000.0
                           << "ms";

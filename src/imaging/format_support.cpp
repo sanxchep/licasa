@@ -132,7 +132,7 @@ FormatSupport::FormatSupport(QObject* parent) : QObject(parent)
 
     QSet<QString> writablePatterns;
     const QList<QByteArray> writableFormats = QImageWriter::supportedImageFormats();
-    for (QByteArray formatBytes : writableFormats) {
+    for (const QByteArray& formatBytes : writableFormats) {
         const QString format = QString::fromLatin1(formatBytes).trimmed().toLower();
         if (format == QStringLiteral("jpeg") || format == QStringLiteral("jpg")) {
             writablePatterns.insert(QStringLiteral("*.jpg"));

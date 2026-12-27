@@ -662,10 +662,7 @@ void WindowManager::registerWindow(QQuickWindow* window)
 
 void WindowManager::pruneDeadWindows()
 {
-    windows_.erase(
-        std::remove_if(windows_.begin(), windows_.end(),
-                       [](const QPointer<QQuickWindow>& window) { return window.isNull(); }),
-        windows_.end());
+    windows_.removeIf([](const QPointer<QQuickWindow>& window) { return window.isNull(); });
 }
 
 } // namespace Licasa

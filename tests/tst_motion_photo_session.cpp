@@ -116,6 +116,17 @@ class MotionPhotoSessionTest final : public QObject {
         QCOMPARE(surface.textureSize(), QSize(1, 1));
     }
 
+    // Pixel inspection turns filtering off. That has to reach the flag the scene
+    // graph samples the frame texture with, not another property of the same name.
+    void frameSurfaceUsesTheItemSmoothingFlag()
+    {
+        MotionPhotoFrameSurface surface;
+        const QQuickItem& item = surface;
+        QVERIFY(item.smooth());
+        QVERIFY(surface.setProperty("smooth", false));
+        QVERIFY(!item.smooth());
+    }
+
     void validatedMotionAuthorityIsCachedWithoutPlaybackActivation()
     {
         MotionPhotoSession session;

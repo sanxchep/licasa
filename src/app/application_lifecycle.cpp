@@ -109,7 +109,7 @@ QJsonObject ApplicationLifecycle::status() const
              prepareDeadlineMs_ < 0 ? -1 : qMax<qint64>(0, prepareDeadlineMs_ - clock_.elapsed())}};
 }
 
-QJsonObject ApplicationLifecycle::command(QString operation)
+QJsonObject ApplicationLifecycle::command(const QString& operation)
 {
     QJsonObject response = status();
     if (operation == QStringLiteral("status") || operation == QStringLiteral("health")) {
