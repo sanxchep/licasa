@@ -29,9 +29,9 @@ std::optional<CheckedByteRange> checkedByteRange(quint64 fileSize, quint64 offse
 // consumer lifetime and is not affected by unrelated QIODevice seeks.
 class ByteRangeDevice final : public QIODevice {
   public:
-    ByteRangeDevice(QString sourcePath, quint64 offset, quint64 length,
+    ByteRangeDevice(const QString& sourcePath, quint64 offset, quint64 length,
                     const std::atomic_bool* cancelled = nullptr, QObject* parent = nullptr);
-    ByteRangeDevice(QString sourcePath, quint64 offset, quint64 length,
+    ByteRangeDevice(const QString& sourcePath, quint64 offset, quint64 length,
                     ExternalFileIdentity expectedIdentity,
                     const std::atomic_bool* cancelled = nullptr, QObject* parent = nullptr);
     ~ByteRangeDevice() override;

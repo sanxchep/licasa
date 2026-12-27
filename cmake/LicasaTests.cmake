@@ -699,7 +699,15 @@ set_tests_properties(licasa_forwarding_lost_ack_tests PROPERTIES
         ENVIRONMENT "QT_QUICK_BACKEND=software" TIMEOUT 90
         LABELS "core;lifecycle;fast")
 
-add_executable(licasa_async_image_provider_tests tests/tst_async_image_provider.cpp)
+add_executable(licasa_async_image_provider_tests
+        tests/tst_async_image_provider.cpp
+        tests/tst_async_image_provider.h
+        tests/tst_async_image_provider_admission.cpp
+        tests/tst_async_image_provider_formats.cpp
+        tests/tst_async_image_provider_nearby.cpp
+        tests/tst_async_image_provider_pairs.cpp
+        tests/tst_async_image_provider_sources.cpp
+        )
 target_link_libraries(licasa_async_image_provider_tests PRIVATE licasa_image_services Qt6::Test)
 if(LICASA_HAVE_FAST_SVGZ_INPUT)
     target_compile_definitions(licasa_async_image_provider_tests PRIVATE
@@ -966,6 +974,12 @@ endif()
 
 add_executable(licasa_image_save_tests
         tests/tst_image_save_service.cpp
+        tests/tst_image_save_service.h
+        tests/tst_image_save_service_destinations.cpp
+        tests/tst_image_save_service_editing.cpp
+        tests/tst_image_save_service_formats.cpp
+        tests/tst_image_save_service_limits.cpp
+        tests/tst_image_save_service_requests.cpp
         src/imaging/codec_plugins.cpp
         src/app/app_constants.h
         )

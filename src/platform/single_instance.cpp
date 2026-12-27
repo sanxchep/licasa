@@ -34,7 +34,7 @@ LaunchOptions parseLaunchOptions(const QStringList& arguments)
 {
     LaunchOptions options;
     for (int index = 1; index < arguments.size(); ++index) {
-        const QString argument = arguments.at(index);
+        const QString& argument = arguments.at(index);
         if (argument == QStringLiteral("--background")) {
             options.background = true;
             continue;

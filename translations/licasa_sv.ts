@@ -1158,10 +1158,6 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
             <translation> GiB</translation>
         </message>
         <message>
-            <source> MP</source>
-            <translation> MP</translation>
-        </message>
-        <message>
             <source>Close settings</source>
             <translation>Stäng inställningar</translation>
         </message>
@@ -1663,8 +1659,6 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
     </context>
     <context>
         <name>Main</name>
-        <message><source>Unsaved changes</source><translation>Osparade ändringar</translation></message>
-        <message><source>Save or discard your edits before browsing to another image.</source><translation>Spara eller förkasta dina ändringar innan du bläddrar till en annan bild.</translation></message>
         <message>
             <source>Save your changes, or export them and close the picture, then quit again.</source>
             <translation>Spara ändringarna, eller exportera dem och stäng bilden. Försök sedan avsluta igen.</translation>
@@ -1702,30 +1696,6 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
             <translation>beräknar…</translation>
         </message>
         <message>
-            <source>Preview ready</source>
-            <translation>Förhandsvisning klar</translation>
-        </message>
-        <message>
-            <source> · Full resolution exceeds the image memory limit</source>
-            <translation> · Full upplösning överskrider bildens minnesgräns</translation>
-        </message>
-        <message>
-            <source>Image could not be opened</source>
-            <translation>Det gick inte att öppna bilden</translation>
-        </message>
-        <message>
-            <source>Choose a supported local image file.</source>
-            <translation>Välj en lokal bildfil i ett format som stöds.</translation>
-        </message>
-        <message>
-            <source>Opening image</source>
-            <translation>Öppnar bild</translation>
-        </message>
-        <message>
-            <source>Saved %1</source>
-            <translation>Sparad %1</translation>
-        </message>
-        <message>
             <source>Background process error</source>
             <translation>Fel i bakgrundsprocessen</translation>
         </message>
@@ -1740,46 +1710,6 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
         <message>
             <source>size unavailable</source>
             <translation>storleken är inte tillgänglig</translation>
-        </message>
-        <message>
-            <source>Loading RAW preview</source>
-            <translation>Läser in RAW-förhandsvisning</translation>
-        </message>
-        <message>
-            <source>Trying a compatible preview…</source>
-            <translation>Försöker med en kompatibel förhandsvisning…</translation>
-        </message>
-        <message>
-            <source>Loading RAW image</source>
-            <translation>Läser in RAW-bild</translation>
-        </message>
-        <message>
-            <source>Developing the full image…</source>
-            <translation>Framkallar hela bilden…</translation>
-        </message>
-        <message>
-            <source>Full resolution could not load</source>
-            <translation>Det gick inte att läsa in full upplösning</translation>
-        </message>
-        <message>
-            <source>Image update failed</source>
-            <translation>Det gick inte att uppdatera bilden</translation>
-        </message>
-        <message>
-            <source>The preview is still available.</source>
-            <translation>Förhandsvisningen finns fortfarande tillgänglig.</translation>
-        </message>
-        <message>
-            <source>The current image is still available.</source>
-            <translation>Den aktuella bilden finns fortfarande tillgänglig.</translation>
-        </message>
-        <message>
-            <source> · Loading full resolution…</source>
-            <translation> · Läser in full upplösning…</translation>
-        </message>
-        <message>
-            <source>Image ready</source>
-            <translation>Bilden är klar</translation>
         </message>
         <message>
             <source>Video could not play</source>
@@ -2096,6 +2026,75 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
         <name>DialogRuntime</name>
         <message><source>Choose the destination again and include a file extension, such as .%1. No file was saved.</source><translation>Välj målfilen igen och ange en filändelse, till exempel .%1. Ingen fil sparades.</translation></message>
         <message><source>The file picker could not be loaded. Your image and edits are safe. Check the installation and restart Licasa before trying again. (Qt.labs.folderlistmodel)</source><translation>Det gick inte att läsa in filväljaren. Din bild och dina ändringar är säkra. Kontrollera installationen och starta om Licasa innan du försöker igen. (Qt.labs.folderlistmodel)</translation></message>
+    </context>
+    <context>
+        <name>ViewerLoadCoordinator</name>
+        <message>
+            <source>Image could not be opened</source>
+            <translation>Det gick inte att öppna bilden</translation>
+        </message>
+        <message>
+            <source>Choose a supported local image file.</source>
+            <translation>Välj en lokal bildfil i ett format som stöds.</translation>
+        </message>
+        <message>
+            <source>Opening image</source>
+            <translation>Öppnar bild</translation>
+        </message>
+        <message>
+            <source>Preview ready</source>
+            <translation>Förhandsvisning klar</translation>
+        </message>
+        <message>
+            <source> · Full resolution exceeds the image memory limit</source>
+            <translation> · Full upplösning överskrider bildens minnesgräns</translation>
+        </message>
+        <message>
+            <source>Saved %1</source>
+            <translation>Sparad %1</translation>
+        </message>
+        <message>
+            <source> · Loading full resolution…</source>
+            <translation> · Läser in full upplösning…</translation>
+        </message>
+        <message>
+            <source>Image ready</source>
+            <translation>Bilden är klar</translation>
+        </message>
+        <message>
+            <source>Loading RAW preview</source>
+            <translation>Läser in RAW-förhandsvisning</translation>
+        </message>
+        <message>
+            <source>Trying a compatible preview…</source>
+            <translation>Försöker med en kompatibel förhandsvisning…</translation>
+        </message>
+        <message>
+            <source>Loading RAW image</source>
+            <translation>Läser in RAW-bild</translation>
+        </message>
+        <message>
+            <source>Developing the full image…</source>
+            <translation>Framkallar hela bilden…</translation>
+        </message>
+        <message>
+            <source>Full resolution could not load</source>
+            <translation>Det gick inte att läsa in full upplösning</translation>
+        </message>
+        <message>
+            <source>Image update failed</source>
+            <translation>Det gick inte att uppdatera bilden</translation>
+        </message>
+        <message>
+            <source>The current image is still available.</source>
+            <translation>Den aktuella bilden finns fortfarande tillgänglig.</translation>
+        </message>
+        <message>
+            <source>The preview is still available.</source>
+            <translation>Förhandsvisningen finns fortfarande tillgänglig.</translation>
+        </message>
+        <message><source>Unsaved changes</source><translation>Osparade ändringar</translation></message>
+        <message><source>Save or discard your edits before browsing to another image.</source><translation>Spara eller förkasta dina ändringar innan du bläddrar till en annan bild.</translation></message>
     </context>
     <context>
         <name>ViewerSaveCoordinator</name>

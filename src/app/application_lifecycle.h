@@ -31,7 +31,7 @@ class ApplicationLifecycle final : public QObject {
     ~ApplicationLifecycle() override;
 
     QJsonObject status() const;
-    QJsonObject command(QString operation);
+    QJsonObject command(const QString& operation);
     bool launchAllowed() const;
     bool prepared() const;
 

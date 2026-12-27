@@ -223,7 +223,6 @@ LICASA_FUZZ_TARGET(fastWebp)
     const QString path = workFile(QStringLiteral("fast.webp"), bytesOf(data + 2, size - 2));
     fastWebpBaseEligible(path);
     fastWebpStaticFile(path);
-    fastWebpLosslessFile(path);
     check(readFastWebpPreview(path, target, maximumPixels, maximumBytes, nullptr));
     QImage base;
     check(readFastWebpPreview(path, target, maximumPixels, maximumBytes, nullptr, &base,

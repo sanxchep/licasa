@@ -10,8 +10,6 @@ namespace Licasa {
 bool fastWebpBaseEligible(const QString& path);
 // The same container check without the size floor: a static file, no profile.
 bool fastWebpStaticFile(const QString& path);
-// A static file whose scaled decode is no cheaper than its full decode.
-bool fastWebpLosslessFile(const QString& path);
 // Decode a bounded preview for simple, static WebP files. Optionally decode the
 // full raster instead, scale the preview from it and retain it so promotion
 // avoids a second decode. ICC and animated files keep Qt's reader. Callers must preserve Qt's

@@ -185,7 +185,7 @@ void ImageSaveService::cancelSizeEstimate(QObject* requestOwner)
 void ImageSaveService::startSizeEstimate(EstimateRequest request)
 {
     estimating_ = true;
-    pool_.start([this, request = std::move(request)]() {
+    pool_.start([this, request = std::move(request)]() mutable {
         ImageSaveOperations::SizeEstimateResult result;
         {
             QMutexLocker processingLock(&resourcePolicy_.processingMutex());

@@ -156,7 +156,7 @@ QImage readFastXpm(const QString& path, quint64 maximumPixels, quint64 maximumBy
         if (fields.size() != 2 || fields[0] != "c" || valid[key]) {
             return {};
         }
-        const QByteArray name = fields[1];
+        const QByteArray& name = fields[1];
         QRgb color;
         if (name.compare("None", Qt::CaseInsensitive) == 0) {
             color = 0;

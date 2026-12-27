@@ -49,28 +49,7 @@ Window {
     color: "transparent"
     onFrameSwapped: {
         windowedZoom.exactFrameSwapped()
-        const presentedPairId = imageViewport.activeParallelPairId
-        if (presentedPairId.length > 0
-                && presentedPairId !== lastPresentedParallelPairId) {
-            lastPresentedParallelPairId = presentedPairId
-            windowManager.markParallelPreviewPresented(lastPresentedParallelPairId)
-        }
-        if (nearbyPreviewsAwaitingFrame && nearbyPreviewsReadyForFrame
-                && imageViewport.imageStatus === Image.Ready
-                && displayedFileName === currentFileName) {
-            nearbyPreviewsAwaitingFrame = false
-            nearbyPreviewsReadyForFrame = false
-            if (nearbyPreviewsRefreshPending) {
-                nearbyPreviewsRefreshPending = false
-                nearbyPreviewTimer.restart()
-            }
-        }
-        if (browseAwaitingFrame && browseImageReadyForFrame
-                && displayedFileName === currentFileName) {
-            if (!finishBrowseStep() && !browseBurstActive && (previewPhase || rawFastPhase)
-                    && !imageLimitedToPreview && fullResolutionRenderingEnabled)
-                fullResTimer.restart()
-        }
+        imageLoading.handleFrameSwapped()
     }
     onActiveFocusItemChanged: {
         if (fullscreenSideMenu.panelOpen)
@@ -101,44 +80,46 @@ Window {
 
     property bool pendingImageReveal: false
     property bool pendingNavigationFit: false
-    property bool awaitingReplacementRaster: false
+    // Opening, loading and browsing state lives in ViewerLoadCoordinator.
+    property alias awaitingReplacementRaster: imageLoading.awaitingReplacementRaster
+    property alias currentImageUrl: imageLoading.currentImageUrl
+    property alias residentImageUrl: imageLoading.residentImageUrl
+    property alias naturalImageSize: imageLoading.naturalImageSize
+    property alias imageRevision: imageLoading.imageRevision
+    property alias lastBrowseAtMs: imageLoading.lastBrowseAtMs
+    property alias browseBurstActive: imageLoading.browseBurstActive
+    property alias browseAwaitingFrame: imageLoading.browseAwaitingFrame
+    property alias browseImageReadyForFrame: imageLoading.browseImageReadyForFrame
+    property alias browsePendingDirection: imageLoading.browsePendingDirection
+    property alias browseIndexDirection: imageLoading.browseIndexDirection
+    property alias nearbyPreviewsAwaitingFrame: imageLoading.nearbyPreviewsAwaitingFrame
+    property alias nearbyPreviewsReadyForFrame: imageLoading.nearbyPreviewsReadyForFrame
+    property alias nearbyPreviewsRefreshPending: imageLoading.nearbyPreviewsRefreshPending
+    property alias currentFileName: imageLoading.currentFileName
+    property alias currentImageAnimated: imageLoading.currentImageAnimated
+    property alias renderedProviderSource: imageLoading.renderedProviderSource
+    property alias imageSessionGeneration: imageLoading.imageSessionGeneration
+    property alias previewPhase: imageLoading.previewPhase
+    property alias imageLimitedToPreview: imageLoading.imageLimitedToPreview
+    property alias rawPreviewFirst: imageLoading.rawPreviewFirst
+    property alias rawEmbeddedPreviewSize: imageLoading.rawEmbeddedPreviewSize
+    property alias rawFastPhase: imageLoading.rawFastPhase
+    property alias rawFullDetailRequested: imageLoading.rawFullDetailRequested
+    property alias reusableWebpBase: imageLoading.reusableWebpBase
+    property alias decodedFullBaseReady: imageLoading.decodedFullBaseReady
+    property alias keepsDecodedRaster: imageLoading.keepsDecodedRaster
+
     readonly property bool editorSourceAvailable: !awaitingReplacementRaster && hasAssignedImage()
     property bool fullScreenMode: true
 
-    property var currentImageUrl: null
-    property var residentImageUrl: null
-    property size naturalImageSize: Qt.size(0, 0)
     // Metadata for the next file can arrive while the previous file is still
     // painted. Keep its displayed geometry until the replacement is ready.
     property size displayedNaturalImageSize: Qt.size(0, 0)
-    property int imageRevision: 0
-    property int lastBrowseDirection: 0
-    property double lastBrowseAtMs: 0
-    property bool browseBurstActive: false
-    // Repeated shortcuts may arrive faster than a decoder can supply images.
-    // Hold at most one further step until the current preview is painted.
-    property bool browseAwaitingFrame: false
-    property bool browseImageReadyForFrame: false
-    property int browsePendingDirection: 0
-    property int browseScheduledDirection: 0
-    property int browseInputGeneration: 0
-    // Next was pressed while the folder was still being scanned. The scan's own
-    // result answers it; scanning here as well would stall this thread.
-    property int browseIndexDirection: 0
-    property bool nearbyPreviewsAwaitingFrame: false
-    property bool nearbyPreviewsReadyForFrame: false
-    property bool nearbyPreviewsRefreshPending: false
     Connections {
         target: root.windowManager
         function onNavigationKeyReleased(window, direction) {
-            if (window !== root)
-                return
-            if (root.browsePendingDirection === direction)
-                root.browsePendingDirection = 0
-            if (root.browseScheduledDirection === direction) {
-                root.browseScheduledDirection = 0
-                root.browseInputGeneration += 1
-            }
+            if (window === root)
+                imageLoading.releaseBrowseKey(direction)
         }
         function onQuitBlocked(reason) {
             if (root.exportPreventsClose())
@@ -155,18 +136,7 @@ Window {
             notificationCenter.finish("quit", "error", qsTr("Licasa is still in use"), message)
         }
     }
-    property string currentFileName: ""
     property string displayedFileName: ""
-    property bool currentImageAnimated: false
-    property bool currentPhotoHasMotion: false
-    property string motionProbeRequestedUrl: ""
-    property string renderedProviderSource: ""
-    // The edited picture last asked for, so that the next refresh can wait for it.
-    property string editRefreshSource: ""
-    property bool editRefreshPreviewPhase: false
-    property string lastPresentedParallelPairId: ""
-    property double imageOpenStartedMs: -1
-
     readonly property bool gnomeWayland: nativeWindowOps.gnomeWayland === true
     readonly property bool showGnomeTopBar: gnomeWayland && viewerPreferences.showGnomeTopBar === true
     property bool compositorMaximized: false
@@ -312,21 +282,6 @@ Window {
     property real lastReadyImageWidth: 0
     property real lastReadyImageHeight: 0
 
-    property bool previewPhase: false
-    property bool imageLimitedToPreview: false
-    property bool rawPreviewFirst: false
-    property size rawEmbeddedPreviewSize: Qt.size(0, 0)
-    property bool rawFastPhase: false
-    property bool rawFullDetailRequested: false
-    property bool rawMetadataProbePending: false
-    property url rawMetadataProbeUrl: ""
-    property real rawMetadataProbeDurationMs: 0.0
-    property bool reusablePngBase: false
-    property bool reusableWebpBase: false
-    property bool decodedFullBaseReady: false
-    // Decided when a photo is selected, so that its requests keep one identity.
-    // Photos passed while an arrow is held do not hold a full raster each.
-    property bool keepsDecodedRaster: true
     readonly property real previewOverscanFactor: 1.20
     readonly property real previewTriggerRatio: 1.15
     readonly property int maxPreviewDecodeExtent: 8192
@@ -370,19 +325,7 @@ Window {
         invalidateExportEstimate()
         if (editPanelOpen)
             stopMotionPhotoPlaybackForLifecycle()
-        if (editPanelOpen && browseBurstActive) {
-            browseIdleTimer.stop()
-            browseBurstActive = false
-            if (imageViewport.imageStatus === Image.Ready
-                    && (previewPhase || rawFastPhase))
-                fullResTimer.restart()
-        }
-        nearbyPreviewTimer.stop()
-        if (editPanelOpen)
-            refreshNearbyPreviews()
-        else if (imageViewport.imageStatus === Image.Ready
-                && !notificationCenter.isLoading("image"))
-            nearbyPreviewTimer.restart()
+        imageLoading.followEditPanel()
     }
     property real editorWorkspaceInset: 0.0
     property string cropAspectPreset: "free"
@@ -438,7 +381,6 @@ Window {
     property alias exportCloseFeedbackActive: fileActions.exportCloseFeedbackActive
     property alias frameSaveGenerationAtOpen: fileActions.frameSaveGenerationAtOpen
     property alias shortcutsVisible: keyboardShortcuts.shortcutsVisible
-    property int imageSessionGeneration: 0
     property string editorSourceVersion: ""
     property bool editorSourceChanged: false
 
@@ -725,35 +667,6 @@ Window {
         return naturalImageSize.width * naturalImageSize.height / 1000000.0
     }
 
-    function syncCurrentImageResourceLimit() {
-        if (!FileUrls.isLocal(residentImageUrl))
-            return
-
-        const rawInfo = imageProbe.inspect(residentImageUrl)
-        rawEmbeddedPreviewSize = rawInfo.previewSize || Qt.size(0, 0)
-        reusablePngBase = rawInfo.reusablePngBase === true
-        reusableWebpBase = rawInfo.reusableWebpBase === true
-        const limited = rawInfo.withinBudget !== true
-        if (limited === imageLimitedToPreview)
-            return
-
-        imageLimitedToPreview = limited
-        currentImageAnimated = rawInfo.animated === true && !limited
-        fullResTimer.stop()
-
-        if (rawPreviewFirst && !rawFullDetailRequested)
-            previewPhase = true
-        else if (currentImageAnimated)
-            previewPhase = true
-        else if (limited)
-            previewPhase = true
-        else
-            previewPhase = fullResolutionRenderingEnabled ? false : ImageRequestPolicy.shouldUsePreview(root)
-
-        imageRevision += 1
-        refreshEditedPreviewSource()
-    }
-
     function cancelZoomAnimations() {
         windowedZoom.cancelAnimation()
 
@@ -945,54 +858,13 @@ Window {
             applyFit(openFitPadding)
     }
 
-    function promoteFullRes() {
-        // The initial RAW preview is intentionally allowed to start before the
-        // synchronous LibRaw metadata probe. Resolve that deferred probe before
-        // any full-detail request so the resource-policy limit is known before
-        // sensor development can begin. Opening a RAW always schedules this
-        // promotion after first paint; zoom is no longer the trigger.
-        if (rawMetadataProbePending)
-            finishDeferredRawMetadataProbe()
-
-        if ((!previewPhase && !rawFastPhase) || imageLimitedToPreview || animatedPlaybackActive)
-            return
-
-        if (rawPreviewFirst && !rawFullDetailRequested)
-            rawFullDetailRequested = true
-
-        fullResTimer.stop()
-        rawFastPhase = false
-        previewPhase = false
-    }
-
-    function requestRawFastFallback() {
-        if (!rawPreviewFirst || rawFastPhase || rawFullDetailRequested
-                || imageLimitedToPreview || animatedPlaybackActive)
-            return
-
-        fullResTimer.stop()
-        previewPhase = false
-        rawFastPhase = true
-    }
-
     function scheduleEditedPreviewRefresh() {
         if (!editorSourceIsCurrent()) return
         if (!hasAssignedImage())
             return
 
         editorSaveStatus = ""
-        // Keep an edit refresh on whichever RAW base is already decoded. The
-        // open-time promotion will resume after that preview refresh becomes
-        // ready; never restart sensor development separately for every slider.
-        fullResTimer.stop()
-        // A slider drag keeps changing the edit. Restarting the wait for every
-        // change would show nothing until the pointer rests.
-        if (!editorPreviewTimer.running)
-            editorPreviewTimer.start()
-    }
-
-    function refreshEditedPreviewSource() {
-        renderedProviderSource = ImageRequestPolicy.providerUrl(root)
+        imageLoading.scheduleEditedPreview()
     }
 
     function rememberCurrentWindowedGeometry() {
@@ -1323,51 +1195,11 @@ Window {
 
     function clearImageState() {
         fileActions.resetSaveState()
-        nearbyPreviewTimer.stop()
-        nearbyPreviewsAwaitingFrame = false
-        nearbyPreviewsReadyForFrame = false
-        nearbyPreviewsRefreshPending = false
-        browseAwaitingFrame = false
-        browseImageReadyForFrame = false
-        browsePendingDirection = 0
-        browseScheduledDirection = 0
-        browseInputGeneration += 1
-        browseBurstActive = false
-        browseIdleTimer.stop()
-        imageOpenStartedMs = -1
+        imageLoading.endBrowsing()
         stopMotionPhotoPlaybackForLifecycle()
-        fullResTimer.stop()
-        editorPreviewTimer.stop()
+        imageLoading.stopScheduledDecodes()
         cancelZoomAnimations()
-        previewPhase = false
-
-        currentImageUrl = ""
-        residentImageUrl = ""
-        awaitingReplacementRaster = false
-        editorSourceVersion = ""
-        editorSourceChanged = false
-        imageViewport.externalOpenFailed = false
-        naturalImageSize = Qt.size(0, 0)
-        displayedNaturalImageSize = Qt.size(0, 0)
-        currentFileName = ""
-        displayedFileName = ""
-        currentImageAnimated = false
-        currentPhotoHasMotion = false
-        motionProbeRequestedUrl = ""
-        photoAssetProbe.cancel()
-        imageLimitedToPreview = false
-        rawPreviewFirst = false
-        rawEmbeddedPreviewSize = Qt.size(0, 0)
-        rawFastPhase = false
-        rawFullDetailRequested = false
-        rawMetadataProbePending = false
-        rawMetadataProbeUrl = ""
-        rawMetadataProbeDurationMs = 0.0
-        reusablePngBase = false
-        reusableWebpBase = false
-        decodedFullBaseReady = false
-        rawMetadataProbeTimer.stop()
-        imageViewport.releaseStaticImages()
+        imageLoading.clearImage()
 
         currentScale = 1.0
         lastReadyImageWidth = 0
@@ -1456,183 +1288,18 @@ Window {
         root.requestActivate()
     }
 
-    function looksLikeRaw(url) {
-        const name = FileUrls.fileName(url).toLowerCase()
-        const dot = name.lastIndexOf(".")
-        if (dot < 0 || dot === name.length - 1)
-            return false
-
-        const extension = name.substring(dot + 1)
-        return ["dng", "raw", "cr2", "cr3", "nef", "nrw", "arw",
-                "srw", "rw2", "pef", "orf", "raf"].indexOf(extension) >= 0
+    // Opening, loading and browsing are the coordinator's. These names stay here for the
+    // view, shortcuts, the save coordinator, tests, diagnostics and C++.
+    function loadImageUrl(u, replaceCurrent) { imageLoading.loadImageUrl(u, replaceCurrent) }
+    function browseImage(direction) { imageLoading.browseImage(direction) }
+    function promoteFullRes() { imageLoading.promoteFullRes() }
+    function refreshEditedPreviewSource() { imageLoading.refreshEditedPreviewSource() }
+    function finishSavedImage(sourceUrl, destinationUrl) {
+        imageLoading.finishSavedImage(sourceUrl, destinationUrl)
     }
 
-    function readImageMetadata(url, preserveRawStage) {
-        if (!preserveRawStage) {
-            editorSourceVersion = typeof imageSaveService.sourceVersion === "function"
-                ? imageSaveService.sourceVersion(url) : ""
-            editorSourceChanged = false
-        }
-        const info = imageProbe.inspect(url)
-        naturalImageSize = info.size || Qt.size(0, 0)
-        reusablePngBase = info.reusablePngBase === true
-        reusableWebpBase = info.reusableWebpBase === true
-        rawPreviewFirst = info.previewFirst === true || (preserveRawStage && rawPreviewFirst)
-        rawEmbeddedPreviewSize = info.previewSize || Qt.size(0, 0)
-        if (!preserveRawStage) {
-            rawFastPhase = false
-            rawFullDetailRequested = false
-        }
-        imageLimitedToPreview = info.withinBudget !== true
-        currentImageAnimated = info.animated === true && !imageLimitedToPreview
-        // RAW metadata is advisory. Always try the embedded preview first;
-        // only a failed decode promotes it to the bounded raw-fast fallback.
-    }
-
-    function finishDeferredRawMetadataProbe() {
-        if (!rawMetadataProbePending)
-            return
-
-        const probeUrl = rawMetadataProbeUrl
-        rawMetadataProbePending = false
-        rawMetadataProbeUrl = ""
-        if (!FileUrls.isLocal(probeUrl)
-                || String(probeUrl) !== String(residentImageUrl))
-            return
-
-        // First pixels have already reached ImageViewport. Metadata can now do
-        // LibRaw camera/thumbnail discovery without holding the initial grey
-        // loading surface hostage. Preserve whichever RAW stage is currently
-        // visible while applying dimensions and policy information.
-        const probeStartedMs = Date.now()
-        readImageMetadata(probeUrl, true)
-        rawMetadataProbeDurationMs = Math.max(0, Date.now() - probeStartedMs)
-
-        if (imageLimitedToPreview && imageViewport.imageStatus === Image.Ready) {
-            const openingDurationMs = imageOpenStartedMs >= 0
-                ? Math.max(0, Date.now() - imageOpenStartedMs) : -1
-            imageOpenStartedMs = -1
-            notificationCenter.finish("image", "success", qsTr("Preview ready"),
-                                      currentFileName + (openingDurationMs >= 0
-                                          ? " · " + openingDurationMs + " ms" : "")
-                                          + qsTr(" · Full resolution exceeds the image memory limit"))
-        }
-
-        if (fitMode) {
-            if (fullScreenMode)
-                applyFit(fitPadding)
-            else
-                windowedZoom.applyOpenScale(false)
-        }
-    }
-
-    function loadImageUrl(u, replaceCurrent) {
-        if (!FileUrls.isLocal(u))
-            return
-        u = FileUrls.withoutLocalhost(u)
-        if (!formatSupport.canOpen(u)) {
-            notificationCenter.startSession()
-            notificationCenter.finish("image", "error", qsTr("Image could not be opened"),
-                                      qsTr("Choose a supported local image file."))
-            if (!hasAssignedImage()) {
-                imageViewport.externalOpenFailed = true
-                // A hidden background window has to appear to report it.
-                if (root.pendingImageReveal || !root.visible)
-                    root.revealLoadedImage()
-                root.scheduleOpenActionFocus()
-            }
-            return
-        }
-        imageViewport.externalOpenFailed = false
-
-        if (replaceCurrent !== true) {
-            browseAwaitingFrame = false
-            browseImageReadyForFrame = false
-            browsePendingDirection = 0
-            browseScheduledDirection = 0
-            browseInputGeneration += 1
-            lastBrowseDirection = 0
-            lastBrowseAtMs = 0
-            browseIdleTimer.stop()
-            browseBurstActive = false
-        }
-
-        if (!replaceCurrent && openRequiresNewWindow) {
-            windowManager.openInNewWindow(u)
-            return
-        }
-
-        // A result for the previous image session must not reset this editor,
-        // even if navigation returns to the same source before saving finishes.
-        imageSessionGeneration += 1
-        pendingSaveKind = ""
-
-        // Scan the containing folder while the image decoder is working.
-        // The nearby-preview request waits for this index instead of scanning
-        // a large folder on the UI thread after the first frame appears.
-        nearbyPreviewsAwaitingFrame = true
-        nearbyPreviewsReadyForFrame = false
-        nearbyPreviewsRefreshPending = false
-        formatSupport.prepareDirectoryIndex(u)
-
-        const previousImageReady = imageViewport.imageStatus === Image.Ready
-        awaitingReplacementRaster = previousImageReady
-        const replacingLoadingImage = replaceCurrent === true
-            && notificationCenter.isLoading("image")
-        nearbyPreviewTimer.stop()
-        rawMetadataProbeTimer.stop()
-        const preserveVisibleView = replaceCurrent === true && fullScreenMode && previousImageReady
-        pendingNavigationFit = preserveVisibleView
-
-        if (hasAssignedImage()) {
-            stopMotionPhotoPlaybackForLifecycle()
-            if (replaceCurrent === true)
-                windowManager.releasePictureResourcesForNavigation(u, root)
-            else
-                windowManager.releasePictureResources(root)
-        }
-
-        notificationCenter.startSession()
-        imageOpenStartedMs = Date.now()
-        // If the previous photo is still showing its loading notice, update
-        // that notice immediately so a second Next press has visible feedback.
-        notificationCenter.begin("image", qsTr("Opening image"), FileUrls.fileName(u),
-                                 replacingLoadingImage ? 0 : 300)
-        if (!replaceCurrent)
-            prepareForImageOpen()
-
-        residentImageUrl = u
-        browseIndexDirection = 0
-        decodedFullBaseReady = false
-        keepsDecodedRaster = !browseBurstActive
-        if (looksLikeRaw(u)) {
-            // Do not synchronously probe LibRaw before the asynchronous preview
-            // provider starts. Prime a conservative preview-first state and
-            // collect sensor metadata after Image.Ready/first paint.
-            naturalImageSize = Qt.size(0, 0)
-            rawPreviewFirst = true
-            rawEmbeddedPreviewSize = Qt.size(0, 0)
-            rawFastPhase = false
-            rawFullDetailRequested = false
-            imageLimitedToPreview = false
-            currentImageAnimated = false
-            rawMetadataProbePending = true
-            rawMetadataProbeUrl = u
-            rawMetadataProbeDurationMs = 0.0
-        } else {
-            rawMetadataProbePending = false
-            rawMetadataProbeUrl = ""
-            rawMetadataProbeDurationMs = 0.0
-            readImageMetadata(u, false)
-        }
-        previewPhase = imageLimitedToPreview
-            || (rawPreviewFirst && !rawFastPhase)
-            || currentImageAnimated
-            || (replaceCurrent === true && browseAwaitingFrame)
-            || replacingLoadingImage
-            || ImageRequestPolicy.shouldUsePreview(root)
-        fullResTimer.stop()
-
+    // The view's part of opening another picture.
+    function resetViewForOpen(preserveVisibleView, previousImageReady) {
         if (!preserveVisibleView) {
             fitMode = true
             fitPadding = openFitPadding
@@ -1649,128 +1316,68 @@ Window {
         fullscreenSavedFitPadding = openFitPadding
 
         clearEditorSessionState(true, previousImageReady)
-        editorPreviewTimer.stop()
+        imageLoading.stopEditedPreview()
         editorLayoutAnimation.stop()
         editPanelOpen = false
         editorWorkspaceInset = 0.0
         editorSaveStatus = ""
-
-        currentImageUrl = residentImageUrl
-        currentFileName = FileUrls.fileName(residentImageUrl)
-        currentPhotoHasMotion = false
-        motionProbeRequestedUrl = ""
-        photoAssetProbe.cancel()
-        imageRevision += 1
-        refreshEditedPreviewSource()
     }
 
-    function finishBrowseStep() {
-        browseAwaitingFrame = false
-        browseImageReadyForFrame = false
-        const direction = browsePendingDirection
-        browsePendingDirection = 0
-        if (direction === 0)
-            return false
+    // RAW dimensions arrive after the first frame; fit the view to them.
+    function refitForImageSize() {
+        if (fitMode) {
+            if (fullScreenMode)
+                applyFit(fitPadding)
+            else
+                windowedZoom.applyOpenScale(false)
+        }
+    }
 
-        const generation = browseInputGeneration
-        browseScheduledDirection = direction
-        Qt.callLater(function() {
-            if (root.browseInputGeneration === generation
-                    && root.browseScheduledDirection === direction) {
-                root.browseScheduledDirection = 0
-                root.browseImage(direction)
+    // A decoded picture is ready: show it with its own geometry.
+    function fitReadyImage(shouldReveal) {
+        if (pendingNavigationFit) {
+            pendingNavigationFit = false
+            fitMode = true
+            fitPadding = openFitPadding
+            panX = 0
+            panY = 0
+        }
+        displayedNaturalImageSize = naturalImageSize
+        displayedFileName = currentFileName
+        displayedQuarterTurns = effectiveEditorQuarterTurns()
+        displayedCropX = effectiveEditorCropX()
+        displayedCropY = effectiveEditorCropY()
+        displayedCropWidth = effectiveEditorCropWidth()
+        displayedCropHeight = effectiveEditorCropHeight()
+
+        const readyWidth = imageWidth()
+        const readyHeight = imageHeight()
+        const geometryChanged = Math.abs(readyWidth - lastReadyImageWidth) > 0.5
+            || Math.abs(readyHeight - lastReadyImageHeight) > 0.5
+        lastReadyImageWidth = readyWidth
+        lastReadyImageHeight = readyHeight
+
+        if (fitMode) {
+            if (fullScreenMode) {
+                if (geometryChanged && !editorLayoutAnimation.running)
+                    applyFit(fitPadding)
+            } else if (geometryChanged || shouldReveal) {
+                windowedZoom.applyOpenScale(shouldReveal)
             }
-        })
-        return true
-    }
-
-    function browseImage(direction) {
-        if (browseScheduledDirection !== 0) {
-            browseScheduledDirection = 0
-            browseInputGeneration += 1
-        }
-        if (!root.fullScreenMode || root.editPanelOpen || fullscreenSideMenu.panelOpen
-                || !FileUrls.isLocal(root.residentImageUrl) || imageSaveService.busy)
-            return
-        if (editorHasAdjustments) {
-            setEditPanelOpen(true)
-            notificationCenter.finish("navigation", "warning", qsTr("Unsaved changes"),
-                                      qsTr("Save or discard your edits before browsing to another image."))
-            return
-        }
-        if (browseAwaitingFrame) {
-            browsePendingDirection = direction > 0 ? 1 : -1
-            browseBurstActive = true
-            fullResTimer.stop()
-            browseIdleTimer.restart()
-            return
-        }
-        if (formatSupport.directoryIndexPending(root.residentImageUrl)) {
-            browseIndexDirection = direction > 0 ? 1 : -1
-            return
-        }
-        const adjacent = formatSupport.adjacentImage(root.residentImageUrl, direction)
-        if (FileUrls.isLocal(adjacent)) {
-            const now = Date.now()
-            if (lastBrowseAtMs > 0 && now - lastBrowseAtMs < 250) {
-                browseBurstActive = true
-                fullResTimer.stop()
-            }
-            lastBrowseAtMs = now
-            if (browseBurstActive)
-                browseIdleTimer.restart()
-            lastBrowseDirection = direction > 0 ? 1 : -1
-            browseAwaitingFrame = true
-            browseImageReadyForFrame = false
-            loadImageUrl(adjacent, true)
+        } else if (!fullScreenMode && geometryChanged) {
+            windowedZoom.applyState()
         }
     }
 
-    function resumeEarlyBrowse() {
-        if (browseIndexDirection === 0)
-            return
-        const direction = browseIndexDirection
-        browseIndexDirection = 0
-        // One scanner serves every window: another one's folder may have replaced ours.
-        formatSupport.prepareDirectoryIndex(root.residentImageUrl)
-        browseImage(direction)
+    function presentReadyImage(shouldReveal) {
+        if (fullScreenMode)
+            fullscreenRecoveryTimer.restart()
+
+        if (shouldReveal)
+            revealLoadedImage()
     }
 
-    function refreshNearbyPreviews() {
-        if (!root.fullScreenMode || root.editPanelOpen
-                || !FileUrls.isLocal(root.residentImageUrl)) {
-            windowManager.prepareNearbyPreviews([], Qt.size(0, 0),
-                root.viewerPreferences.maximumImageMemoryMiB)
-            return
-        }
-        if (root.nearbyPreviewsAwaitingFrame) {
-            // Keep already prepared browse entries; only new speculative work
-            // waits until the selected raster has actually been presented.
-            root.nearbyPreviewsRefreshPending = true
-            return
-        }
-        const name = FileUrls.fileName(root.residentImageUrl).toLowerCase()
-        if (root.previewPhase && root.lastBrowseAtMs === 0
-                && root.fullResolutionRenderingEnabled
-                && !root.imageLimitedToPreview && !root.currentImageAnimated
-                && (name.endsWith(".avif") || name.endsWith(".webp"))
-                && root.currentImageMegapixels() >= 4)
-            return
-        windowManager.prepareNearbyPreviews(
-            formatSupport.nearbyImages(root.residentImageUrl, 5, root.lastBrowseDirection),
-            root.browseBurstActive ? root.burstPreviewSize()
-                                   : Qt.size(root.previewSourceWidth(), root.previewSourceHeight()),
-            root.viewerPreferences.maximumImageMemoryMiB)
-    }
-
-    onFullScreenModeChanged: {
-        if (!fullScreenMode) {
-            nearbyPreviewTimer.stop()
-            refreshNearbyPreviews()
-        } else if (imageViewport.imageStatus === Image.Ready) {
-            nearbyPreviewTimer.restart()
-        }
-    }
+    onFullScreenModeChanged: imageLoading.followFullScreenMode()
 
     function moveImage(dx, dy) {
         if (!root.fullScreenMode || !hasImage())
@@ -1785,22 +1392,6 @@ Window {
         panY = contentAreaTop() + ViewerMath.freeImagePosition(
             imageY() - contentAreaTop(), imageHeight() * currentScale,
             contentAreaHeight(), fullscreenRecoveryGrip) - centeredY()
-    }
-
-    function requestPhotoAssetProbeIfNeeded() {
-        if (awaitingReplacementRaster || !FileUrls.isLocal(residentImageUrl)
-                || imageViewport.imageStatus !== Image.Ready)
-            return
-
-        const key = residentImageUrl.toString()
-        if (motionProbeRequestedUrl === key)
-            return
-
-        // The first raster is already ready before optional phone-media
-        // metadata work starts. This keeps normal JPEG first-preview latency
-        // independent of XMP/container probing.
-        motionProbeRequestedUrl = key
-        photoAssetProbe.request(residentImageUrl)
     }
 
     function fitToWindow() {
@@ -1930,35 +1521,6 @@ Window {
         return editorSession.exportValues()
     }
 
-    function finishSavedImage(sourceUrl, destinationUrl) {
-        if (!FileUrls.isLocal(residentImageUrl)
-                || sourceUrl.toString() !== residentImageUrl.toString()) {
-            return
-        }
-
-        stopMotionPhotoPlaybackForLifecycle()
-        fullResTimer.stop()
-        windowManager.releasePictureResources(root)
-        residentImageUrl = destinationUrl
-        currentImageUrl = destinationUrl
-        readImageMetadata(destinationUrl, false)
-        currentFileName = FileUrls.fileName(destinationUrl)
-        currentPhotoHasMotion = false
-        motionProbeRequestedUrl = ""
-        photoAssetProbe.cancel()
-
-        clearEditorSessionState(false, imageViewport.imageStatus === Image.Ready)
-        editorPreviewTimer.stop()
-
-        previewPhase = imageLimitedToPreview
-            || (rawPreviewFirst && !rawFastPhase)
-            || currentImageAnimated
-            || ImageRequestPolicy.shouldUsePreview(root)
-        imageRevision += 1
-        refreshEditedPreviewSource()
-        editorSaveStatus = qsTr("Saved %1").arg(currentFileName)
-    }
-
     function hideToBackground() {
         if (exportPreventsClose() || failedDraftPreventsClose())
             return
@@ -1979,15 +1541,19 @@ Window {
     }
 
     function stopOptionalWorkForLifecycle() {
-        nearbyPreviewTimer.stop()
-        imageViewport.previewRefreshDeferred = false
-        fullResTimer.stop()
-        browseIdleTimer.stop()
-        rawMetadataProbeTimer.stop()
-        editorPreviewTimer.stop()
+        imageLoading.stopPendingWork()
         cropSizeEstimateTimer.stop()
         photoAssetProbe.cancel()
         stopMotionPhotoPlaybackForLifecycle()
+    }
+
+    ViewerLoadCoordinator {
+        id: imageLoading
+        viewer: root
+        notifications: notificationCenter
+        viewport: imageViewport
+        settingsMenu: fullscreenSideMenu
+        fullResDelayMs: root.fullResUpgradeDelayMs
     }
 
     ViewerSaveCoordinator {
@@ -2229,10 +1795,7 @@ Window {
     Connections {
         target: root.formatSupport
         function onDirectoryIndexReady() {
-            root.resumeEarlyBrowse()
-            if (FileUrls.isLocal(root.residentImageUrl)
-                    && root.formatSupport.hasDirectoryIndex(root.residentImageUrl))
-                nearbyPreviewTimer.restart()
+            imageLoading.followDirectoryIndex()
         }
     }
 
@@ -2252,8 +1815,7 @@ Window {
         }
 
         function onMaximumImageMegapixelsChanged() {
-            root.syncCurrentImageResourceLimit()
-            nearbyPreviewTimer.restart()
+            imageLoading.followMemoryLimit()
         }
     }
 
@@ -2262,18 +1824,6 @@ Window {
 
         function onOpenRequested(url) {
             root.loadImageUrl(url)
-        }
-    }
-
-    Connections {
-        target: root.photoAssetProbe
-
-        function onInfoReady(url, info) {
-            if (!FileUrls.isLocal(root.residentImageUrl)
-                    || url.toString() !== root.residentImageUrl.toString()) {
-                return
-            }
-            root.currentPhotoHasMotion = info.motionAvailable === true
         }
     }
 
@@ -2457,7 +2007,7 @@ Window {
                 && !root.browseBurstActive && !root.browseAwaitingFrame
             fullDetailFollows: root.keepsDecodedRaster && root.fullResolutionRenderingEnabled
                 && !root.imageLimitedToPreview && !root.currentImageAnimated
-            promotionScheduled: fullResTimer.running
+            promotionScheduled: imageLoading.promotionScheduled
             rawFastPhase: root.rawFastPhase
             rawPreviewFirst: root.rawPreviewFirst
             parallelFullResolutionEnabled: root.previewPhase && !root.browseBurstActive
@@ -2543,68 +2093,7 @@ Window {
                 root.promoteFullRes()
             }
 
-            onImageRequestFailed: {
-                // If the embedded preview cannot be decoded, the already-running
-                // full reader is the shortest route to pixels. Avoid queueing a
-                // half-size RAW development behind that full reader's memory gate.
-                if (!root.hasImage() && imageViewport.speculativeFullAvailable
-                        && (root.previewPhase || root.rawFastPhase)
-                        && !root.imageLimitedToPreview) {
-                    root.promoteFullRes()
-                    return
-                }
-                // If LibRaw cannot expose a usable embedded thumbnail (common with
-                // some CR2/other camera RAWs), do a bounded half-size development
-                // first. That replaces the grey loading card with real image pixels
-                // before the expensive final development starts.
-                if (root.rawPreviewFirst
-                        && root.previewPhase
-                        && !root.imageLimitedToPreview
-                        && !root.rawFullDetailRequested) {
-                    notificationCenter.update("image", qsTr("Loading RAW preview"),
-                                              qsTr("Trying a compatible preview…"))
-                    root.requestRawFastFallback()
-                    return
-                }
-                // The fast stage is opportunistic. If a backend cannot produce it,
-                // continue to the normal full-detail path rather than getting stuck.
-                if (root.rawPreviewFirst
-                        && root.rawFastPhase
-                        && !root.imageLimitedToPreview
-                        && !root.rawFullDetailRequested) {
-                    notificationCenter.update("image", qsTr("Loading RAW image"),
-                                              qsTr("Developing the full image…"))
-                    root.promoteFullRes()
-                    return
-                }
-                if (root.browseAwaitingFrame && root.previewPhase
-                        && !root.imageLimitedToPreview) {
-                    root.promoteFullRes()
-                    return
-                }
-                if (root.browseAwaitingFrame)
-                    root.finishBrowseStep()
-                root.pendingNavigationFit = false
-                const previewAvailable = root.hasImage()
-                const openingImage = root.imageOpenStartedMs >= 0
-                    && notificationCenter.isLoading("image")
-                root.imageOpenStartedMs = -1
-                const retainedPrevious = root.awaitingReplacementRaster && previewAvailable
-                const title = retainedPrevious || (openingImage && !previewAvailable)
-                    ? qsTr("Image could not be opened")
-                    : openingImage ? qsTr("Full resolution could not load")
-                                   : qsTr("Image update failed")
-                const detail = retainedPrevious
-                    ? root.currentFileName + " · " + qsTr("The current image is still available.")
-                    : !previewAvailable ? root.currentFileName
-                    : openingImage ? qsTr("The preview is still available.")
-                                   : qsTr("The current image is still available.")
-                notificationCenter.finish("image", "error", title, detail)
-                if (root.pendingImageReveal)
-                    root.revealLoadedImage()
-                if (!previewAvailable)
-                    root.scheduleOpenActionFocus()
-            }
+            onImageRequestFailed: imageLoading.handleImageRequestFailed()
 
             onZoomRequested: function(factor, px, py) {
                 root.zoomByFactor(factor, px, py)
@@ -2624,96 +2113,7 @@ Window {
                 root.loadImageUrl(url)
             }
 
-            onImageReady: {
-                root.awaitingReplacementRaster = false
-                if (root.nearbyPreviewsAwaitingFrame)
-                    root.nearbyPreviewsReadyForFrame = true
-                root.decodedFullBaseReady = root.previewPhase
-                    && root.windowManager.hasDecodedFullBase(root.residentImageUrl)
-                if (root.browseAwaitingFrame)
-                    root.browseImageReadyForFrame = true
-                if (!root.animatedPlaybackActive)
-                    nearbyPreviewTimer.restart()
-                const shouldReveal = root.pendingImageReveal
-                if (root.pendingNavigationFit) {
-                    root.pendingNavigationFit = false
-                    root.fitMode = true
-                    root.fitPadding = root.openFitPadding
-                    root.panX = 0
-                    root.panY = 0
-                }
-                root.displayedNaturalImageSize = root.naturalImageSize
-                root.displayedFileName = root.currentFileName
-                root.displayedQuarterTurns = root.effectiveEditorQuarterTurns()
-                root.displayedCropX = root.effectiveEditorCropX()
-                root.displayedCropY = root.effectiveEditorCropY()
-                root.displayedCropWidth = root.effectiveEditorCropWidth()
-                root.displayedCropHeight = root.effectiveEditorCropHeight()
-
-                const readyWidth = root.imageWidth()
-                const readyHeight = root.imageHeight()
-                const geometryChanged = Math.abs(readyWidth - root.lastReadyImageWidth) > 0.5
-                    || Math.abs(readyHeight - root.lastReadyImageHeight) > 0.5
-                root.lastReadyImageWidth = readyWidth
-                root.lastReadyImageHeight = readyHeight
-
-                if (root.fitMode) {
-                    if (root.fullScreenMode) {
-                        if (geometryChanged && !editorLayoutAnimation.running)
-                            root.applyFit(root.fitPadding)
-                    } else if (geometryChanged || shouldReveal) {
-                        windowedZoom.applyOpenScale(shouldReveal)
-                    }
-                } else if (!root.fullScreenMode && geometryChanged) {
-                    windowedZoom.applyState()
-                }
-
-                // Progressive loading keeps the currently ready raster visible
-                // while the next stage decodes in the spare image slot. After the
-                // first preview paint, automatically request full detail for every
-                // eligible still image, including RAW. Zoom only changes the view;
-                // it no longer controls whether the full sensor raster is loaded.
-                if ((root.previewPhase || root.rawFastPhase)
-                        && !root.imageLimitedToPreview
-                        && !root.animatedPlaybackActive
-                        && root.fullResolutionRenderingEnabled
-                        && !root.browseBurstActive && !root.browseAwaitingFrame)
-                    fullResTimer.restart()
-
-                if (root.imageOpenStartedMs >= 0 && notificationCenter.isLoading("image")) {
-                    if (root.rawMetadataProbePending
-                            || ((root.previewPhase || root.rawFastPhase)
-                                && !root.imageLimitedToPreview
-                                && !root.animatedPlaybackActive
-                                && root.fullResolutionRenderingEnabled)) {
-                        notificationCenter.update("image", qsTr("Opening image"),
-                                                  root.currentFileName + qsTr(" · Loading full resolution…"))
-                    } else {
-                        const openingDurationMs = Math.max(0, Date.now() - root.imageOpenStartedMs)
-                        root.imageOpenStartedMs = -1
-                        const detail = root.currentFileName + " · " + openingDurationMs + " ms"
-                            + (root.imageLimitedToPreview
-                                ? qsTr(" · Full resolution exceeds the image memory limit") : "")
-                        notificationCenter.finish("image", "success",
-                                                  root.imageLimitedToPreview
-                                                      ? qsTr("Preview ready") : qsTr("Image ready"),
-                                                  detail)
-                    }
-                }
-
-                if (root.fullScreenMode)
-                    fullscreenRecoveryTimer.restart()
-
-                if (shouldReveal)
-                    root.revealLoadedImage()
-
-                if (root.rawMetadataProbePending)
-                    rawMetadataProbeTimer.restart()
-
-                // Defer one event-loop turn after Image.Ready so first-paint and
-                // first-preview telemetry are never competing with metadata I/O.
-                Qt.callLater(root.requestPhotoAssetProbeIfNeeded)
-            }
+            onImageReady: imageLoading.handleImageReady()
         }
 
         CropOverlay {
@@ -2937,8 +2337,6 @@ Window {
                 root.viewerPreferences.minimumImageMemoryMiB
             maximumImageMemoryLimitMiB:
                 root.viewerPreferences.maximumImageMemoryLimitMiB
-            currentImageMegapixels: root.currentImageMegapixels()
-            currentImageLimitedToPreview: root.imageLimitedToPreview
             cropShieldOpacity: root.viewerPreferences.cropShieldOpacity
 
             onInfoOverlayChanged: function(enabled) {
@@ -3322,81 +2720,6 @@ Window {
         onTriggered: {
             if (!root.visible && !root.hasAssignedImage())
                 root.nativeWindowOps.trimProcessMemory()
-        }
-    }
-
-    Timer {
-        id: nearbyPreviewTimer
-        interval: 0
-        repeat: false
-        onTriggered: root.refreshNearbyPreviews()
-    }
-
-    Timer {
-        id: browseIdleTimer
-        interval: 220
-        repeat: false
-        onTriggered: {
-            root.browseBurstActive = false
-            if (!root.browseAwaitingFrame && imageViewport.imageStatus === Image.Ready
-                    && (root.previewPhase || root.rawFastPhase)
-                    && !root.imageLimitedToPreview
-                    && root.fullResolutionRenderingEnabled)
-                fullResTimer.restart()
-        }
-    }
-
-    Timer {
-        id: rawMetadataProbeTimer
-        // Give the scene graph at least one frame to present the embedded RAW
-        // preview before synchronous camera metadata probing resumes.
-        interval: 34
-        repeat: false
-        onTriggered: root.finishDeferredRawMetadataProbe()
-    }
-
-    Timer {
-        id: fullResTimer
-        interval: root.fullResUpgradeDelayMs
-        repeat: false
-        onTriggered: {
-            if (!root.imageLimitedToPreview && !root.animatedPlaybackActive)
-                root.promoteFullRes()
-        }
-    }
-
-    Timer {
-        id: editorPreviewTimer
-        interval: 24
-        repeat: false
-        onTriggered: {
-            // Replacing a picture which is still decoding would show none of them
-            // during a drag. The newest values follow once it has arrived.
-            if (imageViewport.decodePending && root.previewPhase === root.editRefreshPreviewPhase
-                    && root.renderedProviderSource === root.editRefreshSource) {
-                restart()
-                return
-            }
-            const usePreview = root.imageLimitedToPreview || (root.rawPreviewFirst
-                ? !root.rawFullDetailRequested : ImageRequestPolicy.shouldUsePreview(root))
-            const alreadyShown = usePreview && root.previewPhase
-                && imageViewport.imageStatus === Image.Ready && !imageViewport.decodePending
-            const previousSource = root.renderedProviderSource
-            root.previewPhase = usePreview
-            root.refreshEditedPreviewSource()
-            root.editRefreshSource = root.renderedProviderSource
-            root.editRefreshPreviewPhase = usePreview
-            // Promote only after ImageViewport reports that the edited preview
-            // is ready. Starting this timer here can replace a still-decoding
-            // preview with a second full-resolution request, retaining two
-            // large image buffers and defeating the preview stage.
-            fullResTimer.stop()
-            // A refresh that changed nothing reports no new image. Resume here,
-            // or the photo would stay at its preview.
-            if (alreadyShown && root.renderedProviderSource === previousSource
-                    && root.fullResolutionRenderingEnabled
-                    && !root.browseBurstActive && !root.browseAwaitingFrame)
-                fullResTimer.restart()
         }
     }
 }

@@ -1,7 +1,7 @@
+.pragma library
 // What one viewer window asks the image provider for: the request URL, the
 // decode size of a preview and whether its decodes may overlap. Read-only
-// functions of the viewer's state; Main.qml owns that state and the loading.
-.pragma library
+// functions of the viewer's state; ViewerLoadCoordinator.qml does the loading.
 .import "FileUrls.js" as FileUrls
 
 function providerUrl(viewer) {
