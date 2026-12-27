@@ -1916,8 +1916,8 @@ Bilder som överskrider den här budgeten öppnas i en begränsad förhandsvisni
             <translation>Kortkommandokategorier</translation>
         </message>
         <message>
-            <source>Use arrow keys or Page Up and Page Down to scroll.</source>
-            <translation>Använd piltangenterna eller Page Up och Page Down för att rulla.</translation>
+            <source>Use the arrow keys or Page Up and Page Down to move through the shortcuts.</source>
+            <translation>Använd piltangenterna eller Page Up och Page Down för att gå igenom kortkommandona.</translation>
         </message>
     </context>
     <context>
