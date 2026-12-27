@@ -953,8 +953,8 @@
             <translation>Zooma genom att rulla med två fingrar</translation>
         </message>
         <message>
-            <source>Turn off to move a zoomed photo with two fingers on a touchpad. Pinching always zooms.</source>
-            <translation>Stäng av för att flytta ett zoomat foto med två fingrar på en pekplatta. Nypning zoomar alltid.</translation>
+            <source>Turn off to move a photo with 2 fingers on a touchpad.</source>
+            <translation>Stäng av för att flytta ett foto med 2 fingrar på en pekplatta.</translation>
         </message>
         <message>
             <source>Background process</source>

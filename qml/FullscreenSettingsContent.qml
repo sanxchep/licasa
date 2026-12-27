@@ -115,7 +115,7 @@ Column {
         objectName: "touchpadScrollZoomsRow"
         width: parent.width
         title: qsTr("Zoom with two-finger scroll")
-        subtitle: qsTr("Turn off to move a zoomed photo with two fingers on a touchpad. Pinching always zooms.")
+        subtitle: qsTr("Turn off to move a photo with 2 fingers on a touchpad.")
         checked: content.menu.touchpadScrollZoomsEnabled
         buttonMotionDuration: content.menu.buttonMotionDuration
         switchMotionDuration: content.menu.switchMotionDuration
