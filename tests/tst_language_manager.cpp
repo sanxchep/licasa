@@ -30,6 +30,8 @@ class LanguageManagerTest final : public QObject {
             << QStringList{"de-DE", "sv-SE", "en-US"} << QString("sv");
         QTest::newRow("english-precedes-swedish")
             << QStringList{"de-DE", "en-US", "sv-SE"} << QString("en");
+        QTest::newRow("regional-spanish") << QStringList{"es-MX"} << QString("es");
+        QTest::newRow("regional-catalan") << QStringList{"ca_ES"} << QString("ca");
         QTest::newRow("unsupported") << QStringList{"de-DE"} << QString("en");
         QTest::newRow("empty") << QStringList{} << QString("en");
     }
@@ -42,7 +44,7 @@ class LanguageManagerTest final : public QObject {
         LanguageManager manager(directory.filePath("settings.ini"), ":/i18n", preferences);
         QCOMPARE(manager.selectedLanguage(), "system");
         QCOMPARE(manager.effectiveLanguage(), expected);
-        QCOMPARE(manager.languages().size(), 3);
+        QCOMPARE(manager.languages().size(), 5);
         QCOMPARE(manager.languages().at(1).toMap().value("text").toString(), "English");
         QCOMPARE(manager.languages().at(2).toMap().value("text").toString(),
                  QString::fromUtf8("Svenska"));

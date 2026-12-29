@@ -21,7 +21,8 @@ constexpr auto languageKey = "viewer/language";
 bool supported(const QString& language)
 {
     return language == QStringLiteral("system") || language == QStringLiteral("en") ||
-           language == QStringLiteral("sv");
+           language == QStringLiteral("sv") || language == QStringLiteral("es") ||
+           language == QStringLiteral("ca");
 }
 } // namespace
 
@@ -71,14 +72,28 @@ QVariantList LanguageManager::languages() const
             QVariantMap{{QStringLiteral("value"), QStringLiteral("en")},
                         {QStringLiteral("text"), QStringLiteral("English")}},
             QVariantMap{{QStringLiteral("value"), QStringLiteral("sv")},
-                        {QStringLiteral("text"), QString::fromUtf8("Svenska")}}};
+                        {QStringLiteral("text"), QString::fromUtf8("Svenska")}},
+            QVariantMap{{QStringLiteral("value"), QStringLiteral("es")},
+                        {QStringLiteral("text"), QString::fromUtf8("Español")}},
+            QVariantMap{{QStringLiteral("value"), QStringLiteral("ca")},
+                        {QStringLiteral("text"), QString::fromUtf8("Català")}}};
 }
 
 QString LanguageManager::releaseDate() const
 {
-    const QLocale locale(effectiveLanguage_ == QStringLiteral("sv") ? QLocale::Swedish
-                                                                    : QLocale::English);
-    return locale.toString(releaseDate_, QStringLiteral("d MMMM yyyy"));
+    QLocale::Language language = QLocale::English;
+    QString format = QStringLiteral("d MMMM yyyy");
+    if (effectiveLanguage_ == QStringLiteral("sv")) {
+        language = QLocale::Swedish;
+    } else if (effectiveLanguage_ == QStringLiteral("es")) {
+        language = QLocale::Spanish;
+        format = QStringLiteral("d 'de' MMMM 'de' yyyy");
+    } else if (effectiveLanguage_ == QStringLiteral("ca")) {
+        // Catalan month names in this context already carry their "de".
+        language = QLocale::Catalan;
+        format = QStringLiteral("d MMMM 'de' yyyy");
+    }
+    return QLocale(language).toString(releaseDate_, format);
 }
 
 void LanguageManager::setReleaseDate(const QDate& date)
@@ -97,7 +112,7 @@ QString LanguageManager::resolve(const QString& language) const
     for (const QString& candidate : systemUiLanguages_) {
         const QString base =
             candidate.section(QLatin1Char('-'), 0, 0).section(QLatin1Char('_'), 0, 0).toLower();
-        if (base == QStringLiteral("sv") || base == QStringLiteral("en")) {
+        if (supported(base) && base != QStringLiteral("system")) {
             return base;
         }
     }
@@ -111,7 +126,7 @@ bool LanguageManager::prepare(const QString& language,
         return true;
     }
     translator = std::make_unique<QTranslator>();
-    return translator->load(QStringLiteral("licasa_sv"), catalogDirectory_) &&
+    return translator->load(QStringLiteral("licasa_") + resolve(language), catalogDirectory_) &&
            !translator->isEmpty();
 }
 
