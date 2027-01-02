@@ -795,12 +795,16 @@ licasa_add_qml(licasa)
 file(GLOB_RECURSE LICASA_TRANSLATION_SOURCES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/qml/*.qml" "${CMAKE_CURRENT_SOURCE_DIR}/qml/*.js")
+set(LICASA_TS_FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/translations/licasa_sv.ts"
+        "${CMAKE_CURRENT_SOURCE_DIR}/translations/licasa_es.ts"
+        "${CMAKE_CURRENT_SOURCE_DIR}/translations/licasa_ca.ts")
 qt_add_lupdate(licasa_image_services
-        TS_FILES "${CMAKE_CURRENT_SOURCE_DIR}/translations/licasa_sv.ts"
+        TS_FILES ${LICASA_TS_FILES}
         SOURCES ${LICASA_TRANSLATION_SOURCES}
         OPTIONS -no-obsolete -locations relative)
 qt_add_lrelease(licasa_image_services
-        TS_FILES "${CMAKE_CURRENT_SOURCE_DIR}/translations/licasa_sv.ts"
+        TS_FILES ${LICASA_TS_FILES}
         QM_FILES_OUTPUT_VARIABLE LICASA_TRANSLATION_CATALOGS
         OPTIONS -nounfinished)
 qt_add_resources(licasa_image_services "licasa_translations"

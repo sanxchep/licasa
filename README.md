@@ -265,8 +265,8 @@ cmake --build ./build --target update_translations
 cmake --build ./build --target release_translations
 ```
 
-Edit the `.ts` catalog after updating it. In Settings, **Language** offers
-**System default**, **English**, and **Svenska**. The choice is saved and applies
+Edit the `.ts` catalogs after updating it. In Settings, **Language** offers
+**System default**, **English**, **Svenska**, **Español**, and **Català**. The choice is saved and applies
 immediately to open windows. System default follows the computer's UI language,
 with English as the fallback. Native file-dialog controls follow the desktop's
 language; reopen an existing dialog to use updated application labels and filters.

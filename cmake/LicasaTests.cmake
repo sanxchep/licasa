@@ -18,6 +18,14 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME licasa_translation_catalog
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_translations.py
         --lupdate $<TARGET_FILE:Qt6::lupdate>)
+foreach(language es ca)
+    add_test(NAME licasa_translation_catalog_${language}
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_translations.py
+            --catalog ${CMAKE_CURRENT_SOURCE_DIR}/translations/licasa_${language}.ts
+            --lupdate $<TARGET_FILE:Qt6::lupdate>)
+    set_tests_properties(licasa_translation_catalog_${language} PROPERTIES TIMEOUT 75
+            SKIP_RETURN_CODE 77 LABELS "core;localization;packaging")
+endforeach()
 # 77: this lupdate cannot read QML (KDE SDK 6.11), so the QML strings could not be compared.
 set_tests_properties(licasa_translation_catalog PROPERTIES TIMEOUT 75 SKIP_RETURN_CODE 77
         LABELS "core;localization;packaging")
